@@ -2,7 +2,7 @@
   "name": "cloner",
   "version": "1.0.0",
   "private": true,
-  "description": "Cloner — Record any desktop or mobile workflow with voice narration, clarify edge cases via AI interview, and forge an executable AI Agent to do the exact job.",
+  "description": "Echoform — Dual-app enterprise workflow capture (Echoform Capture) and autonomous AI workforce, connectors admin, and Maker-Checker execution platform (Echoform Workforce).",
   "workspaces": [
     "shared",
     "server",
@@ -16,7 +16,9 @@
     "start": "npm --workspace=server run start",
     "test": "npm --workspace=server run test",
     "typecheck": "npm --workspace=shared run typecheck && npm --workspace=server run typecheck && npm --workspace=web run typecheck",
-    "desktop": "cd desktop && npm start"
+    "desktop": "cd desktop && npm start",
+    "desktop:capture": "cd desktop && npm run capture",
+    "desktop:workforce": "cd desktop && npm run workforce"
   },
   "devDependencies": {
     "concurrently": "^9.1.2",

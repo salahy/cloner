@@ -1,7 +1,9 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
+  Activity,
   AlertTriangle,
   ArrowLeft,
+  ArrowUpRight,
   Bell,
   Bot,
   Check,
@@ -21,32 +23,46 @@ import {
   Monitor,
   Play,
   RefreshCw,
+  Rocket,
   Save,
   ShieldAlert,
   ShieldCheck,
   Smartphone,
   Table2,
   Terminal,
+  UserCheck,
   Wrench,
   XCircle,
 } from 'lucide-react';
 import type {
+  ActiveOperator,
+  AgentBlueprintStep,
   AgentCapability,
+  AgentLifecycleStage,
   AgentRun,
   AgentSpec,
   AgentTrigger,
   DetectedVariable,
+  EnterpriseConnector,
   ExportBundle,
   RecordingSession,
   RunArtifact,
   RunStepLog,
 } from '@cloner/shared';
 import { api } from '../api/client';
+import { VisualBlueprintGraph } from './VisualBlueprintGraph';
 
 export interface AgentForgeViewProps {
   agent: AgentSpec;
   session?: RecordingSession | null;
+  connectors: EnterpriseConnector[];
+  activeOperator: ActiveOperator;
+  initialTab?: DossierTab;
   onAgentUpdated: (agent: AgentSpec) => void;
+  onAgentPromoted?: (agent: AgentSpec) => void;
+  onSwitchToChecker?: () => void;
+  onOpenLiveSystems?: () => void;
+  onRunMutated?: () => Promise<void> | void;
   onBackToInterview?: () => void;
   onToast: (message: string, isError?: boolean) => void;
 }
@@ -238,11 +254,23 @@ function ArtifactViewer({
 export function AgentForgeView({
   agent,
   session,
+  connectors,
+  activeOperator,
+  initialTab = 'overview',
   onAgentUpdated,
+  onAgentPromoted,
+  onSwitchToChecker,
+  onOpenLiveSystems,
+  onRunMutated,
   onBackToInterview,
   onToast,
 }: AgentForgeViewProps) {
-  const [activeTab, setActiveTab] = useState<DossierTab>('overview');
+  const [activeTab, setActiveTab] = useState<DossierTab>(initialTab);
+  const [selectedBlueprintStepId, setSelectedBlueprintStepId] = useState<
+    string | undefined
+  >(undefined);
+  const [promoting, setPromoting] = useState(false);
+  const [promotionError, setPromotionError] = useState<string | null>(null);
 
   // Identity Editor State
   const [isEditingIdentity, setIsEditingIdentity] = useState(false);
@@ -270,7 +298,7 @@ export function AgentForgeView({
   const [savingPrompt, setSavingPrompt] = useState(false);
 
   // Live Console State
-  const [runMode, setRunMode] = useState<'dry_run' | 'live'>('dry_run');
+  const [runMode, setRunMode] = useState<'dry_run' | 'live'>('live');
   const defaultInputs = useMemo(
     () => buildDefaultInputs(agent.inputs),
     [agent.inputs]
@@ -487,6 +515,26 @@ export function AgentForgeView({
     }
   }
 
+  async function handlePromoteAgent(targetEnvironment: AgentLifecycleStage) {
+    setPromoting(true);
+    setPromotionError(null);
+    try {
+      const promoted = await api.promoteAgent(agent.id, targetEnvironment);
+      onAgentUpdated(promoted);
+      onAgentPromoted?.(promoted);
+      onToast(
+        `Agent "${promoted.name}" promoted to ${targetEnvironment.toUpperCase()}.`
+      );
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : 'Failed to promote agent';
+      setPromotionError(msg);
+      onToast(msg, true);
+    } finally {
+      setPromoting(false);
+    }
+  }
+
   async function handleRunAgent() {
     setRunningNow(true);
     setApprovalNote('');
@@ -498,12 +546,17 @@ export function AgentForgeView({
       });
       setRuns((prev) => [run, ...prev.filter((r) => r.id !== run.id)]);
       setSelectedRunId(run.id);
+      await onRunMutated?.();
       if (run.status === 'awaiting_approval') {
         onToast(
-          'Execution paused at Maker-Checker Approval Gate — review and sign off below.'
+          'Execution paused at Maker-Checker Approval Gate — review and countersign below or in the Approval Queue.'
         );
       } else if (run.status === 'completed') {
-        onToast(`Agent run completed (${runMode === 'live' ? 'Live' : 'Dry-Run'}).`);
+        onToast(
+          runMode === 'live'
+            ? 'Live execution completed — inspect real mutations in Live Bank Systems Monitor!'
+            : 'Agent dry-run completed.'
+        );
       } else {
         onToast(`Agent run finished with status: ${run.status}.`);
       }
@@ -524,16 +577,21 @@ export function AgentForgeView({
       const updatedRun = await api.decideApproval(agent.id, activeRun.id, {
         approved,
         note: approvalNote.trim() || undefined,
+        approverRole: activeOperator.role,
+        approverName: activeOperator.name,
       });
       setRuns((prev) =>
         prev.map((r) => (r.id === updatedRun.id ? updatedRun : r))
       );
       setApprovalNote('');
+      await onRunMutated?.();
       if (approved) {
         onToast(
           updatedRun.status === 'awaiting_approval'
-            ? 'Approved! Execution advanced to the next Maker-Checker gate.'
-            : 'Approved! Agent resumed and completed execution.'
+            ? 'Countersigned! Execution advanced to the next Maker-Checker gate.'
+            : activeRun.mode === 'live'
+              ? 'Approved & Released! Live connected bank systems updated.'
+              : 'Approved! Agent resumed and completed execution.'
         );
       } else {
         onToast('Rejected — agent execution halted safely.');
@@ -561,6 +619,24 @@ export function AgentForgeView({
     onToast(`Downloaded ${bundle.filename}`);
   }
 
+  const currentEnv: AgentLifecycleStage = agent.environment ?? 'draft';
+  const isMakerOrAuditor =
+    activeOperator.role === 'maker' || activeOperator.role === 'auditor';
+
+  const connectorById = useMemo(() => {
+    const map = new Map<string, EnterpriseConnector>();
+    for (const c of connectors) {
+      map.set(c.id, c);
+    }
+    return map;
+  }, [connectors]);
+
+  function handleSelectGraphStep(step: AgentBlueprintStep) {
+    setSelectedBlueprintStepId(step.id);
+    const el = document.getElementById(`blueprint-step-${step.id}`);
+    el?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  }
+
   return (
     <div className="forge-stage">
       {/* Executive Agent Dossier Header */}
@@ -579,6 +655,17 @@ export function AgentForgeView({
                 <h1 className="dossier-name">{agent.name}</h1>
                 <span className="dossier-codename">{agent.codename}</span>
                 <span className="tag">v{agent.version}</span>
+                <span
+                  className={`tag mono ${
+                    currentEnv === 'production'
+                      ? 'tag-ready'
+                      : currentEnv === 'staging'
+                        ? 'tag-amber'
+                        : 'tag-slate'
+                  }`}
+                >
+                  {currentEnv.toUpperCase()}
+                </span>
                 <select
                   aria-label="Agent status"
                   className="select"
@@ -635,6 +722,7 @@ export function AgentForgeView({
               </button>
             )}
             <button
+              id="btn-agent-edit-identity"
               type="button"
               className="btn btn-sm"
               onClick={() => {
@@ -649,6 +737,7 @@ export function AgentForgeView({
               {isEditingIdentity ? 'Close Editor' : 'Edit Identity'}
             </button>
             <button
+              id="btn-agent-open-console"
               type="button"
               className="btn btn-sm btn-ready"
               onClick={() => setActiveTab('console')}
@@ -657,6 +746,7 @@ export function AgentForgeView({
               Run & Test
             </button>
             <button
+              id="btn-agent-open-export"
               type="button"
               className="btn btn-sm btn-primary"
               onClick={() => setActiveTab('export')}
@@ -670,6 +760,7 @@ export function AgentForgeView({
         {/* Dossier Navigation Tabs */}
         <div className="dossier-tabs" role="tablist">
           <button
+            id="agent-tab-overview"
             type="button"
             role="tab"
             aria-selected={activeTab === 'overview'}
@@ -680,6 +771,7 @@ export function AgentForgeView({
             Overview & Blueprint
           </button>
           <button
+            id="agent-tab-prompt"
             type="button"
             role="tab"
             aria-selected={activeTab === 'prompt'}
@@ -690,6 +782,7 @@ export function AgentForgeView({
             System Prompt & Specs
           </button>
           <button
+            id="agent-tab-console"
             type="button"
             role="tab"
             aria-selected={activeTab === 'console'}
@@ -705,6 +798,7 @@ export function AgentForgeView({
             )}
           </button>
           <button
+            id="agent-tab-export"
             type="button"
             role="tab"
             aria-selected={activeTab === 'export'}
@@ -720,6 +814,136 @@ export function AgentForgeView({
       {/* TAB 1: OVERVIEW & BLUEPRINT */}
       {activeTab === 'overview' && (
         <>
+          {/* Enterprise Lifecycle Promotion Bar */}
+          <section
+            className="lifecycle-bar"
+            aria-label="Agent Lifecycle Promotion"
+          >
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+              <div className="lifecycle-track">
+                <span
+                  className={`lifecycle-node ${
+                    currentEnv === 'draft'
+                      ? 'is-current'
+                      : 'is-passed'
+                  }`}
+                >
+                  {currentEnv !== 'draft' && <Check size={12} />}
+                  01 Draft
+                </span>
+                <span className="lifecycle-sep">→</span>
+                <span
+                  className={`lifecycle-node ${
+                    currentEnv === 'staging'
+                      ? 'is-current'
+                      : currentEnv === 'production'
+                        ? 'is-passed'
+                        : ''
+                  }`}
+                >
+                  {currentEnv === 'production' && <Check size={12} />}
+                  02 Staging
+                </span>
+                <span className="lifecycle-sep">→</span>
+                <span
+                  className={`lifecycle-node ${
+                    currentEnv === 'production' ? 'is-current is-prod' : ''
+                  }`}
+                >
+                  {currentEnv === 'production' && <ShieldCheck size={12} />}
+                  03 Production
+                </span>
+              </div>
+              <div
+                style={{
+                  fontSize: 'var(--text-xs)',
+                  color: 'var(--ink-muted)',
+                  display: 'flex',
+                  gap: 10,
+                  flexWrap: 'wrap',
+                }}
+              >
+                <span>
+                  Operator:{' '}
+                  <strong>
+                    {activeOperator.name} ({activeOperator.role.toUpperCase()})
+                  </strong>
+                </span>
+                {agent.createdBy && <span>· Forged by {agent.createdBy}</span>}
+                {agent.approvedBy && (
+                  <span>· Prod Certified by {agent.approvedBy}</span>
+                )}
+              </div>
+              {promotionError && (
+                <div
+                  style={{
+                    fontSize: 'var(--text-xs)',
+                    color: 'var(--accent-signal)',
+                    fontWeight: 600,
+                  }}
+                >
+                  {promotionError}
+                </div>
+              )}
+            </div>
+
+            <div className="lifecycle-actions">
+              {currentEnv === 'draft' && (
+                <button
+                  id="btn-promote-staging"
+                  type="button"
+                  className="btn btn-sm btn-primary"
+                  disabled={promoting}
+                  onClick={() => void handlePromoteAgent('staging')}
+                >
+                  {promoting ? (
+                    <span className="spinner" />
+                  ) : (
+                    <ArrowUpRight size={14} />
+                  )}
+                  Promote to Staging
+                </button>
+              )}
+
+              {currentEnv === 'staging' && (
+                <>
+                  {isMakerOrAuditor && onSwitchToChecker && (
+                    <button
+                      id="btn-promote-switch-checker"
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={onSwitchToChecker}
+                    >
+                      <UserCheck size={13} />
+                      Switch to VP Checker
+                    </button>
+                  )}
+                  <button
+                    id="btn-promote-production"
+                    type="button"
+                    className="btn btn-sm btn-ready"
+                    disabled={promoting}
+                    onClick={() => void handlePromoteAgent('production')}
+                  >
+                    {promoting ? (
+                      <span className="spinner" />
+                    ) : (
+                      <Rocket size={14} />
+                    )}
+                    Promote to Production
+                  </button>
+                </>
+              )}
+
+              {currentEnv === 'production' && (
+                <span className="tag tag-ready">
+                  <ShieldCheck size={13} />
+                  Production Certified · Echoform Workforce
+                </span>
+              )}
+            </div>
+          </section>
+
           {isEditingIdentity && (
             <section className="panel" aria-label="Edit agent identity">
               <div className="panel-header">
@@ -909,6 +1133,16 @@ export function AgentForgeView({
                     </p>
                   )}
 
+                  {/* Visual Branching Workflow DAG */}
+                  <div style={{ marginBottom: 18 }}>
+                    <VisualBlueprintGraph
+                      agent={agent}
+                      connectors={connectors}
+                      selectedStepId={selectedBlueprintStepId}
+                      onSelectStep={handleSelectGraphStep}
+                    />
+                  </div>
+
                   <div className="blueprint-flow">
                     {sortedBlueprint.map((step) => {
                       const capMeta = CAPABILITY_META[step.capability] ?? {
@@ -918,13 +1152,16 @@ export function AgentForgeView({
                       const paramEntries = Object.entries(
                         step.actionParams ?? {}
                       );
+                      const isSelected = selectedBlueprintStepId === step.id;
 
                       return (
                         <article
                           key={step.id}
+                          id={`blueprint-step-${step.id}`}
                           className={`blueprint-step ${
                             step.requiresHumanApproval ? 'has-approval' : ''
-                          }`}
+                          } ${isSelected ? 'is-selected' : ''}`}
+                          onClick={() => setSelectedBlueprintStepId(step.id)}
                         >
                           <div className="blueprint-step-num">
                             {String(step.order).padStart(2, '0')}
@@ -1100,39 +1337,66 @@ export function AgentForgeView({
                 </div>
                 <div className="panel-body">
                   <div className="spec-list">
-                    {agent.tools.map((tool) => (
-                      <div key={tool.id} className="spec-row">
-                        <div className="spec-row-head">
-                          <span className="spec-row-title">
-                            <Wrench
-                              size={12}
-                              style={{ marginRight: 6, verticalAlign: -1 }}
-                            />
-                            {tool.name}
-                          </span>
-                          <span
-                            className={`tag ${
-                              tool.status === 'ready'
-                                ? 'tag-ready'
-                                : tool.status === 'needs_config'
-                                  ? 'tag-amber'
-                                  : ''
-                            }`}
-                          >
-                            {tool.status}
-                          </span>
-                        </div>
-                        <p className="spec-row-desc">{tool.description}</p>
-                        <div className="blueprint-meta-row">
-                          <span className="mono">{tool.capability}</span>
-                          {tool.requiresApproval && (
-                            <span className="tag tag-amber">
-                              Requires Approval
+                    {agent.tools.map((tool) => {
+                      const boundConnector = tool.connectorId
+                        ? connectorById.get(tool.connectorId)
+                        : undefined;
+                      return (
+                        <div key={tool.id} className="spec-row">
+                          <div className="spec-row-head">
+                            <span className="spec-row-title">
+                              <Wrench
+                                size={12}
+                                style={{ marginRight: 6, verticalAlign: -1 }}
+                              />
+                              {tool.name}
+                            </span>
+                            {boundConnector ? (
+                              <span
+                                className={`ent-status-pill is-${boundConnector.status}`}
+                              >
+                                <span
+                                  className={`ent-led is-${boundConnector.status}`}
+                                />
+                                {boundConnector.status === 'sandbox_live'
+                                  ? 'LIVE'
+                                  : boundConnector.status}
+                              </span>
+                            ) : (
+                              <span
+                                className={`tag ${
+                                  tool.status === 'ready'
+                                    ? 'tag-ready'
+                                    : tool.status === 'needs_config'
+                                      ? 'tag-amber'
+                                      : ''
+                                }`}
+                              >
+                                {tool.status}
+                              </span>
+                            )}
+                          </div>
+                          <p className="spec-row-desc">{tool.description}</p>
+                          <div className="blueprint-meta-row">
+                            <span className="mono">{tool.capability}</span>
+                            {tool.requiresApproval && (
+                              <span className="tag tag-amber">
+                                Requires Approval
+                              </span>
+                            )}
+                          </div>
+                          {boundConnector && (
+                            <span
+                              className="param-pill"
+                              title={boundConnector.vaultSecretPath}
+                            >
+                              {boundConnector.name} ·{' '}
+                              {boundConnector.vaultSecretPath}
                             </span>
                           )}
                         </div>
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 </div>
               </section>
@@ -1326,6 +1590,18 @@ export function AgentForgeView({
               <div className="panel-body">
                 <div className="mode-switch" role="group" aria-label="Execution mode">
                   <button
+                    id="btn-mode-live"
+                    type="button"
+                    className={`mode-switch-btn ${
+                      runMode === 'live' ? 'is-active' : ''
+                    }`}
+                    onClick={() => setRunMode('live')}
+                  >
+                    <strong>Live Execution (Enterprise)</strong>
+                    <span>Mutates connected CoreBank, Mail, Recon & Portal</span>
+                  </button>
+                  <button
+                    id="btn-mode-dry-run"
                     type="button"
                     className={`mode-switch-btn ${
                       runMode === 'dry_run' ? 'is-active' : ''
@@ -1334,16 +1610,6 @@ export function AgentForgeView({
                   >
                     <strong>Safe Dry-Run</strong>
                     <span>Simulates actions & previews outputs</span>
-                  </button>
-                  <button
-                    type="button"
-                    className={`mode-switch-btn ${
-                      runMode === 'live' ? 'is-active' : ''
-                    }`}
-                    onClick={() => setRunMode('live')}
-                  >
-                    <strong>Live Execution</strong>
-                    <span>Runs real SMTP/HTTP/local steps</span>
                   </button>
                 </div>
 
@@ -1409,8 +1675,9 @@ export function AgentForgeView({
                   )}
                 </div>
 
-                <div style={{ marginTop: 18 }}>
+                <div style={{ marginTop: 18, display: 'flex', flexDirection: 'column', gap: 8 }}>
                   <button
+                    id="btn-execute-agent-run"
                     type="button"
                     className={`btn btn-lg ${
                       runMode === 'live' ? 'btn-signal' : 'btn-ready'
@@ -1428,11 +1695,23 @@ export function AgentForgeView({
                       <>
                         <Play size={16} />
                         {runMode === 'live'
-                          ? 'Run Agent (Live Mode)'
-                          : 'Run Agent (Dry-Run)'}
+                          ? 'Run Live (Connected Enterprise Systems)'
+                          : 'Run Safe Dry-Run'}
                       </>
                     )}
                   </button>
+                  {onOpenLiveSystems && (
+                    <button
+                      id="btn-console-sidebar-live-systems"
+                      type="button"
+                      className="btn btn-sm"
+                      style={{ width: '100%' }}
+                      onClick={onOpenLiveSystems}
+                    >
+                      <Activity size={13} />
+                      Open Live Bank Systems Monitor
+                    </button>
+                  )}
                 </div>
               </div>
             </section>
@@ -1450,8 +1729,8 @@ export function AgentForgeView({
                   </div>
                 ) : runs.length === 0 ? (
                   <p className="spec-row-desc">
-                    No executions recorded yet. Click Run Agent above to test
-                    your blueprint.
+                    No executions recorded yet. Click Run Live above to execute
+                    against connected Meridian Bank systems.
                   </p>
                 ) : (
                   <div className="run-history-list">
@@ -1473,7 +1752,11 @@ export function AgentForgeView({
                             <span className={`tag ${st.tagClass}`}>
                               {st.label}
                             </span>
-                            <span className="tag">
+                            <span
+                              className={`tag ${
+                                run.mode === 'live' ? 'tag-signal' : ''
+                              }`}
+                            >
                               {run.mode === 'live' ? 'LIVE' : 'DRY-RUN'}
                             </span>
                           </div>
@@ -1503,9 +1786,9 @@ export function AgentForgeView({
                   <Bot size={30} />
                   <h3>Ready to Execute {agent.name}</h3>
                   <p>
-                    Launch a Safe Dry-Run or Live Execution on the left to inspect
-                    real-time step logs, drafted artifacts, and interactive
-                    Maker-Checker human approvals.
+                    Launch a Live Execution (connected Enterprise Systems) or
+                    Safe Dry-Run on the left to inspect real-time step logs,
+                    policy guardrails, and Four-Eyes Maker-Checker approvals.
                   </p>
                 </div>
               </section>
@@ -1532,12 +1815,25 @@ export function AgentForgeView({
                           }}
                         >
                           Execution is safely paused before executing{' '}
-                          <code>{awaitingStep.capability}</code>. Review the
-                          generated preview below before authorizing.
+                          <code>{awaitingStep.capability}</code>
+                          {awaitingStep.connectorName
+                            ? ` via ${awaitingStep.connectorName}`
+                            : ''}
+                          . Review the generated preview below before
+                          authorizing.
                         </p>
                       </div>
                       <span className="tag tag-amber">PAUSED</span>
                     </div>
+
+                    {awaitingStep.policyTriggered && (
+                      <div className="approval-policy-strip">
+                        <ShieldAlert size={14} />
+                        <span>
+                          Policy Triggered: {awaitingStep.policyTriggered}
+                        </span>
+                      </div>
+                    )}
 
                     <div className="approval-checkpoint-prompt">
                       {awaitingStep.approvalPrompt ||
@@ -1566,6 +1862,7 @@ export function AgentForgeView({
                         <span style={{ fontWeight: 400 }}>(optional)</span>
                       </span>
                       <input
+                        id="console-approval-note"
                         type="text"
                         className="input"
                         placeholder="e.g., Verified IBAN and dual-control threshold — approved for dispatch"
@@ -1579,14 +1876,30 @@ export function AgentForgeView({
                       <span
                         style={{
                           fontSize: 'var(--text-xs)',
-                          color: 'var(--ink-secondary)',
+                          color: isMakerOrAuditor
+                            ? 'var(--accent-amber)'
+                            : 'var(--ink-secondary)',
+                          fontWeight: isMakerOrAuditor ? 600 : 400,
                         }}
                       >
-                        Your decision and timestamp are logged in the execution
-                        audit trail.
+                        {isMakerOrAuditor
+                          ? `Four-Eyes active: ${activeOperator.name} (${activeOperator.role}) cannot self-approve.`
+                          : `Signing as ${activeOperator.name} (${activeOperator.role.toUpperCase()}) into SHA-256 audit ledger.`}
                       </span>
                       <div className="stage-actions">
+                        {isMakerOrAuditor && onSwitchToChecker && (
+                          <button
+                            id="btn-switch-checker-console"
+                            type="button"
+                            className="btn btn-sm"
+                            onClick={onSwitchToChecker}
+                          >
+                            <UserCheck size={14} />
+                            Switch to VP Checker
+                          </button>
+                        )}
                         <button
+                          id="btn-console-reject"
                           type="button"
                           className="btn btn-signal"
                           disabled={decidingApproval}
@@ -1596,6 +1909,7 @@ export function AgentForgeView({
                           Reject & Halt
                         </button>
                         <button
+                          id="btn-console-approve"
                           type="button"
                           className="btn btn-ready"
                           disabled={decidingApproval}
@@ -1629,7 +1943,22 @@ export function AgentForgeView({
                       </p>
                     </div>
                     <div className="stage-actions">
-                      <span className="tag">
+                      {onOpenLiveSystems && (
+                        <button
+                          id="btn-open-live-systems-from-console"
+                          type="button"
+                          className="btn btn-sm"
+                          onClick={onOpenLiveSystems}
+                        >
+                          <Activity size={13} />
+                          Open Live Bank Systems Monitor
+                        </button>
+                      )}
+                      <span
+                        className={`tag ${
+                          activeRun.mode === 'live' ? 'tag-signal' : ''
+                        }`}
+                      >
                         {activeRun.mode === 'live' ? 'LIVE' : 'DRY-RUN'}
                       </span>
                       <span

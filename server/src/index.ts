@@ -10,18 +10,21 @@ const server = app.listen(PORT, HOST, () => {
   const counts = db.getCounts();
   console.log('');
   console.log('┌──────────────────────────────────────────────────────────┐');
-  console.log('│  Cloner — Multimodal Workflow-to-Agent Studio Server     │');
+  console.log('│  Echoform Control Plane Server                           │');
+  console.log('│  Capture • Workforce • Policy-as-Code • Live Sandbox     │');
   console.log('└──────────────────────────────────────────────────────────┘');
-  console.log(`  Listening : http://${HOST}:${PORT}`);
-  console.log(`  Database  : ${db.dbPath}`);
-  console.log(`  Uploads   : ${db.uploadsDir}`);
-  console.log(`  Provider  : ${settings.activeProvider} (${settings.privacyMode})`);
-  console.log(`  Records   : ${counts.sessionCount} session(s), ${counts.agentCount} agent(s)`);
+  console.log(`  Listening  : http://${HOST}:${PORT}`);
+  console.log(`  Database   : ${db.dbPath}`);
+  console.log(`  Uploads    : ${db.uploadsDir}`);
+  console.log(`  Provider   : ${settings.activeProvider} (${settings.privacyMode})`);
+  console.log(
+    `  Inventory  : ${counts.sessionCount} session(s), ${counts.agentCount} agent(s), ${counts.connectorCount} connector(s), ${counts.pendingApprovalCount} pending approval(s)`
+  );
   console.log('');
 });
 
 function shutdown(signal: string): void {
-  console.log(`\n[Cloner] Received ${signal}, shutting down cleanly...`);
+  console.log(`\n[Echoform] Received ${signal}, shutting down cleanly...`);
   server.close(() => {
     try {
       db.close();

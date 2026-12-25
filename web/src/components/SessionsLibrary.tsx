@@ -8,6 +8,7 @@ import {
   Monitor,
   Plus,
   Search,
+  ShieldCheck,
   Smartphone,
   Trash2,
 } from 'lucide-react';
@@ -105,15 +106,17 @@ export function SessionsLibrary({
     <div className="forge-stage">
       <div className="stage-intro">
         <div className="stage-intro-copy">
-          <span className="stage-eyebrow">Workflow Archive</span>
+          <span className="stage-eyebrow">Echoform Capture · Archive</span>
           <h1 className="stage-heading">Recorded Sessions</h1>
           <p className="stage-description">
-            Resume any screen & voice workflow capture, revisit extracted steps,
-            or jump straight into its forged AI agent.
+            Resume any screen & voice workflow capture, verify privacy-redacted
+            handoffs to Echoform Workforce, or jump straight into a forged AI
+            agent.
           </p>
         </div>
         <div className="stage-actions">
           <button
+            id="btn-sessions-new-recording"
             type="button"
             className="btn btn-primary"
             onClick={onNewCapture}
@@ -128,6 +131,7 @@ export function SessionsLibrary({
         <div className="search-box">
           <Search size={15} className="search-box-icon" />
           <input
+            id="sessions-search-input"
             type="search"
             className="input"
             placeholder="Search workflows, descriptions, or agents…"
@@ -170,7 +174,7 @@ export function SessionsLibrary({
             </h3>
             <p>
               {sessions.length === 0
-                ? 'Start a new screen + voice recording or load a realistic banking ops demo preset in Capture Studio.'
+                ? 'Start a new screen + voice recording or load a realistic banking ops demo preset in Echoform Capture.'
                 : 'Try adjusting your search keywords or platform filter.'}
             </p>
             <button
@@ -179,7 +183,7 @@ export function SessionsLibrary({
               onClick={onNewCapture}
             >
               <Plus size={15} />
-              Start Capture Studio
+              Start Echoform Capture
             </button>
           </div>
         </div>
@@ -215,9 +219,20 @@ export function SessionsLibrary({
                       <PlatformIcon platform={session.platform} />
                       {session.platform}
                     </span>
-                    <span className={`tag ${stageInfo.tagClass}`}>
-                      {stageInfo.label}
-                    </span>
+                    <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                      {session.handedOffAt && (
+                        <span
+                          className="tag tag-ready"
+                          title={`Handed off ${new Date(session.handedOffAt).toLocaleString()}`}
+                        >
+                          <ShieldCheck size={11} />
+                          Handed Off
+                        </span>
+                      )}
+                      <span className={`tag ${stageInfo.tagClass}`}>
+                        {stageInfo.label}
+                      </span>
+                    </div>
                   </div>
 
                   <h3 className="card-title">{session.title}</h3>

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import type {
+  AppMode,
   PlatformType,
   RecordingSession,
   SessionStage,
@@ -11,20 +12,28 @@ import {
   Layers,
   Monitor,
   Pencil,
+  ShieldCheck,
   Smartphone,
 } from 'lucide-react';
 
 export interface PipelineHeaderProps {
   session: RecordingSession | null;
+  appMode?: AppMode;
   onSelectStage: (stage: SessionStage) => void;
   onRenameSession: (title: string) => void;
 }
 
-const STAGES: Array<{ id: SessionStage; num: string; label: string }> = [
+const ALL_STAGES: Array<{ id: SessionStage; num: string; label: string }> = [
   { id: 'capture', num: '01', label: 'Record' },
   { id: 'understand', num: '02', label: 'Understand' },
   { id: 'interview', num: '03', label: 'Interview' },
   { id: 'agent', num: '04', label: 'Agent' },
+];
+
+const CAPTURE_STAGES: Array<{ id: SessionStage; num: string; label: string }> = [
+  { id: 'capture', num: '01', label: 'Record' },
+  { id: 'understand', num: '02', label: 'Understand' },
+  { id: 'interview', num: '03', label: 'Interview & Handoff' },
 ];
 
 const STAGE_RANK: Record<SessionStage, number> = {
@@ -60,6 +69,7 @@ function getPlatformBadge(platform: PlatformType): {
 
 export function PipelineHeader({
   session,
+  appMode = 'capture',
   onSelectStage,
   onRenameSession,
 }: PipelineHeaderProps) {
@@ -90,6 +100,7 @@ export function PipelineHeader({
     }
   };
 
+  const stages = appMode === 'capture' ? CAPTURE_STAGES : ALL_STAGES;
   const activeStage: SessionStage = session?.stage ?? 'capture';
   const activeRank = STAGE_RANK[activeStage];
 
@@ -114,6 +125,7 @@ export function PipelineHeader({
       return (
         Boolean(session.agentId) ||
         session.status === 'ready_to_build' ||
+        session.status === 'handed_off' ||
         session.status === 'agent_built' ||
         session.stage === 'agent'
       );
@@ -137,6 +149,7 @@ export function PipelineHeader({
       const answered = session.questions.filter((q) => Boolean(q.answer)).length;
       return (
         (session.questions.length > 0 && answered === session.questions.length) ||
+        Boolean(session.handoff) ||
         Boolean(session.agentId)
       );
     }
@@ -186,7 +199,9 @@ export function PipelineHeader({
             )
           ) : (
             <div className="pipeline-title-btn" style={{ cursor: 'default' }}>
-              <span className="pipeline-title-text">New Workflow Capture</span>
+              <span className="pipeline-title-text">
+                Echoform Capture · New Workflow
+              </span>
             </div>
           )}
 
@@ -203,10 +218,20 @@ export function PipelineHeader({
                     {formatDurationShort(session.durationMs)}
                   </span>
                 )}
+                {session.handoff && (
+                  <span
+                    className="tag tag-ready mono"
+                    title={`SHA-256: ${session.handoff.packageDigestSha256}`}
+                  >
+                    <ShieldCheck size={11} />
+                    Handed Off · {session.handoff.packageDigestSha256.slice(0, 8)}
+                  </span>
+                )}
               </>
             ) : (
               <span className="pipeline-sub-hint">
-                Record desktop, mobile, or multi-app operations with voice explanation
+                Record desktop, mobile, or multi-app operations with voice
+                narration and on-device privacy redaction
               </span>
             )}
           </div>
@@ -214,7 +239,7 @@ export function PipelineHeader({
       </div>
 
       <nav className="pipeline-stepper" aria-label="Workflow pipeline stages">
-        {STAGES.map((step, index) => {
+        {stages.map((step, index) => {
           const unlocked = isStageUnlocked(step.id);
           const completed = isStageCompleted(step.id);
           const isActive = activeStage === step.id;
@@ -247,7 +272,7 @@ export function PipelineHeader({
                 )}
                 <span>{step.label}</span>
               </button>
-              {index < STAGES.length - 1 && (
+              {index < stages.length - 1 && (
                 <span className="pipeline-step-sep" aria-hidden="true">
                   →
                 </span>

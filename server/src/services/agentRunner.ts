@@ -1,17 +1,90 @@
+import crypto from 'node:crypto';
 import nodemailer from 'nodemailer';
 import type {
   AgentBlueprintStep,
   AgentRun,
   AgentSpec,
+  EnterpriseConnector,
   RunArtifact,
   RunStepLog,
+  SandboxWireRecord,
+  UserRole,
 } from '@cloner/shared';
 import { ClonerDatabase, createId, type InternalSettings } from '../db/database.js';
+import { DEFAULT_ACTOR, type ActorContext } from './actorContext.js';
+import { findBestConnectorForCapability } from './agentSynthesizer.js';
 import { callStructuredAI, getEffectiveProvider } from './aiProviders.js';
+import { appendAudit } from './auditService.js';
+
+export class HttpError extends Error {
+  public readonly status: number;
+
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = 'HttpError';
+    this.status = status;
+  }
+}
 
 interface ExecutionContext {
   inputs: Record<string, unknown>;
   stepOutputs: Record<string, unknown>;
+}
+
+function hydrateContextFromCompletedSteps(
+  priorSteps: RunStepLog[],
+  stepOutputs: Record<string, unknown>,
+  inputs: Record<string, unknown>
+): void {
+  for (const s of priorSteps) {
+    if (s.status !== 'completed') continue;
+    if (s.outputSummary) {
+      stepOutputs[`step_${s.order}_summary`] = s.outputSummary;
+      stepOutputs[s.stepId] = s.outputSummary;
+    }
+    for (const art of s.artifacts ?? []) {
+      if (art.type !== 'json') continue;
+      try {
+        const parsed = JSON.parse(art.content) as Record<string, unknown>;
+        const extracted =
+          (parsed.extractedMessage as Record<string, unknown> | undefined) ?? parsed;
+        const wireRef =
+          extracted.wireRef ?? parsed.wireRef ?? extracted.referenceId ?? parsed.referenceId;
+        if (typeof wireRef === 'string' && wireRef.trim()) {
+          stepOutputs.wire_ref = wireRef.trim();
+          stepOutputs.reference_id = wireRef.trim();
+          if (!inputs.reference_id) inputs.reference_id = wireRef.trim();
+        }
+        const counterparty = extracted.counterparty ?? parsed.counterparty;
+        if (typeof counterparty === 'string' && counterparty.trim()) {
+          stepOutputs.counterparty_name = counterparty.trim();
+          if (!inputs.counterparty_name) inputs.counterparty_name = counterparty.trim();
+        }
+        const instructed = extracted.instructedAmount ?? parsed.instructedAmount;
+        if (typeof instructed === 'number') {
+          stepOutputs.instructed_amount = instructed;
+        }
+        const settled = extracted.settledAmount ?? parsed.settledAmount;
+        if (typeof settled === 'number') {
+          stepOutputs.settled_amount = settled;
+        }
+        const variance = extracted.varianceAmount ?? parsed.varianceAmount;
+        if (typeof variance === 'number') {
+          stepOutputs.variance_amount = variance;
+        }
+        const holdRef = parsed.holdReference ?? extracted.holdReference;
+        if (typeof holdRef === 'string' && holdRef.trim()) {
+          stepOutputs.hold_reference = holdRef.trim();
+        }
+        const caseId = parsed.caseId ?? extracted.caseId;
+        if (typeof caseId === 'string' && caseId.trim()) {
+          stepOutputs.case_id = caseId.trim();
+        }
+      } catch {
+        // Ignore non-JSON artifacts
+      }
+    }
+  }
 }
 
 function buildEffectiveContext(
@@ -30,7 +103,6 @@ function buildEffectiveContext(
           : specInput.exampleValue;
     }
   }
-  // Include any ad-hoc runtime inputs passed by caller
   for (const [k, v] of Object.entries(rawInputs)) {
     if (v !== undefined && v !== '') {
       inputs[k] = v;
@@ -38,12 +110,7 @@ function buildEffectiveContext(
   }
 
   const stepOutputs: Record<string, unknown> = {};
-  for (const s of priorSteps) {
-    if (s.status === 'completed' && s.outputSummary) {
-      stepOutputs[`step_${s.order}_summary`] = s.outputSummary;
-      stepOutputs[s.stepId] = s.outputSummary;
-    }
-  }
+  hydrateContextFromCompletedSteps(priorSteps, stepOutputs, inputs);
 
   return { inputs, stepOutputs };
 }
@@ -87,6 +154,43 @@ function parseNumeric(value: unknown, fallback = 0): number {
   return fallback;
 }
 
+function extractWireRefCandidate(
+  resolvedParams: Record<string, unknown>,
+  ctx: ExecutionContext
+): string | undefined {
+  const rawCandidates: unknown[] = [
+    ctx.stepOutputs.wire_ref,
+    ctx.inputs.wire_ref,
+    resolvedParams.wireRef,
+    resolvedParams.referenceId,
+    resolvedParams.lookupValue,
+    resolvedParams.searchFilter,
+    ctx.inputs.reference_id,
+    ctx.inputs.item_identifier,
+  ];
+  if (resolvedParams.fields && typeof resolvedParams.fields === 'object') {
+    const f = resolvedParams.fields as Record<string, unknown>;
+    rawCandidates.push(f.wireRef, f.referenceId);
+  }
+  for (const candidate of rawCandidates) {
+    if (typeof candidate !== 'string') continue;
+    const match = candidate.match(/\b(WR-\d+)\b/i);
+    if (match?.[1]) return match[1].toUpperCase();
+  }
+  for (const candidate of rawCandidates) {
+    if (typeof candidate === 'string' && candidate.trim() && !candidate.includes('{{')) {
+      return candidate.trim();
+    }
+  }
+  return undefined;
+}
+
+function extractEmailsFromField(raw: unknown): string[] {
+  if (typeof raw !== 'string') return [];
+  const matches = raw.match(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g);
+  return matches ? matches.map((m) => m.trim().toLowerCase()) : [];
+}
+
 function isSafeExternalHttpUrl(rawUrl: string): boolean {
   try {
     const parsed = new URL(rawUrl);
@@ -112,12 +216,41 @@ function isSafeExternalHttpUrl(rawUrl: string): boolean {
   }
 }
 
-function formatEmailPreview(params: Record<string, unknown>, smtpFrom?: string): string {
-  const from = smtpFrom || 'cloner-agent@operations.local';
-  const to = String(params.to ?? 'ops-review@company.com');
+function enrichEmailBody(
+  baseBody: string,
+  ctx: ExecutionContext,
+  wire: SandboxWireRecord | null
+): string {
+  const extras: string[] = [];
+  if (wire) {
+    extras.push(
+      `Live CoreBank Record: ${wire.wireRef} | Counterparty: ${wire.counterparty} | Instructed: $${wire.instructedAmount.toLocaleString(
+        'en-US'
+      )} | Settled: $${wire.settledAmount.toLocaleString(
+        'en-US'
+      )} | Variance: $${wire.varianceAmount.toLocaleString('en-US')} | Status: ${wire.status}`
+    );
+  }
+  if (ctx.stepOutputs.hold_reference) {
+    extras.push(`CoreBank Hold Reference: ${String(ctx.stepOutputs.hold_reference)}`);
+  }
+  if (ctx.stepOutputs.case_id) {
+    extras.push(`Compliance Exception Case: ${String(ctx.stepOutputs.case_id)}`);
+  }
+  if (extras.length === 0) return baseBody;
+  return `${baseBody}\n\n--- Echoform Live Bank-Ops Evidence ---\n${extras.join('\n')}`;
+}
+
+function formatEmailPreview(
+  params: Record<string, unknown>,
+  smtpFrom?: string,
+  enrichedBody?: string
+): string {
+  const from = smtpFrom || 'echoform-ops@meridianbank.internal';
+  const to = String(params.to ?? 'wire-compliance@meridianbank.internal');
   const cc = params.cc ? String(params.cc) : '';
   const subject = String(params.subject ?? 'Operational Escalation Notice');
-  const body = String(params.body ?? 'Automated workflow notification.');
+  const body = enrichedBody ?? String(params.body ?? 'Automated workflow notification.');
   return [
     `From: ${from}`,
     `To: ${to}`,
@@ -133,27 +266,26 @@ function formatEmailPreview(params: Record<string, unknown>, smtpFrom?: string):
 
 function buildDesktopAutomationScript(
   step: AgentBlueprintStep,
-  params: Record<string, unknown>
+  params: Record<string, unknown>,
+  wire?: SandboxWireRecord | null
 ): string {
-  const appName = String(params.appName ?? 'Desktop Application');
-  const target = String(params.targetElement ?? 'Main Window');
-  const lookup = String(params.lookupValue ?? '');
-  return `# Cross-Platform Desktop UI Automation Plan (Cloner Runtime)
+  const appName = String(params.appName ?? 'CoreBank Desktop');
+  const target = String(params.targetElement ?? 'Nostro Settlement Ledger');
+  const lookup = wire?.wireRef ?? String(params.lookupValue ?? '');
+  return `# Cross-Platform Desktop UI Automation Plan (Echoform Runtime)
 # Target App: ${appName}
 # Element: ${target}
 # Action: ${String(params.action ?? step.title)}
+${wire ? `# CoreBank Live Wire: ${wire.wireRef} | ${wire.counterparty} | Variance: $${wire.varianceAmount.toLocaleString('en-US')} | Status: ${wire.status}` : ''}
 
-# --- Windows (PowerShell UI Automation) ---
+# --- Windows (PowerShell UI Automation / FlaUI) ---
 $app = Get-Process | Where-Object { $_.MainWindowTitle -like "*${appName.split(' ')[0]}*" } | Select-Object -First 1
 if (-not $app) { Start-Process "${appName}" }
-# Focus "${target}" and populate "${lookup}"
+# Focus "${target}", query "${lookup}", and place dual-control HOLD if variance exceeds policy cap.
 
 # --- macOS (AppleScript / System Events) ---
 # tell application "${appName}" to activate
 # tell application "System Events" to keystroke "${lookup}"
-
-# --- Linux (xdotool) ---
-# xdotool search --name "${appName.split(' ')[0]}" windowactivate --sync type --clearmodifiers "${lookup}"
 `;
 }
 
@@ -178,28 +310,41 @@ adb shell input text "${refId}"
 
 function buildBrowserAutomationScript(
   step: AgentBlueprintStep,
-  params: Record<string, unknown>
+  params: Record<string, unknown>,
+  wire?: SandboxWireRecord | null
 ): string {
-  const url = String(params.url ?? 'https://portal.internal.local/cases');
-  const fields = JSON.stringify(params.fields ?? {}, null, 2);
+  const url = String(params.url ?? 'https://compliance.meridianbank.internal/portal/exceptions');
+  const fields = JSON.stringify(
+    wire
+      ? {
+          wireRef: wire.wireRef,
+          counterparty: wire.counterparty,
+          varianceAmount: wire.varianceAmount,
+          holdReference: wire.holdReference ?? 'PENDING',
+        }
+      : (params.fields ?? {}),
+    null,
+    2
+  );
   return `// Playwright Browser Automation Step — ${step.title}
 await page.goto(${JSON.stringify(url)}, { waitUntil: 'networkidle' });
 const payload = ${fields};
-// Populate portal fields in "${String(params.appName ?? 'Web Portal')}" (${String(
-    params.targetElement ?? 'Case Form'
+// Populate portal fields in "${String(params.appName ?? 'Compliance & Sanctions Portal')}" (${String(
+    params.targetElement ?? 'Exception Case Form'
   )})
 await page.waitForSelector('form, [role="main"]');
-// Submit after dual-control sign-off
+// Submit Tier-2 Compliance Exception Case after dual-control sign-off
 `;
 }
 
 function runSpreadsheetReconciliation(
   params: Record<string, unknown>,
-  ctx: ExecutionContext
+  ctx: ExecutionContext,
+  policyThreshold: number
 ): { summary: string; artifact: RunArtifact; computed: Record<string, unknown> } {
   const threshold = parseNumeric(
     params.thresholdAmount ?? ctx.inputs.escalation_threshold,
-    10_000
+    policyThreshold
   );
   const rawCsv = typeof ctx.inputs.csv_data === 'string' ? ctx.inputs.csv_data.trim() : '';
 
@@ -245,7 +390,6 @@ function runSpreadsheetReconciliation(
     };
   }
 
-  // Reconcile single transaction/variance inputs cleanly
   const observedAmount = parseNumeric(
     params.observedAmount ?? ctx.inputs.transaction_amount,
     42_500
@@ -258,7 +402,7 @@ function runSpreadsheetReconciliation(
       : observedAmount;
   const exceedsThreshold = Math.abs(variance) >= threshold;
   const referenceId = String(params.referenceId ?? ctx.inputs.reference_id ?? 'WR-88412');
-  const workbook = String(params.workbook ?? 'Daily_Reconciliation.xlsx');
+  const workbook = String(params.workbook ?? 'Daily_Wire_Recon_Dec25.xlsx');
 
   const report = {
     workbook,
@@ -286,25 +430,59 @@ function runSpreadsheetReconciliation(
 }
 
 function buildApprovalPreview(
+  db: ClonerDatabase,
   step: AgentBlueprintStep,
   resolvedParams: Record<string, unknown>,
-  settings: InternalSettings
+  settings: InternalSettings,
+  ctx: ExecutionContext
 ): RunArtifact[] {
+  const wireRef = extractWireRefCandidate(resolvedParams, ctx);
+  const liveWire = wireRef ? db.getWire(wireRef) : null;
+
   switch (step.capability) {
-    case 'email.send':
+    case 'email.send': {
+      const enriched = enrichEmailBody(
+        String(resolvedParams.body ?? 'Automated workflow escalation.'),
+        ctx,
+        liveWire
+      );
       return [
         {
-          label: 'Pending Email Draft (Awaiting Approval)',
+          label: 'Pending Email Draft (Awaiting Dual-Control Approval)',
           type: 'email_preview',
-          content: formatEmailPreview(resolvedParams, settings.smtpFrom),
+          content: formatEmailPreview(resolvedParams, settings.smtpFrom, enriched),
         },
       ];
+    }
     case 'desktop.action':
       return [
+        ...(liveWire
+          ? [
+              {
+                label: `CoreBank Live Wire Snapshot (${liveWire.wireRef} — Proposed HOLD)`,
+                type: 'json' as const,
+                content: JSON.stringify(
+                  {
+                    proposedAction: 'PLACE_WIRE_HOLD (UNRECONCILED → HOLD_PLACED)',
+                    wireRef: liveWire.wireRef,
+                    counterparty: liveWire.counterparty,
+                    accountNumber: liveWire.accountNumber,
+                    instructedAmount: liveWire.instructedAmount,
+                    settledAmount: liveWire.settledAmount,
+                    varianceAmount: liveWire.varianceAmount,
+                    currentStatus: liveWire.status,
+                    cutoffWindow: liveWire.cutoffWindow,
+                  },
+                  null,
+                  2
+                ),
+              },
+            ]
+          : []),
         {
-          label: `Pending Desktop Action Plan (${String(resolvedParams.appName ?? 'Desktop')})`,
+          label: `Pending Desktop Action Plan (${String(resolvedParams.appName ?? 'CoreBank Desktop')})`,
           type: 'script',
-          content: buildDesktopAutomationScript(step, resolvedParams),
+          content: buildDesktopAutomationScript(step, resolvedParams, liveWire),
         },
       ];
     case 'mobile.action':
@@ -318,9 +496,23 @@ function buildApprovalPreview(
     case 'browser.automate':
       return [
         {
-          label: `Pending Portal Submission (${String(resolvedParams.appName ?? 'Web Portal')})`,
+          label: `Pending Compliance Portal Filing (${String(resolvedParams.appName ?? 'Compliance Portal')})`,
           type: 'json',
-          content: JSON.stringify(resolvedParams, null, 2),
+          content: JSON.stringify(
+            liveWire
+              ? {
+                  portal: 'Meridian Compliance & Sanctions Portal',
+                  wireRef: liveWire.wireRef,
+                  counterparty: liveWire.counterparty,
+                  varianceAmount: liveWire.varianceAmount,
+                  holdReference: ctx.stepOutputs.hold_reference ?? liveWire.holdReference ?? 'PENDING',
+                  proposedSeverity: Math.abs(liveWire.varianceAmount) >= 25_000 ? 'HIGH' : 'MEDIUM',
+                  sanctionsScreen: 'OFAC / EU / UN Auto-Screen',
+                }
+              : resolvedParams,
+            null,
+            2
+          ),
         },
       ];
     default:
@@ -334,7 +526,44 @@ function buildApprovalPreview(
   }
 }
 
+function resolveStepConnector(
+  bpStep: AgentBlueprintStep,
+  resolvedParams: Record<string, unknown>,
+  connectors: EnterpriseConnector[]
+): EnterpriseConnector | undefined {
+  if (bpStep.connectorId) {
+    const exact = connectors.find((c) => c.id === bpStep.connectorId);
+    if (exact) return exact;
+  }
+  const appHint = String(resolvedParams.appName ?? resolvedParams.mailbox ?? resolvedParams.provider ?? '');
+  return findBestConnectorForCapability(bpStep.capability, connectors, appHint);
+}
+
+function evaluateObservedVariance(
+  db: ClonerDatabase,
+  resolvedParams: Record<string, unknown>,
+  ctx: ExecutionContext
+): number {
+  if (typeof ctx.stepOutputs.variance_amount === 'number') {
+    return Math.abs(ctx.stepOutputs.variance_amount);
+  }
+  const wireRef = extractWireRefCandidate(resolvedParams, ctx);
+  if (wireRef) {
+    const wire = db.getWire(wireRef);
+    if (wire) return Math.abs(wire.varianceAmount);
+  }
+  return Math.abs(
+    parseNumeric(
+      resolvedParams.observedAmount ??
+        resolvedParams.evaluatedAmount ??
+        ctx.inputs.transaction_amount,
+      0
+    )
+  );
+}
+
 async function executeStepCapability(
+  db: ClonerDatabase,
   agent: AgentSpec,
   step: AgentBlueprintStep,
   resolvedParams: Record<string, unknown>,
@@ -342,9 +571,84 @@ async function executeStepCapability(
   ctx: ExecutionContext,
   settings: InternalSettings
 ): Promise<{ outputSummary: string; artifacts: RunArtifact[]; contextPatch?: Record<string, unknown> }> {
+  const mcPolicy = db.getPolicy('pol_maker_checker_wire');
+  const policyThreshold = mcPolicy?.thresholdAmount ?? 25_000;
+
   switch (step.capability) {
     case 'email.read': {
-      const snapshot = {
+      const inboxMails = db.listSandboxMails('inbox');
+      const requestedRef = extractWireRefCandidate(resolvedParams, ctx);
+      const matchedMail =
+        (requestedRef
+          ? inboxMails.find(
+              (m) =>
+                m.wireRef?.toUpperCase() === requestedRef.toUpperCase() ||
+                m.subject.toUpperCase().includes(requestedRef.toUpperCase())
+            )
+          : undefined) ??
+        inboxMails.find((m) => !m.read && m.severity === 'urgent') ??
+        inboxMails.find((m) => m.severity === 'urgent') ??
+        inboxMails[0];
+
+      if (matchedMail) {
+        if (mode === 'live' && !matchedMail.read) {
+          db.markMailRead(matchedMail.id);
+        }
+        const linkedWire = matchedMail.wireRef ? db.getWire(matchedMail.wireRef) : null;
+        const wireRef = matchedMail.wireRef ?? requestedRef ?? 'WR-88412';
+        const counterparty =
+          linkedWire?.counterparty ?? String(ctx.inputs.counterparty_name ?? 'Apex Industrial GmbH');
+        const instructedAmount = linkedWire?.instructedAmount ?? 482_500;
+        const settledAmount = linkedWire?.settledAmount ?? 440_000;
+        const varianceAmount = linkedWire?.varianceAmount ?? -42_500;
+
+        const snapshot = {
+          source: 'Meridian Exchange Enterprise Mail Sandbox',
+          mailId: matchedMail.id,
+          folder: matchedMail.folder,
+          from: matchedMail.from,
+          to: matchedMail.to,
+          subject: matchedMail.subject,
+          receivedAt: matchedMail.receivedAt,
+          markedReadInLiveSandbox: mode === 'live',
+          extractedMessage: {
+            wireRef,
+            referenceId: wireRef,
+            counterparty,
+            instructedAmount,
+            settledAmount,
+            varianceAmount,
+            cutoffWindow: linkedWire?.cutoffWindow ?? '16:30 EST',
+          },
+          mode,
+        };
+
+        return {
+          outputSummary:
+            mode === 'live'
+              ? `Live Exchange Read (${matchedMail.id}, marked READ): Extracted wire ${wireRef} for ${counterparty} — instructed $${instructedAmount.toLocaleString('en-US')}, settled $${settledAmount.toLocaleString('en-US')}, variance $${varianceAmount.toLocaleString('en-US')}.`
+              : `Dry-Run Inbox Read (${matchedMail.id}): Previewed alert for wire ${wireRef} (${counterparty}, variance $${varianceAmount.toLocaleString('en-US')}) without marking read.`,
+          artifacts: [
+            {
+              label: `Enterprise Mail Snapshot (${wireRef})`,
+              type: 'json',
+              content: JSON.stringify(snapshot, null, 2),
+            },
+          ],
+          contextPatch: {
+            wire_ref: wireRef,
+            reference_id: wireRef,
+            counterparty_name: counterparty,
+            instructed_amount: instructedAmount,
+            settled_amount: settledAmount,
+            variance_amount: varianceAmount,
+            transaction_amount: Math.abs(varianceAmount),
+            mail_id: matchedMail.id,
+          },
+        };
+      }
+
+      const fallbackSnapshot = {
         mailbox: String(resolvedParams.mailbox ?? 'Inbox'),
         folder: String(resolvedParams.folder ?? 'Inbox'),
         matchedFilter: String(resolvedParams.searchFilter ?? ''),
@@ -357,94 +661,101 @@ async function executeStepCapability(
         mode,
       };
       return {
-        outputSummary: `Read matching alert from ${snapshot.mailbox} for reference ${snapshot.extractedMessage.referenceId}.`,
+        outputSummary: `Read matching alert from ${fallbackSnapshot.mailbox} for reference ${fallbackSnapshot.extractedMessage.referenceId}.`,
         artifacts: [
           {
-            label: `Inbox Snapshot (${snapshot.mailbox})`,
+            label: `Inbox Snapshot (${fallbackSnapshot.mailbox})`,
             type: 'json',
-            content: JSON.stringify(snapshot, null, 2),
+            content: JSON.stringify(fallbackSnapshot, null, 2),
           },
         ],
-      };
-    }
-
-    case 'email.send': {
-      const preview = formatEmailPreview(resolvedParams, settings.smtpFrom);
-      const to = String(resolvedParams.to ?? 'ops-review@company.com');
-      const subject = String(resolvedParams.subject ?? agent.name);
-      const body = String(resolvedParams.body ?? '');
-      const cc = resolvedParams.cc ? String(resolvedParams.cc) : undefined;
-
-      if (mode === 'live' && settings.smtpHost && settings.smtpUser && settings.smtpPass) {
-        try {
-          const transporter = nodemailer.createTransport({
-            host: settings.smtpHost,
-            port: settings.smtpPort ?? 587,
-            secure: (settings.smtpPort ?? 587) === 465,
-            auth: {
-              user: settings.smtpUser,
-              pass: settings.smtpPass,
-            },
-          });
-          const info = await transporter.sendMail({
-            from: settings.smtpFrom || settings.smtpUser,
-            to,
-            cc,
-            subject,
-            text: body,
-          });
-          return {
-            outputSummary: `Email dispatched via SMTP to ${to} (Message-ID: ${info.messageId}).`,
-            artifacts: [
-              {
-                label: 'Dispatched Email (SMTP Live)',
-                type: 'email_preview',
-                content: `${preview}\n\n[SMTP Delivery Confirmed — Message-ID: ${info.messageId}]`,
-              },
-            ],
-          };
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
-          return {
-            outputSummary: `SMTP dispatch attempted to ${to} but failed (${msg}); draft preserved for manual send.`,
-            artifacts: [
-              {
-                label: 'Email Draft (SMTP Fallback)',
-                type: 'email_preview',
-                content: `${preview}\n\n[SMTP Error: ${msg}]`,
-              },
-            ],
-          };
-        }
-      }
-
-      return {
-        outputSummary:
-          mode === 'live'
-            ? `Email draft verified for ${to} (simulated — configure SMTP in Settings to dispatch live mail).`
-            : `Dry-run email preview rendered for ${to} ("${subject}").`,
-        artifacts: [
-          {
-            label: mode === 'live' ? 'Email Draft (SMTP Not Configured)' : 'Email Preview (Dry-Run)',
-            type: 'email_preview',
-            content: preview,
-          },
-        ],
-      };
-    }
-
-    case 'spreadsheet.ops': {
-      const recon = runSpreadsheetReconciliation(resolvedParams, ctx);
-      return {
-        outputSummary: recon.summary,
-        artifacts: [recon.artifact],
-        contextPatch: { last_reconciliation: recon.computed },
       };
     }
 
     case 'desktop.action': {
+      const wireRef = extractWireRefCandidate(resolvedParams, ctx);
+      const wire = wireRef ? db.getWire(wireRef) : null;
+      const appName = String(resolvedParams.appName ?? 'CoreBank Desktop');
+
+      if (wire) {
+        if (mode === 'live') {
+          const updatedWire =
+            db.placeWireHold(
+              wire.wireRef,
+              agent.codename,
+              `Dual-control hold placed by ${agent.name} (${agent.codename}) in live execution.`
+            ) ?? wire;
+          const script = buildDesktopAutomationScript(step, resolvedParams, updatedWire);
+          return {
+            outputSummary: `CoreBank Live Ledger Mutated: Verified wire ${updatedWire.wireRef} (${updatedWire.counterparty}, variance $${updatedWire.varianceAmount.toLocaleString('en-US')}) and placed HOLD ${updatedWire.holdReference ?? ''} (${wire.status} → ${updatedWire.status}).`,
+            artifacts: [
+              {
+                label: `CoreBank Live Wire Mutation (${updatedWire.wireRef})`,
+                type: 'json',
+                content: JSON.stringify(
+                  {
+                    mode: 'live',
+                    previousStatus: wire.status,
+                    newStatus: updatedWire.status,
+                    wireRef: updatedWire.wireRef,
+                    accountNumber: updatedWire.accountNumber,
+                    counterparty: updatedWire.counterparty,
+                    instructedAmount: updatedWire.instructedAmount,
+                    settledAmount: updatedWire.settledAmount,
+                    varianceAmount: updatedWire.varianceAmount,
+                    holdReference: updatedWire.holdReference,
+                    holdPlacedBy: updatedWire.holdPlacedBy,
+                    holdPlacedAt: updatedWire.holdPlacedAt,
+                  },
+                  null,
+                  2
+                ),
+              },
+              {
+                label: `Desktop UIA Execution Trace — ${appName}`,
+                type: 'script',
+                content: script,
+              },
+            ],
+            contextPatch: {
+              wire_ref: updatedWire.wireRef,
+              reference_id: updatedWire.wireRef,
+              counterparty_name: updatedWire.counterparty,
+              instructed_amount: updatedWire.instructedAmount,
+              settled_amount: updatedWire.settledAmount,
+              variance_amount: updatedWire.varianceAmount,
+              hold_reference: updatedWire.holdReference,
+            },
+          };
+        }
+
+        // Dry-run against real CoreBank record (non-mutating)
+        const script = buildDesktopAutomationScript(step, resolvedParams, wire);
+        return {
+          outputSummary: `Dry-Run CoreBank Inspection: Wire ${wire.wireRef} (${wire.counterparty}) shows variance $${wire.varianceAmount.toLocaleString('en-US')} (status: ${wire.status}). Would transition to HOLD_PLACED in Live Mode.`,
+          artifacts: [
+            {
+              label: `CoreBank Dry-Run Ledger Read (${wire.wireRef})`,
+              type: 'json',
+              content: JSON.stringify({ mode: 'dry_run', simulatedMutation: 'HOLD_PLACED', ...wire }, null, 2),
+            },
+            {
+              label: `Desktop RPA Payload — ${appName}`,
+              type: 'script',
+              content: script,
+            },
+          ],
+          contextPatch: {
+            wire_ref: wire.wireRef,
+            counterparty_name: wire.counterparty,
+            instructed_amount: wire.instructedAmount,
+            settled_amount: wire.settledAmount,
+            variance_amount: wire.varianceAmount,
+          },
+        };
+      }
+
       const script = buildDesktopAutomationScript(step, resolvedParams);
-      const appName = String(resolvedParams.appName ?? 'Desktop App');
       return {
         outputSummary: `Prepared and verified native desktop automation payload for ${appName} (${String(
           resolvedParams.targetElement ?? step.title
@@ -464,6 +775,249 @@ async function executeStepCapability(
       };
     }
 
+    case 'spreadsheet.ops': {
+      const rawCsv = typeof ctx.inputs.csv_data === 'string' ? ctx.inputs.csv_data.trim() : '';
+      const wireRef = extractWireRefCandidate(resolvedParams, ctx);
+      const wire = !rawCsv && wireRef ? db.getWire(wireRef) : null;
+
+      if (wire) {
+        const variance = Number((wire.settledAmount - wire.instructedAmount).toFixed(2));
+        const thresholdExceeded = Math.abs(variance) >= policyThreshold;
+        const reconStatus: 'OPEN_VARIANCE' | 'MATCHED' | 'ESCALATED' = thresholdExceeded
+          ? 'ESCALATED'
+          : Math.abs(variance) > 0.01
+            ? 'OPEN_VARIANCE'
+            : 'MATCHED';
+
+        if (mode === 'live') {
+          const entry = db.insertReconEntry({
+            batchId: 'BATCH-2026-1225',
+            wireRef: wire.wireRef,
+            instructedAmount: wire.instructedAmount,
+            settledAmount: wire.settledAmount,
+            varianceAmount: variance,
+            thresholdExceeded,
+            reconciledBy: `${agent.name} (${agent.codename})`,
+            status: reconStatus,
+          });
+          return {
+            outputSummary: `Live Reconciliation Workbook Updated (${entry.id}): ${wire.wireRef} variance $${variance.toLocaleString('en-US')} vs policy threshold $${policyThreshold.toLocaleString('en-US')} → ${entry.status}.`,
+            artifacts: [
+              {
+                label: `Live Reconciliation Entry (${wire.wireRef})`,
+                type: 'json',
+                content: JSON.stringify(
+                  {
+                    mode: 'live',
+                    persistedToWorkbook: 'Daily_Wire_Recon_Dec25.xlsx (sandbox_recon)',
+                    policyThresholdUSD: policyThreshold,
+                    ...entry,
+                  },
+                  null,
+                  2
+                ),
+              },
+            ],
+            contextPatch: {
+              variance_amount: variance,
+              threshold_exceeded: thresholdExceeded,
+              recon_entry_id: entry.id,
+            },
+          };
+        }
+
+        const dryReport = {
+          mode: 'dry_run',
+          workbook: 'Daily_Wire_Recon_Dec25.xlsx',
+          batchId: 'BATCH-2026-1225',
+          wireRef: wire.wireRef,
+          instructedAmount: wire.instructedAmount,
+          settledAmount: wire.settledAmount,
+          varianceAmount: variance,
+          policyThresholdUSD: policyThreshold,
+          thresholdExceeded,
+          projectedStatus: reconStatus,
+        };
+        return {
+          outputSummary: `Dry-Run Reconciliation for ${wire.wireRef}: variance $${variance.toLocaleString('en-US')} vs threshold $${policyThreshold.toLocaleString('en-US')} → ${reconStatus} (no workbook row written).`,
+          artifacts: [
+            {
+              label: `Dry-Run Reconciliation Preview (${wire.wireRef})`,
+              type: 'json',
+              content: JSON.stringify(dryReport, null, 2),
+            },
+          ],
+          contextPatch: { variance_amount: variance, threshold_exceeded: thresholdExceeded },
+        };
+      }
+
+      const recon = runSpreadsheetReconciliation(resolvedParams, ctx, policyThreshold);
+      return {
+        outputSummary: recon.summary,
+        artifacts: [recon.artifact],
+        contextPatch: { last_reconciliation: recon.computed },
+      };
+    }
+
+    case 'browser.automate': {
+      const wireRef = extractWireRefCandidate(resolvedParams, ctx) ?? 'WR-88412';
+      const wire = db.getWire(wireRef);
+      const appName = String(resolvedParams.appName ?? 'Compliance & Sanctions Portal');
+      const script = buildBrowserAutomationScript(step, resolvedParams, wire);
+
+      const counterparty =
+        wire?.counterparty ??
+        String(
+          (resolvedParams.fields as Record<string, unknown> | undefined)?.counterparty ??
+            ctx.stepOutputs.counterparty_name ??
+            ctx.inputs.counterparty_name ??
+            'Apex Industrial GmbH'
+        );
+      const varianceAmount =
+        wire?.varianceAmount ??
+        parseNumeric(ctx.stepOutputs.variance_amount ?? ctx.inputs.transaction_amount, -42_500);
+      const severity: 'HIGH' | 'MEDIUM' | 'LOW' =
+        Math.abs(varianceAmount) >= policyThreshold
+          ? 'HIGH'
+          : Math.abs(varianceAmount) >= 5_000
+            ? 'MEDIUM'
+            : 'LOW';
+
+      if (mode === 'live') {
+        const filedCase = db.insertComplianceCase({
+          wireRef,
+          counterparty,
+          varianceAmount,
+          severity,
+          status: 'OPEN_PENDING_REVIEW',
+          sanctionsScreenResult: 'CLEAR',
+          filedBy: `${agent.name} (${agent.codename})`,
+          summary: `Tier-2 Compliance Exception filed for wire ${wireRef} (${counterparty}): settlement variance $${varianceAmount.toLocaleString('en-US')}${
+            ctx.stepOutputs.hold_reference
+              ? `; CoreBank hold ${String(ctx.stepOutputs.hold_reference)} active`
+              : ''
+          }. OFAC/EU/UN screening returned CLEAR.`,
+        });
+
+        return {
+          outputSummary: `Live Compliance Portal Filing: Created case ${filedCase.caseId} for ${filedCase.wireRef} (${filedCase.counterparty}, severity ${filedCase.severity}, sanctions: ${filedCase.sanctionsScreenResult}).`,
+          artifacts: [
+            {
+              label: `Live Compliance Exception Case (${filedCase.caseId})`,
+              type: 'json',
+              content: JSON.stringify({ mode: 'live', ...filedCase }, null, 2),
+            },
+            {
+              label: `Playwright Execution Script — ${appName}`,
+              type: 'script',
+              content: script,
+            },
+          ],
+          contextPatch: { case_id: filedCase.caseId },
+        };
+      }
+
+      return {
+        outputSummary: `Dry-Run Compliance Portal Sequence for ${appName}: validated exception case payload for ${wireRef} (${counterparty}, severity ${severity}).`,
+        artifacts: [
+          {
+            label: `Dry-Run Compliance Case Payload (${wireRef})`,
+            type: 'json',
+            content: JSON.stringify(
+              {
+                mode: 'dry_run',
+                wireRef,
+                counterparty,
+                varianceAmount,
+                severity,
+                sanctionsScreenResult: 'CLEAR',
+              },
+              null,
+              2
+            ),
+          },
+          {
+            label: `Playwright Script — ${appName}`,
+            type: 'script',
+            content: script,
+          },
+        ],
+      };
+    }
+
+    case 'email.send': {
+      const wireRef = extractWireRefCandidate(resolvedParams, ctx);
+      const liveWire = wireRef ? db.getWire(wireRef) : null;
+      const to = String(resolvedParams.to ?? 'wire-compliance@meridianbank.internal');
+      const cc = resolvedParams.cc ? String(resolvedParams.cc) : undefined;
+      const baseSubject = String(resolvedParams.subject ?? agent.name);
+      const subject =
+        ctx.stepOutputs.case_id && !baseSubject.includes(String(ctx.stepOutputs.case_id))
+          ? `${baseSubject} [Case ${String(ctx.stepOutputs.case_id)}]`
+          : baseSubject;
+      const body = enrichEmailBody(String(resolvedParams.body ?? ''), ctx, liveWire);
+      const fromAddr = settings.smtpFrom || 'echoform-ops@meridianbank.internal';
+      const preview = formatEmailPreview({ ...resolvedParams, subject }, fromAddr, body);
+
+      if (mode === 'live') {
+        const sentMail = db.insertSentMail({
+          from: fromAddr,
+          to,
+          cc,
+          subject,
+          body,
+          wireRef,
+          severity: 'urgent',
+        });
+
+        let smtpNote = '';
+        if (settings.smtpHost && settings.smtpUser && settings.smtpPass) {
+          try {
+            const transporter = nodemailer.createTransport({
+              host: settings.smtpHost,
+              port: settings.smtpPort ?? 587,
+              secure: (settings.smtpPort ?? 587) === 465,
+              auth: { user: settings.smtpUser, pass: settings.smtpPass },
+            });
+            const info = await transporter.sendMail({
+              from: fromAddr,
+              to,
+              cc,
+              subject,
+              text: body,
+            });
+            smtpNote = ` + SMTP relayed (${info.messageId})`;
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            smtpNote = ` (SMTP relay skipped: ${msg})`;
+          }
+        }
+
+        return {
+          outputSummary: `Live Enterprise Mail Dispatched (${sentMail.id}): Delivered escalation email to ${to} in Meridian Mail Sent folder${smtpNote}.`,
+          artifacts: [
+            {
+              label: `Dispatched Enterprise Email (${sentMail.id})`,
+              type: 'email_preview',
+              content: `${preview}\n\n[Persisted in Meridian Enterprise Mail Sent Folder — ID: ${sentMail.id}${smtpNote}]`,
+            },
+          ],
+          contextPatch: { sent_mail_id: sentMail.id },
+        };
+      }
+
+      return {
+        outputSummary: `Dry-run email preview rendered for ${to} ("${subject}") — egress domain policy verified.`,
+        artifacts: [
+          {
+            label: 'Email Preview (Dry-Run)',
+            type: 'email_preview',
+            content: preview,
+          },
+        ],
+      };
+    }
+
     case 'mobile.action': {
       const script = buildMobileAutomationScript(step, resolvedParams);
       const appName = String(resolvedParams.appName ?? 'Mobile App');
@@ -476,28 +1030,6 @@ async function executeStepCapability(
             label: `Mobile Bridge Script — ${appName}`,
             type: 'script',
             content: script,
-          },
-        ],
-      };
-    }
-
-    case 'browser.automate': {
-      const script = buildBrowserAutomationScript(step, resolvedParams);
-      const appName = String(resolvedParams.appName ?? 'Web Portal');
-      return {
-        outputSummary: `Executed browser automation sequence for ${appName} at ${String(
-          resolvedParams.url ?? 'portal'
-        )}.`,
-        artifacts: [
-          {
-            label: `Playwright Script — ${appName}`,
-            type: 'script',
-            content: script,
-          },
-          {
-            label: 'Portal Form Payload',
-            type: 'json',
-            content: JSON.stringify(resolvedParams.fields ?? resolvedParams, null, 2),
           },
         ],
       };
@@ -551,7 +1083,7 @@ async function executeStepCapability(
 
       return {
         outputSummary: `${
-          mode === 'live' ? 'Simulated internal/non-routable' : 'Dry-run verified'
+          mode === 'live' ? 'Simulated internal/sandbox' : 'Dry-run verified'
         } HTTP ${method} request to ${url || '(no URL configured)'}.`,
         artifacts: [
           {
@@ -587,23 +1119,20 @@ async function executeStepCapability(
     }
 
     case 'llm.reason': {
-      const evaluatedAmount = parseNumeric(
-        resolvedParams.evaluatedAmount ?? ctx.inputs.transaction_amount,
-        0
-      );
+      const evaluatedAmount = evaluateObservedVariance(db, resolvedParams, ctx);
       const thresholdAmount = parseNumeric(
         resolvedParams.thresholdAmount ?? ctx.inputs.escalation_threshold,
-        10_000
+        policyThreshold
       );
       const breached = evaluatedAmount > 0 && evaluatedAmount >= thresholdAmount;
 
       let decisionPayload: Record<string, unknown> = {
         objective: String(resolvedParams.objective ?? step.title),
-        referenceId: resolvedParams.referenceId ?? ctx.inputs.reference_id ?? 'REF-001',
+        referenceId: resolvedParams.referenceId ?? ctx.inputs.reference_id ?? 'WR-88412',
         evaluatedAmount,
         thresholdAmount,
         decision: breached ? 'ESCALATE_DUAL_CONTROL' : 'PASS_STANDARD_POLICY',
-        confidence: 0.94,
+        confidence: 0.96,
         rationale: breached
           ? `Amount ($${evaluatedAmount.toLocaleString('en-US')}) meets or exceeds escalation threshold ($${thresholdAmount.toLocaleString('en-US')}); routing through maker-checker approval and compliance logging.`
           : `Evaluated parameters fall within standard operating tolerance ($${thresholdAmount.toLocaleString('en-US')}); proceeding with standard audit trail.`,
@@ -611,7 +1140,6 @@ async function executeStepCapability(
         engine: 'local-deterministic',
       };
 
-      // In live mode with cloud provider enabled, optionally enrich reasoning via AI
       if (mode === 'live' && getEffectiveProvider(settings).provider !== 'local') {
         const aiDecision = await callStructuredAI<{
           decision?: string;
@@ -655,7 +1183,7 @@ async function executeStepCapability(
     case 'schedule.cron':
     default: {
       const payload = {
-        channel: String(resolvedParams.channel ?? 'Operations Channel'),
+        channel: String(resolvedParams.channel ?? '#treasury-dual-control'),
         message: String(resolvedParams.message ?? `Completed ${step.title}`),
         severity: String(resolvedParams.severity ?? 'info'),
         dispatchedAt: new Date().toISOString(),
@@ -681,9 +1209,13 @@ async function advanceRunExecution(
   run: AgentRun,
   startIndex: number,
   skipApprovalAtStartIndex: boolean,
-  settings: InternalSettings
+  settings: InternalSettings,
+  actor: ActorContext
 ): Promise<AgentRun> {
   const ctx = buildEffectiveContext(agent, run.inputs, run.steps);
+  const connectors = db.listConnectors();
+  const mcPolicy = db.getPolicy('pol_maker_checker_wire');
+  const egressPolicy = db.getPolicy('pol_email_domains');
 
   for (let i = startIndex; i < agent.blueprint.length; i++) {
     const bpStep = agent.blueprint[i];
@@ -695,29 +1227,206 @@ async function advanceRunExecution(
     stepLog.startedAt = stepLog.startedAt ?? new Date(stepStartMs).toISOString();
     stepLog.inputSnapshot = resolvedParams;
 
-    // Pause at human-in-the-loop approval checkpoint unless just approved
-    const shouldPause =
-      bpStep.requiresHumanApproval && !(i === startIndex && skipApprovalAtStartIndex);
+    // 1. Resolve live Enterprise Connector & verify it is enabled
+    const connector = resolveStepConnector(bpStep, resolvedParams, connectors);
+    if (connector) {
+      stepLog.connectorName = connector.name;
+    }
 
-    if (shouldPause) {
-      stepLog.status = 'awaiting_approval';
-      stepLog.approvalPrompt =
-        bpStep.approvalPrompt ??
-        `Approve Step ${bpStep.order} ("${bpStep.title}") before continuing execution.`;
-      stepLog.artifacts = buildApprovalPreview(bpStep, resolvedParams, settings);
-      stepLog.outputSummary = `Paused at maker-checker approval gate for "${bpStep.title}".`;
+    if (connector && !connector.enabled) {
+      const finishedAt = new Date().toISOString();
+      const blockMsg = `Policy Blocked: Enterprise Connector "${connector.name}" is currently disabled in Admin Portal.`;
+      stepLog.status = 'failed';
+      stepLog.finishedAt = finishedAt;
+      stepLog.durationMs = Math.max(8, Date.now() - stepStartMs);
+      stepLog.policyTriggered = `Connector Disabled: ${connector.name}`;
+      stepLog.outputSummary = blockMsg;
+      stepLog.artifacts = [
+        {
+          label: 'Connector Governance Block',
+          type: 'json',
+          content: JSON.stringify(
+            {
+              blocked: true,
+              reason: blockMsg,
+              connectorId: connector.id,
+              connectorName: connector.name,
+              stepOrder: bpStep.order,
+            },
+            null,
+            2
+          ),
+        },
+      ];
+      run.status = 'failed';
+      run.finishedAt = finishedAt;
+      run.summary = `Blocked at Step ${bpStep.order} ("${bpStep.title}"): ${blockMsg}`;
 
-      run.status = 'awaiting_approval';
-      run.summary = `Paused at Step ${bpStep.order}/${agent.blueprint.length} ("${bpStep.title}") awaiting human officer approval.`;
+      appendAudit(db, {
+        actorId: actor.id,
+        actorName: actor.name,
+        actorRole: actor.role,
+        appSource: 'runtime',
+        action: 'policy.connector_disabled',
+        resourceType: 'run',
+        resourceId: run.id,
+        summary: `${agent.name}: ${blockMsg}`,
+        outcome: 'blocked',
+        metadata: {
+          agentId: agent.id,
+          connectorId: connector.id,
+          stepId: bpStep.id,
+          stepOrder: bpStep.order,
+        },
+      });
+
       return db.saveAgentRun(run);
     }
 
-    // Execute step capability
+    // 2. Evaluate Email Egress Domain Policy (pol_email_domains) BEFORE sending or approving
+    if (bpStep.capability === 'email.send' && egressPolicy?.enabled) {
+      const allowedDomains = (
+        egressPolicy.allowedDomains && egressPolicy.allowedDomains.length > 0
+          ? egressPolicy.allowedDomains
+          : connector?.allowedDomains ?? []
+      ).map((d) => d.toLowerCase().trim());
+
+      const recipients = [
+        ...extractEmailsFromField(resolvedParams.to),
+        ...extractEmailsFromField(resolvedParams.cc),
+      ];
+
+      const violation = recipients.find((email) => {
+        const domain = email.split('@')[1]?.toLowerCase().trim() ?? '';
+        return domain.length > 0 && allowedDomains.length > 0 && !allowedDomains.includes(domain);
+      });
+
+      if (violation && egressPolicy.enforcement === 'block') {
+        const badDomain = violation.split('@')[1] ?? violation;
+        const finishedAt = new Date().toISOString();
+        const blockMsg = `Egress Policy Violation (${egressPolicy.name}): Recipient "${violation}" (domain "${badDomain}") is not in approved domains [${allowedDomains.join(', ')}].`;
+        stepLog.status = 'failed';
+        stepLog.finishedAt = finishedAt;
+        stepLog.durationMs = Math.max(8, Date.now() - stepStartMs);
+        stepLog.policyTriggered = `Policy: ${egressPolicy.name}`;
+        stepLog.outputSummary = blockMsg;
+        stepLog.artifacts = [
+          {
+            label: 'Email Egress Policy Violation',
+            type: 'json',
+            content: JSON.stringify(
+              {
+                blocked: true,
+                policyId: egressPolicy.id,
+                policyName: egressPolicy.name,
+                blockedRecipient: violation,
+                blockedDomain: badDomain,
+                allowedDomains,
+              },
+              null,
+              2
+            ),
+          },
+        ];
+        run.status = 'failed';
+        run.finishedAt = finishedAt;
+        run.summary = `Blocked at Step ${bpStep.order} ("${bpStep.title}") by Egress Policy: domain "${badDomain}" not allowlisted.`;
+
+        appendAudit(db, {
+          actorId: actor.id,
+          actorName: actor.name,
+          actorRole: actor.role,
+          appSource: 'runtime',
+          action: 'policy.egress_blocked',
+          resourceType: 'run',
+          resourceId: run.id,
+          summary: `${agent.name}: ${blockMsg}`,
+          outcome: 'blocked',
+          metadata: {
+            agentId: agent.id,
+            policyId: egressPolicy.id,
+            blockedRecipient: violation,
+            blockedDomain: badDomain,
+            allowedDomains,
+          },
+        });
+
+        return db.saveAgentRun(run);
+      }
+    }
+
+    // 3. Evaluate Maker-Checker Dual Control Policy (pol_maker_checker_wire)
+    const thresholdAmount = mcPolicy?.thresholdAmount ?? 25_000;
+    const observedVariance = evaluateObservedVariance(db, resolvedParams, ctx);
+    const isMutatingCapability =
+      bpStep.capability === 'email.send' ||
+      bpStep.capability === 'desktop.action' ||
+      bpStep.capability === 'mobile.action' ||
+      bpStep.capability === 'browser.automate' ||
+      (bpStep.capability === 'http.request' &&
+        String(resolvedParams.method ?? 'POST').toUpperCase() !== 'GET');
+    const isHighRiskConnector =
+      connector?.riskTier === 'HIGH_RISK_APPROVAL' && bpStep.capability !== 'email.read';
+    const varianceBreached = Boolean(
+      mcPolicy?.enabled && isMutatingCapability && observedVariance >= thresholdAmount
+    );
+    const policyTriggeredGate = Boolean(
+      mcPolicy?.enabled &&
+        mcPolicy.enforcement === 'require_approval' &&
+        (isHighRiskConnector || varianceBreached)
+    );
+
+    const shouldPause =
+      (bpStep.requiresHumanApproval || policyTriggeredGate) &&
+      !(i === startIndex && skipApprovalAtStartIndex);
+
+    if (shouldPause) {
+      stepLog.status = 'awaiting_approval';
+      stepLog.policyTriggered =
+        mcPolicy?.enabled && (varianceBreached || isHighRiskConnector || bpStep.requiresHumanApproval)
+          ? `Policy: ${mcPolicy.name}`
+          : 'Policy: Blueprint Dual-Control Approval Gate';
+      stepLog.approvalPrompt =
+        bpStep.approvalPrompt ??
+        `Approve Step ${bpStep.order} ("${bpStep.title}"${
+          connector ? ` via ${connector.name}` : ''
+        }) before continuing execution.`;
+      stepLog.artifacts = buildApprovalPreview(db, bpStep, resolvedParams, settings, ctx);
+      stepLog.outputSummary = `Paused at maker-checker approval gate for "${bpStep.title}" (${stepLog.policyTriggered}).`;
+
+      run.status = 'awaiting_approval';
+      run.summary = `Paused at Step ${bpStep.order}/${agent.blueprint.length} ("${bpStep.title}") awaiting independent Checker countersignature.`;
+
+      appendAudit(db, {
+        actorId: actor.id,
+        actorName: actor.name,
+        actorRole: actor.role,
+        appSource: 'runtime',
+        action: 'approval.requested',
+        resourceType: 'approval',
+        resourceId: run.id,
+        summary: `${agent.name} paused at Step ${bpStep.order} ("${bpStep.title}") — ${stepLog.policyTriggered}.`,
+        outcome: 'warning',
+        metadata: {
+          agentId: agent.id,
+          stepId: bpStep.id,
+          stepOrder: bpStep.order,
+          policyTriggered: stepLog.policyTriggered,
+          observedVariance,
+          mode: run.mode,
+        },
+      });
+
+      return db.saveAgentRun(run);
+    }
+
+    // 4. Execute step capability (real stateful bank-ops execution in Live Mode!)
     stepLog.status = 'running';
     db.saveAgentRun(run);
 
     try {
       const outcome = await executeStepCapability(
+        db,
         agent,
         bpStep,
         resolvedParams,
@@ -735,6 +1444,15 @@ async function advanceRunExecution(
       ctx.stepOutputs[`step_${bpStep.order}_summary`] = outcome.outputSummary;
       if (outcome.contextPatch) {
         Object.assign(ctx.stepOutputs, outcome.contextPatch);
+        if (typeof outcome.contextPatch.wire_ref === 'string') {
+          ctx.inputs.reference_id = outcome.contextPatch.wire_ref;
+        }
+        if (typeof outcome.contextPatch.counterparty_name === 'string') {
+          ctx.inputs.counterparty_name = outcome.contextPatch.counterparty_name;
+        }
+        if (typeof outcome.contextPatch.transaction_amount === 'number') {
+          ctx.inputs.transaction_amount = outcome.contextPatch.transaction_amount;
+        }
       }
 
       db.saveAgentRun(run);
@@ -748,6 +1466,20 @@ async function advanceRunExecution(
       run.status = 'failed';
       run.finishedAt = stepLog.finishedAt;
       run.summary = `Run failed at Step ${bpStep.order} ("${bpStep.title}"): ${errMsg}`;
+
+      appendAudit(db, {
+        actorId: actor.id,
+        actorName: actor.name,
+        actorRole: actor.role,
+        appSource: 'runtime',
+        action: 'agent_run.failed',
+        resourceType: 'run',
+        resourceId: run.id,
+        summary: `${agent.name} failed at Step ${bpStep.order} ("${bpStep.title}"): ${errMsg}`,
+        outcome: 'blocked',
+        metadata: { agentId: agent.id, stepOrder: bpStep.order, error: errMsg },
+      });
+
       return db.saveAgentRun(run);
     }
   }
@@ -761,6 +1493,26 @@ async function advanceRunExecution(
     approvedCount > 0 ? ` with ${approvedCount} dual-control approval sign-off(s)` : ''
   }.`;
 
+  appendAudit(db, {
+    actorId: actor.id,
+    actorName: actor.name,
+    actorRole: actor.role,
+    appSource: 'runtime',
+    action: 'agent_run.completed',
+    resourceType: 'run',
+    resourceId: run.id,
+    summary: `${agent.name} completed run ${run.id} (${run.mode.toUpperCase()}) with ${approvedCount} dual-control approval(s).`,
+    outcome: 'success',
+    metadata: {
+      agentId: agent.id,
+      mode: run.mode,
+      stepsCompleted: run.steps.length,
+      approvedCount,
+      holdReference: ctx.stepOutputs.hold_reference,
+      caseId: ctx.stepOutputs.case_id,
+    },
+  });
+
   return db.saveAgentRun(run);
 }
 
@@ -768,21 +1520,31 @@ export async function startAgentRun(
   db: ClonerDatabase,
   agent: AgentSpec,
   payload: { mode: 'dry_run' | 'live'; inputs: Record<string, unknown> },
-  settings: InternalSettings
+  settings: InternalSettings,
+  actor: ActorContext = DEFAULT_ACTOR
 ): Promise<AgentRun> {
   const startedAt = new Date().toISOString();
-  const initialSteps: RunStepLog[] = agent.blueprint.map((bp) => ({
-    stepId: bp.id,
-    order: bp.order,
-    title: bp.title,
-    capability: bp.capability,
-    status: 'pending',
-    approvalPrompt: bp.approvalPrompt,
-  }));
+  const connectors = db.listConnectors();
+
+  const initialSteps: RunStepLog[] = agent.blueprint.map((bp) => {
+    const conn = resolveStepConnector(bp, bp.actionParams, connectors);
+    return {
+      stepId: bp.id,
+      order: bp.order,
+      title: bp.title,
+      capability: bp.capability,
+      connectorName: conn?.name,
+      status: 'pending',
+      approvalPrompt: bp.approvalPrompt,
+    };
+  });
 
   const run: AgentRun = {
     id: createId('run'),
     agentId: agent.id,
+    agentName: agent.name,
+    initiatedBy: actor.name,
+    initiatedRole: actor.role,
     mode: payload.mode,
     status: 'running',
     inputs: payload.inputs ?? {},
@@ -791,38 +1553,125 @@ export async function startAgentRun(
   };
 
   db.saveAgentRun(run);
-  return advanceRunExecution(db, agent, run, 0, false, settings);
+
+  appendAudit(db, {
+    actorId: actor.id,
+    actorName: actor.name,
+    actorRole: actor.role,
+    appSource: 'workforce',
+    action: 'agent_run.started',
+    resourceType: 'run',
+    resourceId: run.id,
+    summary: `${actor.name} (${actor.role}) launched ${agent.name} in ${payload.mode.toUpperCase()} mode.`,
+    outcome: 'success',
+    metadata: {
+      agentId: agent.id,
+      agentEnvironment: agent.environment,
+      mode: payload.mode,
+    },
+  });
+
+  return advanceRunExecution(db, agent, run, 0, false, settings, actor);
 }
 
 export async function decideRunApproval(
   db: ClonerDatabase,
   agent: AgentSpec,
   runId: string,
-  decision: { approved: boolean; note?: string },
-  settings: InternalSettings
+  decision: {
+    approved: boolean;
+    note?: string;
+    approverRole?: UserRole;
+    approverName?: string;
+  },
+  settings: InternalSettings,
+  actor: ActorContext = DEFAULT_ACTOR
 ): Promise<AgentRun> {
   const run = db.getAgentRun(runId);
   if (!run || run.agentId !== agent.id) {
-    throw new Error('Agent run not found');
+    throw new HttpError(404, 'Agent run not found');
   }
 
   const awaitingIndex = run.steps.findIndex((s) => s.status === 'awaiting_approval');
   if (awaitingIndex === -1) {
-    throw new Error('This run does not have a step awaiting human approval');
+    throw new HttpError(400, 'This run does not have a step awaiting human approval');
+  }
+
+  const approverName = decision.approverName?.trim() || actor.name;
+  const approverRole: UserRole = decision.approverRole || actor.role;
+  const effectiveActor: ActorContext = {
+    id: actor.id,
+    name: approverName,
+    role: approverRole,
+  };
+
+  const targetStep = run.steps[awaitingIndex];
+  const securityConfig = db.getSecurityConfig();
+
+  // Four-Eyes Separation of Duties Enforcement
+  if (decision.approved && securityConfig.fourEyesEnforced) {
+    const isForbiddenRole = approverRole === 'maker' || approverRole === 'auditor';
+    const isSelfApproval =
+      Boolean(run.initiatedBy) && approverName === run.initiatedBy && approverRole !== 'admin';
+
+    if (isForbiddenRole || isSelfApproval) {
+      const initiator = run.initiatedBy ?? approverName;
+      const violationMsg = `Four-Eyes Separation of Duties violation: Maker '${initiator}' cannot self-approve a dual-control checkpoint. Switch to a Checker or Admin to countersign.`;
+
+      appendAudit(db, {
+        actorId: effectiveActor.id,
+        actorName: effectiveActor.name,
+        actorRole: effectiveActor.role,
+        appSource: 'workforce',
+        action: 'approval.four_eyes_blocked',
+        resourceType: 'approval',
+        resourceId: run.id,
+        summary: `Blocked approval attempt by ${approverName} (${approverRole}) on ${agent.name} Step ${targetStep.order} ("${targetStep.title}").`,
+        outcome: 'blocked',
+        metadata: {
+          agentId: agent.id,
+          runId: run.id,
+          stepId: targetStep.stepId,
+          initiatedBy: run.initiatedBy,
+          attemptedBy: approverName,
+          attemptedRole: approverRole,
+        },
+      });
+
+      throw new HttpError(403, violationMsg);
+    }
   }
 
   const decidedAt = new Date().toISOString();
-  const targetStep = run.steps[awaitingIndex];
+  const signatureHash = crypto
+    .createHash('sha256')
+    .update(
+      JSON.stringify({
+        runId: run.id,
+        agentId: agent.id,
+        stepId: targetStep.stepId,
+        approved: decision.approved,
+        decidedBy: approverName,
+        decidedRole: approverRole,
+        decidedAt,
+        note: decision.note?.trim() ?? '',
+      })
+    )
+    .digest('hex');
+
   targetStep.approvalDecision = {
     approved: decision.approved,
     note: decision.note?.trim() || undefined,
+    decidedBy: approverName,
+    decidedRole: approverRole,
+    signatureHash,
     decidedAt,
   };
 
   if (!decision.approved) {
     targetStep.status = 'rejected';
     targetStep.finishedAt = decidedAt;
-    targetStep.outputSummary = `Rejected by reviewer${
+    targetStep.outputSummary = `Rejected by ${approverName} (${approverRole})${
       decision.note?.trim() ? `: "${decision.note.trim()}"` : '.'
     }`;
 
@@ -835,14 +1684,52 @@ export async function decideRunApproval(
 
     run.status = 'cancelled';
     run.finishedAt = decidedAt;
-    run.summary = `Cancelled at Step ${targetStep.order} ("${targetStep.title}") — rejected by human reviewer${
+    run.summary = `Cancelled at Step ${targetStep.order} ("${targetStep.title}") — rejected by ${approverName} (${approverRole})${
       decision.note?.trim() ? ` (${decision.note.trim()})` : ''
     }.`;
+
+    appendAudit(db, {
+      actorId: effectiveActor.id,
+      actorName: effectiveActor.name,
+      actorRole: effectiveActor.role,
+      appSource: 'workforce',
+      action: 'approval.rejected',
+      resourceType: 'approval',
+      resourceId: run.id,
+      summary: `${approverName} (${approverRole}) REJECTED Step ${targetStep.order} ("${targetStep.title}") on ${agent.name}.`,
+      outcome: 'rejected',
+      metadata: {
+        agentId: agent.id,
+        stepId: targetStep.stepId,
+        stepOrder: targetStep.order,
+        signatureHash,
+        note: decision.note?.trim(),
+      },
+    });
 
     return db.saveAgentRun(run);
   }
 
+  appendAudit(db, {
+    actorId: effectiveActor.id,
+    actorName: effectiveActor.name,
+    actorRole: effectiveActor.role,
+    appSource: 'workforce',
+    action: 'approval.approved',
+    resourceType: 'approval',
+    resourceId: run.id,
+    summary: `${approverName} (${approverRole}) COUNTERSIGNED Step ${targetStep.order} ("${targetStep.title}") on ${agent.name} [sig ${signatureHash.slice(0, 12)}].`,
+    outcome: 'success',
+    metadata: {
+      agentId: agent.id,
+      stepId: targetStep.stepId,
+      stepOrder: targetStep.order,
+      signatureHash,
+      note: decision.note?.trim(),
+    },
+  });
+
   run.status = 'running';
   db.saveAgentRun(run);
-  return advanceRunExecution(db, agent, run, awaitingIndex, true, settings);
+  return advanceRunExecution(db, agent, run, awaitingIndex, true, settings, effectiveActor);
 }

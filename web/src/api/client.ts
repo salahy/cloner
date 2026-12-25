@@ -1,23 +1,88 @@
 import type {
+  ActiveOperator,
+  AgentLifecycleStage,
   AgentRun,
   AgentSpec,
+  AuditLogEntry,
+  AuditVerificationResult,
   ClarificationQuestion,
+  CreateConnectorPayload,
   DemoPresetInfo,
+  EnterpriseConnector,
   ExportBundle,
+  GovernancePolicy,
+  LiveSandboxState,
   MediaAsset,
   MediaKind,
   ObservedStep,
+  PendingApprovalItem,
   PlatformType,
   ProviderSettings,
   RecordingSession,
   RecordingSessionSummary,
+  SecurityGovernanceConfig,
   StepMarker,
   TranscriptSegment,
+  UpdateConnectorPayload,
   UpdateSettingsPayload,
+  UserRole,
   WorkflowAnalysis,
 } from '@cloner/shared';
 
 const API_BASE = '/api';
+
+// Active operator context (sent on governance/approval/audit headers so Four-Eyes RBAC works end-to-end)
+let activeOperatorContext: ActiveOperator = {
+  id: 'usr_maya_chen',
+  name: 'Maya Chen',
+  email: 'maya.chen@meridianbank.internal',
+  role: 'maker',
+  title: 'Senior Wire Operations Analyst',
+  department: 'Global Treasury & Settlements',
+};
+
+export const DEMO_OPERATORS: ActiveOperator[] = [
+  {
+    id: 'usr_maya_chen',
+    name: 'Maya Chen',
+    email: 'maya.chen@meridianbank.internal',
+    role: 'maker',
+    title: 'Senior Wire Operations Analyst',
+    department: 'Global Treasury & Settlements',
+  },
+  {
+    id: 'usr_david_alvarez',
+    name: 'David Alvarez',
+    email: 'david.alvarez@meridianbank.internal',
+    role: 'checker',
+    title: 'VP, Treasury Operations Control',
+    department: 'Operations Risk & Dual Control',
+  },
+  {
+    id: 'usr_nadia_khoury',
+    name: 'Nadia Khoury',
+    email: 'nadia.khoury@meridianbank.internal',
+    role: 'admin',
+    title: 'Enterprise Automation & InfoSec Lead',
+    department: 'Platform Security & Connectors',
+  },
+  {
+    id: 'usr_robert_patel',
+    name: 'Robert Patel',
+    email: 'robert.patel@meridianbank.internal',
+    role: 'auditor',
+    title: 'Internal Audit & Compliance Officer',
+    department: 'Enterprise Risk & Audit',
+  },
+];
+
+export function setActiveOperator(operator: ActiveOperator): void {
+  activeOperatorContext = operator;
+}
+
+export function getActiveOperator(): ActiveOperator {
+  return activeOperatorContext;
+}
 
 async function apiRequest<T>(
   path: string,
@@ -29,6 +94,9 @@ async function apiRequest<T>(
       ...(options?.body instanceof FormData
         ? {}
         : { 'Content-Type': 'application/json' }),
+      'X-Echoform-Actor-Id': activeOperatorContext.id,
+      'X-Echoform-Actor-Name': activeOperatorContext.name,
+      'X-Echoform-Actor-Role': activeOperatorContext.role,
       ...(options?.headers ?? {}),
     },
   });
@@ -56,10 +124,13 @@ export const api = {
   health: () =>
     apiRequest<{
       ok: boolean;
+      brand: string;
       version: string;
       activeProvider: string;
       sessionCount: number;
       agentCount: number;
+      connectorCount: number;
+      pendingApprovalCount: number;
     }>('/health'),
 
   listDemoPresets: () => apiRequest<DemoPresetInfo[]>('/sessions/demos/presets'),
@@ -70,7 +141,7 @@ export const api = {
       body: JSON.stringify({ presetId }),
     }),
 
-  // Sessions
+  // Sessions (App 1: Echoform Capture)
   listSessions: () => apiRequest<RecordingSessionSummary[]>('/sessions'),
 
   getSession: (id: string) => apiRequest<RecordingSession>(`/sessions/${id}`),
@@ -98,6 +169,16 @@ export const api = {
 
   deleteSession: (id: string) =>
     apiRequest<void>(`/sessions/${id}`, { method: 'DELETE' }),
+
+  // Handoff from Echoform Capture (App 1) -> Echoform Workforce (App 2)
+  handoffSession: (
+    sessionId: string,
+    payload?: { redactionApplied?: boolean; notes?: string }
+  ) =>
+    apiRequest<RecordingSession>(`/sessions/${sessionId}/handoff`, {
+      method: 'POST',
+      body: JSON.stringify(payload ?? {}),
+    }),
 
   // Media Upload (screen video, voice audio, keyframes)
   uploadMedia: (
@@ -238,7 +319,7 @@ export const api = {
     });
   },
 
-  // Stage 4: AI Agent Synthesis, Management & Execution
+  // Stage 4: AI Agent Synthesis, Lifecycle & Execution (App 2: Echoform Workforce)
   synthesizeAgent: (
     sessionId: string,
     overrides?: { customName?: string; customNotes?: string }
@@ -261,6 +342,12 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
+  promoteAgent: (agentId: string, targetEnvironment: AgentLifecycleStage) =>
+    apiRequest<AgentSpec>(`/agents/${agentId}/promote`, {
+      method: 'POST',
+      body: JSON.stringify({ targetEnvironment }),
+    }),
+
   deleteAgent: (agentId: string) =>
     apiRequest<void>(`/agents/${agentId}`, { method: 'DELETE' }),
 
@@ -273,13 +360,20 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
-  listAgentRuns: (agentId: string) =>
-    apiRequest<AgentRun[]>(`/agents/${agentId}/runs`),
+  listAgentRuns: (agentId: string) => apiRequest<AgentRun[]>(`/agents/${agentId}/runs`),
+
+  listPendingApprovals: () =>
+    apiRequest<PendingApprovalItem[]>('/agents/approvals/pending'),
 
   decideApproval: (
     agentId: string,
     runId: string,
-    payload: { approved: boolean; note?: string }
+    payload: {
+      approved: boolean;
+      note?: string;
+      approverRole?: UserRole;
+      approverName?: string;
+    }
   ) =>
     apiRequest<AgentRun>(`/agents/${agentId}/runs/${runId}/approve`, {
       method: 'POST',
@@ -288,6 +382,77 @@ export const api = {
 
   exportAgent: (agentId: string, format: ExportBundle['format']) =>
     apiRequest<ExportBundle>(`/agents/${agentId}/export?format=${format}`),
+
+  // =========================================================================
+  // Enterprise Admin Portal: Connectors, Policies, Security & Immutable Audit
+  // =========================================================================
+  listConnectors: () => apiRequest<EnterpriseConnector[]>('/admin/connectors'),
+
+  createConnector: (payload: CreateConnectorPayload) =>
+    apiRequest<EnterpriseConnector>('/admin/connectors', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  updateConnector: (id: string, payload: UpdateConnectorPayload) =>
+    apiRequest<EnterpriseConnector>(`/admin/connectors/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+
+  deleteConnector: (id: string) =>
+    apiRequest<void>(`/admin/connectors/${id}`, { method: 'DELETE' }),
+
+  testConnector: (id: string) =>
+    apiRequest<{
+      ok: boolean;
+      latencyMs: number;
+      status: EnterpriseConnector['status'];
+      message: string;
+      connector: EnterpriseConnector;
+    }>(`/admin/connectors/${id}/test`, { method: 'POST' }),
+
+  listPolicies: () => apiRequest<GovernancePolicy[]>('/admin/policies'),
+
+  updatePolicy: (
+    id: string,
+    payload: Partial<
+      Pick<
+        GovernancePolicy,
+        'enabled' | 'enforcement' | 'thresholdAmount' | 'allowedDomains' | 'requireFourEyes'
+      >
+    >
+  ) =>
+    apiRequest<GovernancePolicy>(`/admin/policies/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+
+  getSecurityConfig: () =>
+    apiRequest<SecurityGovernanceConfig>('/admin/security'),
+
+  updateSecurityConfig: (payload: Partial<SecurityGovernanceConfig>) =>
+    apiRequest<SecurityGovernanceConfig>('/admin/security', {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+
+  listAuditLogs: (limit = 100) =>
+    apiRequest<AuditLogEntry[]>(`/admin/audit?limit=${limit}`),
+
+  verifyAuditChain: () =>
+    apiRequest<AuditVerificationResult>('/admin/audit/verify'),
+
+  // =========================================================================
+  // Live Stateful Enterprise Bank-Ops Sandbox Systems (Real Scenario)
+  // =========================================================================
+  getLiveSandboxState: () =>
+    apiRequest<LiveSandboxState>('/sandbox-systems/state'),
+
+  resetLiveSandbox: () =>
+    apiRequest<LiveSandboxState>('/sandbox-systems/reset', {
+      method: 'POST',
+    }),
 
   // Settings
   getSettings: () => apiRequest<ProviderSettings>('/settings'),

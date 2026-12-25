@@ -5,16 +5,19 @@ import type {
   PlatformType,
   ProviderSettings,
   RecordingSession,
+  SecurityGovernanceConfig,
 } from '@cloner/shared';
 import {
   AlertCircle,
   ArrowRight,
   Bookmark,
   CheckCircle2,
+  EyeOff,
   FileAudio,
   Film,
   Globe,
   Layers,
+  Lock,
   Mic,
   MicOff,
   Monitor,
@@ -47,6 +50,7 @@ import type { PracticeActionEvent } from './PracticeWorkspace';
 export interface CaptureStudioProps {
   session: RecordingSession | null;
   settings: ProviderSettings | null;
+  securityConfig?: SecurityGovernanceConfig | null;
   demoPresets: DemoPresetInfo[];
   onSessionCreated: (session: RecordingSession) => void;
   onSessionUpdated: (session: RecordingSession) => void;
@@ -71,6 +75,13 @@ const APP_CONTEXT_PRESETS = [
   'Compliance Web Portal',
   'Chrome Browser',
   'Mobile Device Mirror',
+];
+
+const DEFAULT_SENSITIVE_WINDOW_BLOCKLIST = [
+  '1Password',
+  'KeePassXC',
+  'Windows Hello',
+  'SWIFT HSM Token',
 ];
 
 function formatTimecode(ms: number): string {
@@ -199,6 +210,7 @@ async function extractKeyframesFromVideoFile(
 export function CaptureStudio({
   session,
   settings,
+  securityConfig,
   demoPresets,
   onSessionCreated,
   onSessionUpdated,
@@ -356,7 +368,7 @@ export function CaptureStudio({
     }
   }, [recorder.audioLevels, recorder.micEnabled, recorder.state]);
 
-  // Load Electron desktop sources if running inside Cloner Desktop App
+  // Load Electron desktop sources if running inside Echoform Capture Desktop App
   const refreshElectronSources = useCallback(async () => {
     const bridge = getClonerDesktopBridge();
     if (!bridge) return;
@@ -912,16 +924,24 @@ export function CaptureStudio({
       ? recorder.elapsedMs
       : Math.max(pendingDurationMs, session?.durationMs ?? 0);
 
+  const piiRedactionActive = securityConfig?.piiRedactionEnabled ?? true;
+  const blocklistWindows =
+    securityConfig?.sensitiveWindowBlocklist &&
+    securityConfig.sensitiveWindowBlocklist.length > 0
+      ? securityConfig.sensitiveWindowBlocklist
+      : DEFAULT_SENSITIVE_WINDOW_BLOCKLIST;
+
   return (
     <div className="capture-studio">
       {/* Top Studio Header & Platform Selector */}
       <div className="studio-intro-row">
         <div>
-          <h1 className="studio-heading">Show Cloner how you work.</h1>
+          <h1 className="studio-heading">Show Echoform Capture how you work.</h1>
           <p className="studio-lead">
             Record desktop terminals, email clients, spreadsheets, web portals,
-            or mobile recordings while explaining your decisions aloud. Cloner
-            fuses screen frames with your voice.
+            or mobile recordings while explaining your decisions aloud. Echoform
+            Capture fuses screen frames with your voice and redacts sensitive
+            data before handoff to Echoform Workforce.
           </p>
         </div>
 
@@ -1168,6 +1188,56 @@ export function CaptureStudio({
         </div>
       </section>
 
+      {/* On-Device Privacy Guard Strip */}
+      <section
+        id="capture-privacy-guard"
+        className="privacy-guard-strip"
+        aria-label="On-device privacy guard"
+      >
+        <div className="privacy-guard-left">
+          <span
+            className={`privacy-guard-status ${
+              piiRedactionActive ? 'is-active' : 'is-paused'
+            }`}
+            title="Masks account numbers, IBANs, SSNs, and auth tokens before handoff or LLM analysis"
+          >
+            <ShieldCheck size={14} strokeWidth={2} />
+            <span>
+              PII Redaction: {piiRedactionActive ? 'Active' : 'Paused'}
+            </span>
+          </span>
+
+          <span className="privacy-guard-divider" aria-hidden="true" />
+
+          <div className="privacy-guard-blocklist">
+            <span className="privacy-guard-meta">
+              <EyeOff size={12} strokeWidth={2} />
+              <span>Auto-Pause Windows ({blocklistWindows.length}):</span>
+            </span>
+            <div className="privacy-guard-pills">
+              {blocklistWindows.slice(0, 4).map((win) => (
+                <span key={win} className="privacy-guard-pill">
+                  {win}
+                </span>
+              ))}
+              {blocklistWindows.length > 4 && (
+                <span className="privacy-guard-pill is-more">
+                  +{blocklistWindows.length - 4} more
+                </span>
+              )}
+            </div>
+          </div>
+        </div>
+
+        <span
+          className="privacy-guard-readonly"
+          title="Echoform Capture operates strictly in read-only capture mode and never holds production Vault credentials or API keys."
+        >
+          <Lock size={12} strokeWidth={2} />
+          <span>Capture-Only Mode (Zero Prod Secrets)</span>
+        </span>
+      </section>
+
       {/* Non-fatal Permission / Recorder Notice */}
       {recorder.error && (
         <div className="capture-notice" role="status">
@@ -1391,8 +1461,9 @@ export function CaptureStudio({
                         maxWidth: 420,
                       }}
                     >
-                      Or click to browse .mp4, .webm, .mov files. Cloner will
-                      extract visual frames and pair them with your voiceover.
+                      Or click to browse .mp4, .webm, .mov files. Echoform
+                      Capture will extract visual frames and pair them with your
+                      voiceover.
                     </div>
                     <input
                       ref={videoInputRef}

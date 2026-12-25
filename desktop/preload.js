@@ -1,7 +1,17 @@
 const { contextBridge, ipcRenderer } = require('electron');
 
-contextBridge.exposeInMainWorld('clonerDesktop', {
+function resolveAppMode() {
+  const arg = process.argv.find((a) => a.startsWith('--echoform-app-mode='));
+  if (arg) {
+    const val = arg.split('=')[1];
+    if (val === 'workforce' || val === 'capture') return val;
+  }
+  return process.env.ECHOFORM_APP === 'workforce' ? 'workforce' : 'capture';
+}
+
+const desktopBridge = {
   isDesktop: true,
+  appMode: resolveAppMode(),
   platform: process.platform,
   versions: {
     electron: process.versions.electron,
@@ -13,20 +23,28 @@ contextBridge.exposeInMainWorld('clonerDesktop', {
    * Lists available monitors and native desktop application windows
    * with live thumbnail previews via Electron desktopCapturer.
    */
-  getDesktopSources: () => ipcRenderer.invoke('cloner:get-desktop-sources'),
+  getDesktopSources: () => ipcRenderer.invoke('echoform:get-desktop-sources'),
 
   /**
    * Detects the currently focused native OS application and window title
-   * (e.g. Microsoft Outlook, Excel, Core Banking Terminal).
+   * (e.g. Microsoft Outlook, Excel, CoreBank Terminal) with Privacy Guard
+   * sensitive-window blocklist annotation.
    */
-  getActiveWindow: () => ipcRenderer.invoke('cloner:get-active-window'),
+  getActiveWindow: () => ipcRenderer.invoke('echoform:get-active-window'),
 
   /**
-   * Toggles compact floating always-on-top recording pill mode while
+   * Toggles compact floating always-on-top Mini-HUD mode while
    * demonstrating workflows inside other native desktop apps.
    */
   toggleMiniMode: (enable) =>
-    ipcRenderer.invoke('cloner:toggle-mini-mode', enable),
+    ipcRenderer.invoke('echoform:toggle-mini-mode', enable),
+
+  /**
+   * Syncs the enterprise sensitive-window blocklist from Security Governance
+   * config down into the native desktop process.
+   */
+  setSensitiveBlocklist: (patterns) =>
+    ipcRenderer.invoke('echoform:set-blocklist', patterns),
 
   /**
    * Subscribes to global OS shortcuts (Cmd/Ctrl+Shift+R and Cmd/Ctrl+Shift+M).
@@ -39,9 +57,13 @@ contextBridge.exposeInMainWorld('clonerDesktop', {
     const listener = (_event, payload) => {
       callback(payload);
     };
-    ipcRenderer.on('cloner:shortcut', listener);
+    ipcRenderer.on('echoform:shortcut', listener);
     return () => {
-      ipcRenderer.removeListener('cloner:shortcut', listener);
+      ipcRenderer.removeListener('echoform:shortcut', listener);
     };
   },
-});
+};
+
+// Expose both window.echoformDesktop and legacy alias window.clonerDesktop
+contextBridge.exposeInMainWorld('echoformDesktop', desktopBridge);
+contextBridge.exposeInMainWorld('clonerDesktop', desktopBridge);

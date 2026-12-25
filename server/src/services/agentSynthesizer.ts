@@ -9,11 +9,13 @@ import type {
   ClarificationQuestion,
   DetectedApp,
   DetectedVariable,
+  EnterpriseConnector,
   ObservedStep,
   RecordingSession,
   WorkflowAnalysis,
 } from '@cloner/shared';
 import { createId, type InternalSettings } from '../db/database.js';
+import type { ActorContext } from './actorContext.js';
 import { callStructuredAI, getEffectiveProvider } from './aiProviders.js';
 
 const STUDIO_AVATAR_PALETTE = [
@@ -281,7 +283,7 @@ function buildActionParams(
   const thresholdExpr = hasVar('escalation_threshold') ? '{{escalation_threshold}}' : '10000';
   const recipientExpr = hasVar('recipient_email')
     ? '{{recipient_email}}'
-    : 'compliance-ops@company.com';
+    : 'wire-compliance@meridianbank.internal';
   const counterpartyExpr = hasVar('counterparty_name')
     ? '{{counterparty_name}}'
     : 'Counterparty Record';
@@ -302,7 +304,7 @@ function buildActionParams(
       return {
         provider: step.appName,
         to: recipientExpr,
-        cc: hasVar('cc_recipients') ? '{{cc_recipients}}' : 'ops-audit@company.com',
+        cc: hasVar('cc_recipients') ? '{{cc_recipients}}' : 'treasury-head@meridianbank.internal',
         subject: `[Action Required] ${session.title} — Ref ${refExpr}`,
         body: [
           `Hello Team,`,
@@ -408,10 +410,43 @@ function buildActionParams(
   }
 }
 
+export function findBestConnectorForCapability(
+  capability: AgentCapability,
+  connectors: EnterpriseConnector[],
+  appHint?: string
+): EnterpriseConnector | undefined {
+  const candidates = connectors.filter((c) => c.capabilities.includes(capability));
+  if (candidates.length === 0) return undefined;
+
+  const hint = (appHint ?? '').toLowerCase();
+  if (hint) {
+    const byHint = candidates.find(
+      (c) =>
+        (hint.includes('corebank') || hint.includes('nostro') || hint.includes('ledger')) &&
+        c.category === 'core_banking'
+    );
+    if (byHint) return byHint;
+    const byVdi = candidates.find(
+      (c) =>
+        (hint.includes('sap') || hint.includes('netsuite') || hint.includes('vdi') || hint.includes('erp')) &&
+        c.category === 'desktop_vdi'
+    );
+    if (byVdi) return byVdi;
+  }
+
+  return (
+    candidates.find((c) => c.enabled && c.status === 'sandbox_live') ??
+    candidates.find((c) => c.enabled && c.status === 'connected') ??
+    candidates.find((c) => c.enabled) ??
+    candidates[0]
+  );
+}
+
 function buildToolBindings(
   blueprint: AgentBlueprintStep[],
   detectedApps: DetectedApp[],
-  settings: InternalSettings
+  settings: InternalSettings,
+  connectors: EnterpriseConnector[]
 ): AgentToolBinding[] {
   const uniqueCaps = new Set<AgentCapability>(blueprint.map((b) => b.capability));
   for (const app of detectedApps) {
@@ -494,8 +529,20 @@ function buildToolBindings(
 
   return Array.from(uniqueCaps).map((cap) => {
     const info = catalog[cap];
+    const stepForCap = blueprint.find((b) => b.capability === cap && b.connectorId);
+    const matchedConnector =
+      (stepForCap?.connectorId
+        ? connectors.find((c) => c.id === stepForCap.connectorId)
+        : undefined) ?? findBestConnectorForCapability(cap, connectors);
+
     let status: AgentToolBinding['status'] = 'ready';
-    if (cap === 'email.send') {
+    if (matchedConnector) {
+      status =
+        matchedConnector.enabled &&
+        (matchedConnector.status === 'sandbox_live' || matchedConnector.status === 'connected')
+          ? 'ready'
+          : 'needs_config';
+    } else if (cap === 'email.send') {
       status = smtpReady ? 'ready' : 'simulated';
     } else if (cap === 'desktop.action' || cap === 'mobile.action' || cap === 'browser.automate') {
       status = 'simulated';
@@ -505,14 +552,16 @@ function buildToolBindings(
 
     return {
       id: createId('tool'),
-      name: info.name,
+      name: matchedConnector ? matchedConnector.name : info.name,
       capability: cap,
-      description: info.description,
+      description: matchedConnector ? matchedConnector.description : info.description,
       configSchema: info.configSchema,
       requiresApproval:
         info.requiresApproval ||
+        matchedConnector?.riskTier === 'HIGH_RISK_APPROVAL' ||
         blueprint.some((b) => b.capability === cap && b.requiresHumanApproval),
       status,
+      connectorId: matchedConnector?.id,
     };
   });
 }
@@ -522,7 +571,9 @@ function synthesizeAgentLocally(
   analysis: WorkflowAnalysis,
   questions: ClarificationQuestion[],
   settings: InternalSettings,
-  overrides: { customName?: string; customNotes?: string } = {}
+  overrides: { customName?: string; customNotes?: string } = {},
+  connectors: EnterpriseConnector[] = [],
+  actor?: ActorContext
 ): AgentSpec {
   const name = deriveAgentName(session, analysis, questions, overrides.customName);
   const codename = slugify(name);
@@ -589,9 +640,10 @@ function synthesizeAgentLocally(
         ? 'ask_human'
         : 'retry';
 
-  // Map observed steps into executable blueprint steps
+  // Map observed steps into executable blueprint steps bound to enterprise connectors
   const blueprint: AgentBlueprintStep[] = analysis.steps.map((step, idx) => {
     const capability = mapStepToCapability(step, analysis.detectedApps);
+    const matchedConnector = findBestConnectorForCapability(capability, connectors, step.appName);
     const isFinalStep = idx === analysis.steps.length - 1;
     const isHighImpact =
       capability === 'email.send' ||
@@ -603,7 +655,9 @@ function synthesizeAgentLocally(
         /\b(approv|confirm|sign|reject|2fa)\b/i.test(`${step.title} ${step.voiceIntent}`)) ||
       (capability === 'http.request' && step.actionType !== 'read_data');
 
-    const requiresHumanApproval = !isAutonomousNoPause && (isHighImpact || (isFinalStep && capability !== 'fs.read_write' && capability !== 'llm.reason'));
+    const requiresHumanApproval =
+      !isAutonomousNoPause &&
+      (isHighImpact || (isFinalStep && capability !== 'fs.read_write' && capability !== 'llm.reason'));
 
     const actionParams = buildActionParams(
       step,
@@ -615,8 +669,8 @@ function synthesizeAgentLocally(
     );
 
     const approvalPrompt = requiresHumanApproval
-      ? `Dual-Control Review Required for Step ${idx + 1} ("${step.title}" in ${
-          step.appName
+      ? `Dual-Control Review Required for Step ${idx + 1} ("${step.title}" via ${
+          matchedConnector?.name ?? step.appName
         }): Inspect the generated preview payload and approve before executing.`
       : undefined;
 
@@ -639,6 +693,7 @@ function synthesizeAgentLocally(
       approvalPrompt,
       onError: onErrorPolicy,
       maxRetries: onErrorPolicy === 'retry' ? 2 : 1,
+      connectorId: matchedConnector?.id,
     };
   });
 
@@ -653,7 +708,7 @@ function synthesizeAgentLocally(
     last.approvalPrompt = `Dual-Control Approval Required: Review the final payload for "${last.title}" before completion.`;
   }
 
-  const tools = buildToolBindings(blueprint, analysis.detectedApps, settings);
+  const tools = buildToolBindings(blueprint, analysis.detectedApps, settings, connectors);
 
   const guardrails: string[] = [
     isAutonomousNoPause
@@ -709,7 +764,7 @@ function synthesizeAgentLocally(
     .map((q) => `- [${q.category}] ${q.question}\n  Policy: ${q.answer!.trim()}`)
     .join('\n');
 
-  const systemPrompt = `You are ${name} (${persona.role}), an operational AI Agent forged by Cloner from a live multi-platform demonstration of "${session.title}".
+  const systemPrompt = `You are ${name} (${persona.role}), an operational AI Agent forged by Echoform from a live multi-platform demonstration of "${session.title}".
 
 OBJECTIVE:
 ${analysis.goalStatement}
@@ -760,6 +815,8 @@ Tone: ${persona.tone}. ${persona.communicationStyle}`;
     avatarInitials,
     version: 1,
     status: 'active',
+    environment: 'draft',
+    createdBy: actor?.name ?? 'Maya Chen',
     targetPlatform: analysis.detectedPlatform,
     persona,
     systemPrompt,
@@ -792,16 +849,26 @@ export async function synthesizeAgentFromSession(
   analysis: WorkflowAnalysis,
   questions: ClarificationQuestion[],
   settings: InternalSettings,
-  overrides: { customName?: string; customNotes?: string } = {}
+  overrides: { customName?: string; customNotes?: string } = {},
+  connectors: EnterpriseConnector[] = [],
+  actor?: ActorContext
 ): Promise<AgentSpec> {
-  const baseAgent = synthesizeAgentLocally(session, analysis, questions, settings, overrides);
+  const baseAgent = synthesizeAgentLocally(
+    session,
+    analysis,
+    questions,
+    settings,
+    overrides,
+    connectors,
+    actor
+  );
   const { provider } = getEffectiveProvider(settings);
 
   if (provider === 'local') {
     return baseAgent;
   }
 
-  const systemPrompt = `You are Cloner's AI Agent Architect. Refine the drafted operational AI Agent metadata, executive system prompt, guardrails, edge-case rules, and success criteria so they read like an enterprise-grade autonomous operations specification.
+  const systemPrompt = `You are Echoform's AI Agent Architect. Refine the drafted operational AI Agent metadata, executive system prompt, guardrails, edge-case rules, and success criteria so they read like an enterprise-grade autonomous operations specification.
 Respond ONLY with valid JSON:
 {
   "name": "string",

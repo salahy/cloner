@@ -9,6 +9,8 @@ import { createSessionsRouter } from './routes/sessions.js';
 import { createInterviewRouter } from './routes/interview.js';
 import { createAgentsRouter } from './routes/agents.js';
 import { createSettingsRouter } from './routes/settings.js';
+import { createAdminRouter } from './routes/admin.js';
+import { createSandboxSystemsRouter } from './routes/sandboxSystems.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -44,10 +46,13 @@ export function createApp(options: DatabaseOptions = {}): CreatedApp {
     const counts = db.getCounts();
     res.json({
       ok: true,
-      version: '1.0.0',
+      brand: 'Echoform',
+      version: '2.0.0',
       activeProvider: settings.activeProvider,
       sessionCount: counts.sessionCount,
       agentCount: counts.agentCount,
+      connectorCount: counts.connectorCount,
+      pendingApprovalCount: counts.pendingApprovalCount,
     });
   });
 
@@ -56,6 +61,8 @@ export function createApp(options: DatabaseOptions = {}): CreatedApp {
   app.use('/api/sessions', createInterviewRouter(db));
   app.use('/api/agents', createAgentsRouter(db));
   app.use('/api/settings', createSettingsRouter(db));
+  app.use('/api/admin', createAdminRouter(db));
+  app.use('/api/sandbox-systems', createSandboxSystemsRouter(db));
 
   // Unknown /api/* routes return JSON 404
   app.use('/api', (_req, res) => {
@@ -91,7 +98,7 @@ export function createApp(options: DatabaseOptions = {}): CreatedApp {
         : 500;
     const message = err instanceof Error ? err.message : 'Internal server error';
     if (status >= 500) {
-      console.error('[Cloner Server Error]', err);
+      console.error('[Echoform Server Error]', err);
     }
     res.status(status).json({ error: message });
   });

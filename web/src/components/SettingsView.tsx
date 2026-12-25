@@ -637,12 +637,12 @@ export function SettingsView({
                   onChange={(e) => setSmtpPass(e.target.value)}
                 />
               </label>
-              <label className="field identity-editor-full">
+                <label className="field identity-editor-full">
                 <span className="field-label">Default From Address</span>
                 <input
                   type="email"
                   className="input"
-                  placeholder="Cloner Ops Agent <ops-agent@bank.com>"
+                  placeholder="Echoform Ops Agent <ops-agent@meridianbank.internal>"
                   value={smtpFrom}
                   onChange={(e) => setField('smtpFrom', e.target.value)}
                 />
@@ -657,12 +657,12 @@ export function SettingsView({
             <div>
               <h2 className="panel-title">Desktop & Mobile Companion Setup</h2>
               <p className="panel-subtitle">
-                Capture workflows across native desktop apps (Outlook, Excel,
-                Core Banking) and mobile devices.
+                Run Echoform Capture on analyst workstations (Outlook, Excel,
+                CoreBank) and Echoform Workforce in enterprise operations.
               </p>
             </div>
             {isDesktopApp && (
-              <span className="tag tag-ready">Electron Desktop Active</span>
+              <span className="tag tag-ready">Echoform Desktop Active</span>
             )}
           </div>
           <div className="panel-body">
@@ -670,18 +670,19 @@ export function SettingsView({
               <div className="companion-box">
                 <h4>
                   <Monitor size={15} />
-                  Native Desktop App (Electron)
+                  Native Dual-App Desktop Suite (Electron)
                 </h4>
                 <p>
-                  Run Cloner as a native macOS, Windows, or Linux app with
-                  cross-application window capture, automatic active-window
-                  tracking, and Floating Mini-Mode:
+                  Launch <strong>Echoform Capture</strong> on analyst
+                  workstations with cross-app capture, sensitive-window
+                  blocklist guard, active-window tracking, and Floating
+                  Mini-HUD:
                 </p>
                 <p>
-                  Launch with <code className="kbd-inline">npm run desktop</code>{' '}
-                  (after building, or{' '}
-                  <code className="kbd-inline">cd desktop &amp;&amp; npm run dev</code>{' '}
-                  during development).
+                  Capture App:{' '}
+                  <code className="kbd-inline">cd desktop &amp;&amp; npm run capture</code>{' '}
+                  · Workforce Console:{' '}
+                  <code className="kbd-inline">cd desktop &amp;&amp; npm run workforce</code>
                 </p>
                 <p>
                   Global shortcuts while working in any native app:{' '}
@@ -698,14 +699,14 @@ export function SettingsView({
                   Mobile Companion (PWA)
                 </h4>
                 <p>
-                  Open Cloner in Safari (iOS) or Chrome (Android) and tap{' '}
+                  Open Echoform in Safari (iOS) or Chrome (Android) and tap{' '}
                   <strong>Add to Home Screen</strong> to install the native-feel
                   mobile companion.
                 </p>
                 <p>
-                  Use Mobile mode to upload iOS/Android screen recordings with
-                  spoken walkthroughs, or review and approve Maker-Checker gates
-                  and voice interview questions on the go.
+                  Use Mobile mode in Echoform Capture to upload iOS/Android
+                  screen recordings with spoken walkthroughs, or countersign
+                  Maker-Checker approval gates in Echoform Workforce on the go.
                 </p>
               </div>
             </div>
@@ -714,10 +715,11 @@ export function SettingsView({
 
         <div className="settings-save-bar">
           <span style={{ fontSize: 'var(--text-xs)', color: 'var(--ink-secondary)' }}>
-            Secret keys and SMTP passwords are stored locally on the Cloner
+            Secret keys and SMTP passwords are stored locally on the Echoform
             server and never returned in plaintext.
           </span>
           <button
+            id="btn-save-all-settings"
             type="button"
             className="btn btn-primary"
             onClick={() => void handleSave()}

@@ -1,22 +1,48 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Activity,
   AlertCircle,
+  ArrowLeft,
+  ArrowRight,
+  Bot,
   CheckCircle2,
-  Minimize2,
+  Inbox,
   Maximize2,
+  Minimize2,
   Monitor,
+  Play,
+  Plug,
+  Radio,
+  ShieldAlert,
+  ShieldCheck,
   Sparkles,
 } from 'lucide-react';
 import type {
+  ActiveOperator,
   AgentSpec,
+  AppMode,
   DemoPresetInfo,
+  EnterpriseConnector,
+  GovernancePolicy,
+  PendingApprovalItem,
   ProviderSettings,
   RecordingSession,
   RecordingSessionSummary,
+  SecurityGovernanceConfig,
   SessionStage,
 } from '@cloner/shared';
-import { api } from './api/client';
-import { StudioRail, type NavSection } from './components/StudioRail';
+import {
+  api,
+  DEMO_OPERATORS,
+  getActiveOperator,
+  setActiveOperator,
+} from './api/client';
+import {
+  StudioRail,
+  type CaptureNavSection,
+  type NavSection,
+  type WorkforceNavSection,
+} from './components/StudioRail';
 import { PipelineHeader } from './components/PipelineHeader';
 import { CaptureStudio } from './components/CaptureStudio';
 import { UnderstandingView } from './components/UnderstandingView';
@@ -25,6 +51,11 @@ import { AgentForgeView } from './components/AgentForgeView';
 import { SessionsLibrary } from './components/SessionsLibrary';
 import { AgentsRoster } from './components/AgentsRoster';
 import { SettingsView } from './components/SettingsView';
+import { ConnectorsAdminView } from './components/ConnectorsAdminView';
+import { GovernanceSecurityView } from './components/GovernanceSecurityView';
+import { ApprovalQueueView } from './components/ApprovalQueueView';
+import { LiveSystemsMonitor } from './components/LiveSystemsMonitor';
+import { AuditTrailView } from './components/AuditTrailView';
 
 export interface ClonerDesktopSource {
   id: string;
@@ -39,6 +70,8 @@ export interface ClonerActiveWindowInfo {
   windowTitle: string;
   platform: string;
   timestamp: number;
+  isSensitiveWindow?: boolean;
+  matchedBlocklistRule?: string | null;
 }
 
 export interface ClonerDesktopShortcutEvent {
@@ -48,6 +81,7 @@ export interface ClonerDesktopShortcutEvent {
 
 export interface ClonerDesktopBridge {
   isDesktop: true;
+  appMode?: AppMode;
   platform: string;
   versions: {
     electron: string;
@@ -57,6 +91,7 @@ export interface ClonerDesktopBridge {
   getDesktopSources: () => Promise<ClonerDesktopSource[]>;
   getActiveWindow: () => Promise<ClonerActiveWindowInfo | null>;
   toggleMiniMode: (enable?: boolean) => Promise<{ miniMode: boolean }>;
+  setSensitiveBlocklist?: (patterns: string[]) => Promise<{ ok: boolean }>;
   onShortcut: (
     callback: (event: ClonerDesktopShortcutEvent) => void
   ) => () => void;
@@ -65,6 +100,7 @@ export interface ClonerDesktopBridge {
 declare global {
   interface Window {
     clonerDesktop?: ClonerDesktopBridge;
+    echoformDesktop?: ClonerDesktopBridge;
   }
 }
 
@@ -74,23 +110,72 @@ interface ToastState {
   isError: boolean;
 }
 
-export function App() {
-  const isDesktopApp = Boolean(
-    typeof window !== 'undefined' && window.clonerDesktop?.isDesktop
-  );
+function getDesktopBridge(): ClonerDesktopBridge | undefined {
+  if (typeof window === 'undefined') return undefined;
+  return window.echoformDesktop ?? window.clonerDesktop;
+}
 
-  const [activeNav, setActiveNav] = useState<NavSection>('studio');
+function resolveInitialAppMode(): AppMode {
+  if (typeof window !== 'undefined') {
+    const pathname = window.location.pathname.toLowerCase();
+    if (pathname.startsWith('/capture')) return 'capture';
+    if (pathname.startsWith('/workforce')) return 'workforce';
+    const desktopMode = getDesktopBridge()?.appMode;
+    if (desktopMode === 'capture' || desktopMode === 'workforce') {
+      return desktopMode;
+    }
+  }
+  return 'workforce';
+}
+
+function defaultNavForMode(mode: AppMode): NavSection {
+  return mode === 'capture' ? 'capture' : 'intake';
+}
+
+function isCaptureNav(nav: NavSection): nav is CaptureNavSection {
+  return (
+    nav === 'capture' || nav === 'sessions' || nav === 'capture_settings'
+  );
+}
+
+export function App() {
+  const desktopBridge = getDesktopBridge();
+  const isDesktopApp = Boolean(desktopBridge?.isDesktop);
+
+  const [appMode, setAppMode] = useState<AppMode>(() => resolveInitialAppMode());
+  const [activeNav, setActiveNav] = useState<NavSection>(() =>
+    defaultNavForMode(resolveInitialAppMode())
+  );
   const [activeStage, setActiveStage] = useState<SessionStage>('capture');
   const [activeSession, setActiveSession] = useState<RecordingSession | null>(
     null
   );
   const [activeAgent, setActiveAgent] = useState<AgentSpec | null>(null);
+  const [inspectingAgent, setInspectingAgent] = useState(false);
+  const [agentInitialTab, setAgentInitialTab] = useState<
+    'overview' | 'prompt' | 'console' | 'export'
+  >('overview');
 
+  // Enterprise & Workspace State
+  const [activeOperator, setActiveOperatorState] = useState<ActiveOperator>(() =>
+    getActiveOperator()
+  );
   const [sessions, setSessions] = useState<RecordingSessionSummary[]>([]);
   const [agents, setAgents] = useState<AgentSpec[]>([]);
+  const [connectors, setConnectors] = useState<EnterpriseConnector[]>([]);
+  const [policies, setPolicies] = useState<GovernancePolicy[]>([]);
+  const [securityConfig, setSecurityConfig] =
+    useState<SecurityGovernanceConfig | null>(null);
+  const [pendingApprovals, setPendingApprovals] = useState<
+    PendingApprovalItem[]
+  >([]);
   const [demoPresets, setDemoPresets] = useState<DemoPresetInfo[]>([]);
   const [settings, setSettings] = useState<ProviderSettings | null>(null);
   const [loadingLists, setLoadingLists] = useState(true);
+
+  // Workforce Handoff Intake interactive states
+  const [forgingSessionId, setForgingSessionId] = useState<string | null>(null);
+  const [launchingScenario, setLaunchingScenario] = useState(false);
 
   const [desktopMiniMode, setDesktopMiniMode] = useState(false);
   const [toast, setToast] = useState<ToastState | null>(null);
@@ -102,9 +187,35 @@ export function App() {
     activeSessionRef.current = activeSession;
   }, [activeSession]);
 
+  // Sync URL path & browser title cleanly with active App Mode (/capture vs /workforce)
+  useEffect(() => {
+    const desiredPath = appMode === 'capture' ? '/capture' : '/workforce';
+    if (window.location.pathname !== desiredPath) {
+      window.history.replaceState(null, '', desiredPath);
+    }
+    document.title =
+      appMode === 'capture'
+        ? 'Echoform Capture — Workstation Workflow Recorder'
+        : 'Echoform Workforce — Enterprise AI Agents & Operations Portal';
+  }, [appMode]);
+
+  // Sync sensitive-window blocklist to Electron Desktop bridge when loaded/updated
+  useEffect(() => {
+    if (
+      desktopBridge?.setSensitiveBlocklist &&
+      securityConfig?.sensitiveWindowBlocklist
+    ) {
+      void desktopBridge
+        .setSensitiveBlocklist(securityConfig.sensitiveWindowBlocklist)
+        .catch(() => {
+          // Non-blocking
+        });
+    }
+  }, [desktopBridge, securityConfig?.sensitiveWindowBlocklist]);
+
   useEffect(() => {
     window.scrollTo({ top: 0, behavior: 'smooth' });
-  }, [activeNav, activeStage]);
+  }, [appMode, activeNav, activeStage, inspectingAgent]);
 
   const showToast = useCallback((message: string, isError = false) => {
     if (toastTimerRef.current !== null) {
@@ -114,49 +225,82 @@ export function App() {
     toastTimerRef.current = window.setTimeout(() => {
       setToast(null);
       toastTimerRef.current = null;
-    }, 4200);
+    }, 4500);
   }, []);
 
-  const refreshLists = useCallback(async () => {
-    try {
-      const [sessionsRes, agentsRes] = await Promise.all([
-        api.listSessions(),
-        api.listAgents(),
-      ]);
-      setSessions(sessionsRes);
-      setAgents(agentsRes);
-    } catch {
-      // Handled silently on background refresh
+  const refreshEnterpriseState = useCallback(async () => {
+    const [
+      sessionsRes,
+      agentsRes,
+      connectorsRes,
+      policiesRes,
+      securityRes,
+      approvalsRes,
+    ] = await Promise.allSettled([
+      api.listSessions(),
+      api.listAgents(),
+      api.listConnectors(),
+      api.listPolicies(),
+      api.getSecurityConfig(),
+      api.listPendingApprovals(),
+    ]);
+
+    if (sessionsRes.status === 'fulfilled') setSessions(sessionsRes.value);
+    if (agentsRes.status === 'fulfilled') setAgents(agentsRes.value);
+    if (connectorsRes.status === 'fulfilled') {
+      setConnectors(connectorsRes.value);
+    }
+    if (policiesRes.status === 'fulfilled') setPolicies(policiesRes.value);
+    if (securityRes.status === 'fulfilled') {
+      setSecurityConfig(securityRes.value);
+    }
+    if (approvalsRes.status === 'fulfilled') {
+      setPendingApprovals(approvalsRes.value);
     }
   }, []);
 
-  // Load initial workspace state on mount
+  // Load initial Echoform workspace & enterprise admin state on mount
   useEffect(() => {
     let cancelled = false;
     async function bootstrap() {
       setLoadingLists(true);
-      const [sessionsRes, agentsRes, presetsRes, settingsRes] =
-        await Promise.allSettled([
-          api.listSessions(),
-          api.listAgents(),
-          api.listDemoPresets(),
-          api.getSettings(),
-        ]);
+      const [
+        sessionsRes,
+        agentsRes,
+        connectorsRes,
+        policiesRes,
+        securityRes,
+        approvalsRes,
+        presetsRes,
+        settingsRes,
+      ] = await Promise.allSettled([
+        api.listSessions(),
+        api.listAgents(),
+        api.listConnectors(),
+        api.listPolicies(),
+        api.getSecurityConfig(),
+        api.listPendingApprovals(),
+        api.listDemoPresets(),
+        api.getSettings(),
+      ]);
 
       if (cancelled) return;
 
-      if (sessionsRes.status === 'fulfilled') {
-        setSessions(sessionsRes.value);
+      if (sessionsRes.status === 'fulfilled') setSessions(sessionsRes.value);
+      if (agentsRes.status === 'fulfilled') setAgents(agentsRes.value);
+      if (connectorsRes.status === 'fulfilled') {
+        setConnectors(connectorsRes.value);
       }
-      if (agentsRes.status === 'fulfilled') {
-        setAgents(agentsRes.value);
+      if (policiesRes.status === 'fulfilled') setPolicies(policiesRes.value);
+      if (securityRes.status === 'fulfilled') {
+        setSecurityConfig(securityRes.value);
       }
-      if (presetsRes.status === 'fulfilled') {
-        setDemoPresets(presetsRes.value);
+      if (approvalsRes.status === 'fulfilled') {
+        setPendingApprovals(approvalsRes.value);
       }
-      if (settingsRes.status === 'fulfilled') {
-        setSettings(settingsRes.value);
-      }
+      if (presetsRes.status === 'fulfilled') setDemoPresets(presetsRes.value);
+      if (settingsRes.status === 'fulfilled') setSettings(settingsRes.value);
+
       setLoadingLists(false);
     }
 
@@ -168,23 +312,34 @@ export function App() {
 
   // Listen for native Electron Desktop global OS shortcuts
   useEffect(() => {
-    const bridge = window.clonerDesktop;
+    const bridge = getDesktopBridge();
     if (!bridge?.onShortcut) return;
 
     const unsubscribe = bridge.onShortcut((event) => {
-      // Broadcast custom DOM event so CaptureStudio can respond during active recording
       window.dispatchEvent(
         new CustomEvent('cloner:desktop-shortcut', { detail: event })
       );
+      window.dispatchEvent(
+        new CustomEvent('echoform:desktop-shortcut', { detail: event })
+      );
 
       if (event.action === 'toggle-recording') {
-        setActiveNav('studio');
+        setAppMode('capture');
+        setActiveNav('capture');
         setActiveStage('capture');
         showToast('Desktop hotkey triggered: Toggle Recording.');
         return;
       }
 
       if (event.action === 'mark-step') {
+        if (event.activeWindow?.isSensitiveWindow) {
+          showToast(
+            `Privacy Guard blocked capture on sensitive window "${event.activeWindow.appName}" (matched rule: ${event.activeWindow.matchedBlocklistRule ?? 'blocklist'}).`,
+            true
+          );
+          return;
+        }
+
         const current = activeSessionRef.current;
         const appName = event.activeWindow?.appName;
         const windowTitle = event.activeWindow?.windowTitle;
@@ -230,20 +385,82 @@ export function App() {
     return unsubscribe;
   }, [showToast]);
 
+  const handleSelectOperator = useCallback(
+    (operator: ActiveOperator) => {
+      setActiveOperator(operator);
+      setActiveOperatorState(operator);
+      showToast(
+        `Active operator switched to ${operator.name} (${operator.role.toUpperCase()}).`
+      );
+    },
+    [showToast]
+  );
+
+  const handleSwitchToChecker = useCallback(() => {
+    const checker =
+      DEMO_OPERATORS.find((op) => op.role === 'checker') ?? DEMO_OPERATORS[1];
+    if (checker) {
+      handleSelectOperator(checker);
+    }
+  }, [handleSelectOperator]);
+
+  const handleSwitchAppMode = useCallback(
+    (mode: AppMode, targetNav?: NavSection) => {
+      setAppMode(mode);
+      setInspectingAgent(false);
+      if (targetNav) {
+        setActiveNav(targetNav);
+      } else {
+        setActiveNav(defaultNavForMode(mode));
+      }
+      if (mode === 'workforce') {
+        void refreshEnterpriseState();
+      }
+    },
+    [refreshEnterpriseState]
+  );
+
+  const handleSelectNav = useCallback(
+    (nav: NavSection) => {
+      if (isCaptureNav(nav)) {
+        setAppMode('capture');
+      } else {
+        setAppMode('workforce');
+      }
+      setActiveNav(nav);
+      if (nav === 'agents') {
+        setInspectingAgent(false);
+      }
+      if (
+        nav === 'intake' ||
+        nav === 'approvals' ||
+        nav === 'connectors' ||
+        nav === 'governance' ||
+        nav === 'live_systems'
+      ) {
+        void refreshEnterpriseState();
+      }
+    },
+    [refreshEnterpriseState]
+  );
+
   const handleToggleMiniMode = useCallback(async () => {
-    if (!window.clonerDesktop) return;
+    const bridge = getDesktopBridge();
+    if (!bridge) return;
     try {
-      const res = await window.clonerDesktop.toggleMiniMode(!desktopMiniMode);
+      const res = await bridge.toggleMiniMode(!desktopMiniMode);
       setDesktopMiniMode(res.miniMode);
     } catch {
-      showToast('Could not toggle Floating Mini-Mode.', true);
+      showToast('Could not toggle Floating Mini-HUD.', true);
     }
   }, [desktopMiniMode, showToast]);
 
   const handleNewCapture = useCallback(() => {
     setActiveSession(null);
     setActiveAgent(null);
-    setActiveNav('studio');
+    setInspectingAgent(false);
+    setAppMode('capture');
+    setActiveNav('capture');
     setActiveStage('capture');
   }, []);
 
@@ -251,29 +468,31 @@ export function App() {
     (session: RecordingSession) => {
       setActiveSession(session);
       setActiveAgent(null);
-      setActiveNav('studio');
+      setAppMode('capture');
+      setActiveNav('capture');
       setActiveStage(session.stage);
-      void refreshLists();
+      void refreshEnterpriseState();
     },
-    [refreshLists]
+    [refreshEnterpriseState]
   );
 
   const handleSessionUpdated = useCallback(
     (session: RecordingSession) => {
       setActiveSession(session);
-      void refreshLists();
+      void refreshEnterpriseState();
     },
-    [refreshLists]
+    [refreshEnterpriseState]
   );
 
   const handleProceedToUnderstand = useCallback(
     (session: RecordingSession) => {
       setActiveSession(session);
-      setActiveNav('studio');
+      setAppMode('capture');
+      setActiveNav('capture');
       setActiveStage('understand');
-      void refreshLists();
+      void refreshEnterpriseState();
     },
-    [refreshLists]
+    [refreshEnterpriseState]
   );
 
   const handleProceedToInterview = useCallback(() => {
@@ -284,24 +503,42 @@ export function App() {
         .updateSession(current.id, { stage: 'interview' })
         .then((updated) => {
           setActiveSession(updated);
-          void refreshLists();
+          void refreshEnterpriseState();
         })
         .catch(() => {
           // Keep optimistic stage transition
         });
     }
-  }, [refreshLists]);
+  }, [refreshEnterpriseState]);
+
+  const handleHandoffToWorkforce = useCallback(
+    (session: RecordingSession) => {
+      setActiveSession(session);
+      setAppMode('workforce');
+      setActiveNav('intake');
+      setInspectingAgent(false);
+      showToast(
+        `Redacted package for "${session.title}" handed off to Echoform Workforce — ready to forge AI Agent.`
+      );
+      void refreshEnterpriseState();
+    },
+    [refreshEnterpriseState, showToast]
+  );
 
   const handleAgentSynthesized = useCallback(
     (agent: AgentSpec, session: RecordingSession) => {
       setActiveAgent(agent);
       setActiveSession(session);
-      setActiveNav('studio');
-      setActiveStage('agent');
-      showToast(`AI Agent "${agent.name}" forged and ready for testing.`);
-      void refreshLists();
+      setAgentInitialTab('overview');
+      setAppMode('workforce');
+      setActiveNav('agents');
+      setInspectingAgent(true);
+      showToast(
+        `AI Agent "${agent.name}" forged in Echoform Workforce and ready for testing.`
+      );
+      void refreshEnterpriseState();
     },
-    [refreshLists, showToast]
+    [refreshEnterpriseState, showToast]
   );
 
   const handleAgentUpdated = useCallback((updated: AgentSpec) => {
@@ -314,7 +551,9 @@ export function App() {
       try {
         const session = await api.getSession(sessionId);
         setActiveSession(session);
-        setActiveNav('studio');
+        setAppMode('capture');
+        setActiveNav('capture');
+        setInspectingAgent(false);
 
         if (session.agentId) {
           try {
@@ -327,7 +566,9 @@ export function App() {
           setActiveAgent(null);
         }
 
-        setActiveStage(session.stage);
+        setActiveStage(
+          session.stage === 'agent' ? 'interview' : session.stage
+        );
       } catch (err) {
         showToast(
           err instanceof Error ? err.message : 'Failed to open session',
@@ -339,12 +580,17 @@ export function App() {
   );
 
   const handleOpenAgentById = useCallback(
-    async (agentId: string) => {
+    async (
+      agentId: string,
+      tab: 'overview' | 'prompt' | 'console' | 'export' = 'overview'
+    ) => {
       try {
         const agent = await api.getAgent(agentId);
         setActiveAgent(agent);
-        setActiveNav('studio');
-        setActiveStage('agent');
+        setAgentInitialTab(tab);
+        setAppMode('workforce');
+        setActiveNav('agents');
+        setInspectingAgent(true);
         if (agent.sessionId) {
           try {
             const session = await api.getSession(agent.sessionId);
@@ -363,27 +609,35 @@ export function App() {
     [showToast]
   );
 
-  const handleInspectAgent = useCallback((agent: AgentSpec) => {
-    setActiveAgent(agent);
-    setActiveNav('studio');
-    setActiveStage('agent');
-    if (agent.sessionId) {
-      void api
-        .getSession(agent.sessionId)
-        .then((session) => setActiveSession(session))
-        .catch(() => {
-          setActiveSession(null);
-        });
-    } else {
-      setActiveSession(null);
-    }
-  }, []);
+  const handleInspectAgent = useCallback(
+    (
+      agent: AgentSpec,
+      tab: 'overview' | 'prompt' | 'console' | 'export' = 'overview'
+    ) => {
+      setActiveAgent(agent);
+      setAgentInitialTab(tab);
+      setAppMode('workforce');
+      setActiveNav('agents');
+      setInspectingAgent(true);
+      if (agent.sessionId) {
+        void api
+          .getSession(agent.sessionId)
+          .then((session) => setActiveSession(session))
+          .catch(() => {
+            setActiveSession(null);
+          });
+      } else {
+        setActiveSession(null);
+      }
+    },
+    []
+  );
 
   const handleSelectStage = useCallback(
     (stage: SessionStage) => {
       if (stage === 'agent') {
         if (activeAgent) {
-          setActiveStage('agent');
+          handleInspectAgent(activeAgent, 'overview');
           return;
         }
         if (activeSession?.agentId) {
@@ -391,7 +645,7 @@ export function App() {
           return;
         }
         showToast(
-          'Answer the clarifying interview in Stage 3 and click "Build AI Agent" first.'
+          'Complete the clarifying interview and hand off to Echoform Workforce to forge your AI agent.'
         );
         if (activeSession) {
           setActiveStage('interview');
@@ -407,7 +661,7 @@ export function App() {
 
       setActiveStage(stage);
     },
-    [activeAgent, activeSession, handleOpenAgentById, showToast]
+    [activeAgent, activeSession, handleInspectAgent, handleOpenAgentById, showToast]
   );
 
   const handleRenameSession = useCallback(
@@ -418,7 +672,7 @@ export function App() {
       try {
         const updated = await api.updateSession(current.id, { title: trimmed });
         setActiveSession(updated);
-        void refreshLists();
+        void refreshEnterpriseState();
       } catch (err) {
         showToast(
           err instanceof Error ? err.message : 'Failed to rename session',
@@ -426,7 +680,7 @@ export function App() {
         );
       }
     },
-    [refreshLists, showToast]
+    [refreshEnterpriseState, showToast]
   );
 
   const handleDeleteSession = useCallback(
@@ -455,11 +709,10 @@ export function App() {
         await api.deleteAgent(agentId);
         if (activeAgent?.id === agentId) {
           setActiveAgent(null);
-          if (activeStage === 'agent') {
-            setActiveStage(activeSession ? 'interview' : 'capture');
-          }
+          setInspectingAgent(false);
         }
         setAgents((prev) => prev.filter((a) => a.id !== agentId));
+        void refreshEnterpriseState();
         showToast('AI agent deleted.');
       } catch (err) {
         showToast(
@@ -468,8 +721,120 @@ export function App() {
         );
       }
     },
-    [activeAgent, activeSession, activeStage, showToast]
+    [activeAgent, refreshEnterpriseState, showToast]
   );
+
+  const handleForgeFromIntake = useCallback(
+    async (sessionId: string) => {
+      setForgingSessionId(sessionId);
+      try {
+        const result = await api.synthesizeAgent(sessionId);
+        handleAgentSynthesized(result.agent, result.session);
+      } catch (err) {
+        showToast(
+          err instanceof Error ? err.message : 'Failed to forge AI agent',
+          true
+        );
+      } finally {
+        setForgingSessionId(null);
+      }
+    },
+    [handleAgentSynthesized, showToast]
+  );
+
+  const handleHandoffAndForge = useCallback(
+    async (sessionId: string) => {
+      setForgingSessionId(sessionId);
+      try {
+        await api.handoffSession(sessionId, {
+          redactionApplied: true,
+          notes: 'Redacted enterprise handoff triggered from Workforce Intake.',
+        });
+        const result = await api.synthesizeAgent(sessionId);
+        handleAgentSynthesized(result.agent, result.session);
+      } catch (err) {
+        showToast(
+          err instanceof Error ? err.message : 'Failed to hand off & forge agent',
+          true
+        );
+      } finally {
+        setForgingSessionId(null);
+      }
+    },
+    [handleAgentSynthesized, showToast]
+  );
+
+  // 1-Click Launch Meridian Bank Real Scenario (creates demo -> hands off -> forges Wire Ops Agent if needed)
+  const ensureWireOpsScenarioAgent = useCallback(async (): Promise<AgentSpec | null> => {
+    const existing = agents.find((a) =>
+      /wire|nostro|settlement|meridian|swift|treasury/i.test(
+        `${a.name} ${a.codename} ${a.tagline}`
+      )
+    );
+    if (existing) {
+      return existing;
+    }
+
+    setLaunchingScenario(true);
+    try {
+      const demoSession = await api.createDemoSession('bank_wire_ops');
+      await api.handoffSession(demoSession.id, {
+        redactionApplied: true,
+        notes: 'Meridian Bank Cross-Border Wire Ops live scenario handoff.',
+      });
+      const forged = await api.synthesizeAgent(demoSession.id);
+      setActiveSession(forged.session);
+      setActiveAgent(forged.agent);
+      await refreshEnterpriseState();
+      showToast(
+        `Forged "${forged.agent.name}" for Meridian Bank Cross-Border Wire Ops!`
+      );
+      return forged.agent;
+    } catch (err) {
+      showToast(
+        err instanceof Error
+          ? err.message
+          : 'Failed to launch Meridian Bank scenario',
+        true
+      );
+      return null;
+    } finally {
+      setLaunchingScenario(false);
+    }
+  }, [agents, refreshEnterpriseState, showToast]);
+
+  const handleQuickLaunchMeridianScenario = useCallback(async () => {
+    const agent = await ensureWireOpsScenarioAgent();
+    if (agent) {
+      handleInspectAgent(agent, 'console');
+    }
+  }, [ensureWireOpsScenarioAgent, handleInspectAgent]);
+
+  const handleOpenLiveSystems = useCallback(() => {
+    setAppMode('workforce');
+    setActiveNav('live_systems' as WorkforceNavSection);
+    setInspectingAgent(false);
+  }, []);
+
+  const handedOffCount = useMemo(
+    () =>
+      sessions.filter(
+        (s) =>
+          Boolean(s.handedOffAt) ||
+          s.status === 'handed_off' ||
+          s.status === 'ready_to_build'
+      ).length,
+    [sessions]
+  );
+
+  const intakeQueueSessions = useMemo(() => {
+    return [...sessions].sort((a, b) => {
+      const aScore = a.handedOffAt || a.status === 'handed_off' ? 2 : a.status === 'ready_to_build' ? 1 : 0;
+      const bScore = b.handedOffAt || b.status === 'handed_off' ? 2 : b.status === 'ready_to_build' ? 1 : 0;
+      if (aScore !== bScore) return bScore - aScore;
+      return b.updatedAt.localeCompare(a.updatedAt);
+    });
+  }, [sessions]);
 
   const sessionForHeader: RecordingSession | null = activeSession
     ? { ...activeSession, stage: activeStage }
@@ -478,11 +843,19 @@ export function App() {
   return (
     <div className="app-shell">
       <StudioRail
+        appMode={appMode}
+        onSwitchAppMode={handleSwitchAppMode}
         activeNav={activeNav}
-        onSelectNav={(nav) => setActiveNav(nav)}
+        onSelectNav={handleSelectNav}
         onNewCapture={handleNewCapture}
+        activeOperator={activeOperator}
+        operators={DEMO_OPERATORS}
+        onSelectOperator={handleSelectOperator}
         sessionCount={sessions.length}
+        handedOffCount={handedOffCount}
         agentCount={agents.length}
+        pendingApprovalCount={pendingApprovals.length}
+        connectorCount={connectors.length}
         activeProvider={settings?.activeProvider ?? 'local'}
         isDesktopApp={isDesktopApp}
       />
@@ -491,15 +864,25 @@ export function App() {
         {isDesktopApp && (
           <div className="desktop-mini-strip">
             <div className="desktop-mini-shortcuts">
-              <strong style={{ color: 'var(--ink-on-dark)', display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+              <strong
+                style={{
+                  color: 'var(--ink-on-dark)',
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 6,
+                }}
+              >
                 <Monitor size={13} />
-                Cloner Desktop
+                {appMode === 'capture'
+                  ? 'Echoform Capture Desktop'
+                  : 'Echoform Workforce Desktop'}
               </strong>
               <span>Cmd/Ctrl+Shift+R: Record</span>
               <span>·</span>
               <span>Cmd/Ctrl+Shift+M: Mark Active Window</span>
             </div>
             <button
+              id="btn-toggle-desktop-mini-hud"
               type="button"
               className="btn-dark-ghost"
               onClick={() => void handleToggleMiniMode()}
@@ -507,103 +890,73 @@ export function App() {
               {desktopMiniMode ? (
                 <>
                   <Maximize2 size={12} />
-                  Expand Studio
+                  Expand Window
                 </>
               ) : (
                 <>
                   <Minimize2 size={12} />
-                  Floating Mini-Mode
+                  Floating Mini-HUD
                 </>
               )}
             </button>
           </div>
         )}
 
-        {activeNav === 'studio' && (
+        {appMode === 'capture' && activeNav === 'capture' && (
           <PipelineHeader
             session={sessionForHeader}
+            appMode={appMode}
             onSelectStage={handleSelectStage}
             onRenameSession={(title) => void handleRenameSession(title)}
           />
         )}
 
         <main className="app-workspace">
-          {activeNav === 'studio' && activeStage === 'capture' && (
-            <CaptureStudio
-              session={activeSession}
-              settings={settings}
-              demoPresets={demoPresets}
-              onSessionCreated={handleSessionCreated}
-              onSessionUpdated={handleSessionUpdated}
-              onProceedToUnderstand={handleProceedToUnderstand}
-              onToast={showToast}
-            />
+          {/* ============================================================== */}
+          {/* APP 1: ECHOFORM CAPTURE                                        */}
+          {/* ============================================================== */}
+          {appMode === 'capture' && activeNav === 'capture' && (
+            <>
+              {activeStage === 'capture' && (
+                <CaptureStudio
+                  session={activeSession}
+                  settings={settings}
+                  demoPresets={demoPresets}
+                  securityConfig={securityConfig}
+                  onSessionCreated={handleSessionCreated}
+                  onSessionUpdated={handleSessionUpdated}
+                  onProceedToUnderstand={handleProceedToUnderstand}
+                  onToast={showToast}
+                />
+              )}
+
+              {activeStage === 'understand' && activeSession && (
+                <UnderstandingView
+                  session={activeSession}
+                  onSessionUpdated={handleSessionUpdated}
+                  onProceedToInterview={handleProceedToInterview}
+                  onBackToCapture={() => setActiveStage('capture')}
+                  onToast={showToast}
+                />
+              )}
+
+              {activeStage === 'interview' && activeSession && (
+                <InterviewView
+                  key={activeSession.id}
+                  session={activeSession}
+                  settings={settings}
+                  appMode={appMode}
+                  onSessionUpdated={handleSessionUpdated}
+                  onHandoffToWorkforce={handleHandoffToWorkforce}
+                  onAgentBuilt={handleAgentSynthesized}
+                  onBackToUnderstand={() => setActiveStage('understand')}
+                  onToast={showToast}
+                />
+              )}
+            </>
           )}
 
-          {activeNav === 'studio' &&
-            activeStage === 'understand' &&
-            activeSession && (
-              <UnderstandingView
-                session={activeSession}
-                onSessionUpdated={handleSessionUpdated}
-                onProceedToInterview={handleProceedToInterview}
-                onBackToCapture={() => setActiveStage('capture')}
-                onToast={showToast}
-              />
-            )}
-
-          {activeNav === 'studio' &&
-            activeStage === 'interview' &&
-            activeSession && (
-              <InterviewView
-                key={activeSession.id}
-                session={activeSession}
-                settings={settings}
-                onSessionUpdated={handleSessionUpdated}
-                onAgentSynthesized={handleAgentSynthesized}
-                onBackToUnderstand={() => setActiveStage('understand')}
-                onToast={showToast}
-              />
-            )}
-
-          {activeNav === 'studio' && activeStage === 'agent' && (
-            activeAgent ? (
-              <AgentForgeView
-                key={activeAgent.id}
-                agent={activeAgent}
-                session={activeSession}
-                onAgentUpdated={handleAgentUpdated}
-                onBackToInterview={
-                  activeSession ? () => setActiveStage('interview') : undefined
-                }
-                onToast={showToast}
-              />
-            ) : (
-              <div className="panel">
-                <div className="empty-state">
-                  <Sparkles size={28} />
-                  <h3>No AI agent built for this workflow yet</h3>
-                  <p>
-                    Complete Stage 3 (Clarifying Interview) to synthesize your
-                    named executable AI agent.
-                  </p>
-                  <button
-                    type="button"
-                    className="btn btn-primary"
-                    onClick={() =>
-                      setActiveStage(activeSession ? 'interview' : 'capture')
-                    }
-                  >
-                    {activeSession
-                      ? 'Go to Clarifying Interview'
-                      : 'Start Capture Studio'}
-                  </button>
-                </div>
-              </div>
-            )
-          )}
-
-          {activeNav === 'sessions' && (
+          {appMode === 'capture' && activeNav === 'sessions' && (
             <SessionsLibrary
               sessions={sessions}
               loading={loadingLists}
@@ -614,18 +967,442 @@ export function App() {
             />
           )}
 
-          {activeNav === 'agents' && (
-            <AgentsRoster
-              agents={agents}
-              loading={loadingLists}
-              onInspectAgent={handleInspectAgent}
-              onDeleteAgent={handleDeleteAgent}
-              onNewCapture={handleNewCapture}
+          {appMode === 'capture' && activeNav === 'capture_settings' && (
+            <SettingsView
+              settings={settings}
+              isDesktopApp={isDesktopApp}
+              onSettingsUpdated={setSettings}
               onToast={showToast}
             />
           )}
 
-          {activeNav === 'settings' && (
+          {/* ============================================================== */}
+          {/* APP 2: ECHOFORM WORKFORCE (ENTERPRISE WORKING SYSTEM)          */}
+          {/* ============================================================== */}
+          {appMode === 'workforce' && activeNav === 'intake' && (
+            <div className="forge-stage">
+              <div className="stage-intro">
+                <div className="stage-intro-copy">
+                  <span className="stage-eyebrow">
+                    Echoform Workforce · App 2 Enterprise Portal
+                  </span>
+                  <h1 className="stage-heading">Handoff Intake & Agent Forge</h1>
+                  <p className="stage-description">
+                    Receive privacy-redacted workflow packages from Echoform
+                    Capture, forge governed AI agents bound to Vault-backed
+                    enterprise connectors, and run real multi-system operations.
+                  </p>
+                </div>
+                <div className="stage-actions">
+                  <button
+                    id="btn-intake-open-capture"
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => handleSwitchAppMode('capture', 'capture')}
+                  >
+                    <Radio size={14} />
+                    Open Echoform Capture
+                  </button>
+                  <button
+                    id="btn-intake-open-live-systems"
+                    type="button"
+                    className="btn btn-sm btn-primary"
+                    onClick={handleOpenLiveSystems}
+                  >
+                    <Activity size={14} />
+                    Live Bank Systems Monitor
+                  </button>
+                </div>
+              </div>
+
+              {/* Quick-Launch Meridian Bank Real Scenario Hero Banner */}
+              <section
+                className="intake-hero-banner"
+                aria-label="Meridian Bank Real Scenario Quick Launch"
+              >
+                <div className="intake-hero-copy">
+                  <span className="stage-eyebrow" style={{ color: 'var(--accent-signal)' }}>
+                    End-to-End Real Scenario · Meridian Bank Wire Operations
+                  </span>
+                  <h2 className="intake-hero-title">
+                    Cross-Border Wire Discrepancy (WR-88412) Live Demo
+                  </h2>
+                  <p className="intake-hero-desc">
+                    Launch the complete banking workflow across{' '}
+                    <strong>Enterprise Mail (SWIFT MT103)</strong>,{' '}
+                    <strong>CoreBank Nostro Ledger</strong> (-$42,500.00
+                    variance), <strong>Treasury Excel Recon Workbook</strong>,
+                    and <strong>Compliance Case Portal</strong> with enforced
+                    Four-Eyes Maker-Checker dual control and SHA-256 audit trail.
+                  </p>
+                </div>
+
+                <div className="stage-actions">
+                  <button
+                    id="btn-quick-launch-meridian"
+                    type="button"
+                    className="btn btn-signal btn-lg"
+                    disabled={launchingScenario}
+                    onClick={() => void handleQuickLaunchMeridianScenario()}
+                  >
+                    {launchingScenario ? (
+                      <>
+                        <span className="spinner" />
+                        Preparing Scenario…
+                      </>
+                    ) : (
+                      <>
+                        <Play size={16} />
+                        Quick-Launch Meridian Bank Scenario
+                      </>
+                    )}
+                  </button>
+                </div>
+              </section>
+
+              {/* Enterprise Workforce KPI Strip */}
+              <section className="ent-kpi-strip" aria-label="Workforce metrics">
+                <div className="ent-kpi-card">
+                  <div className="ent-kpi-label">
+                    <span>Handoff Packages</span>
+                    <Inbox size={13} />
+                  </div>
+                  <div className="ent-kpi-value is-ready">{handedOffCount}</div>
+                  <div className="ent-kpi-sub">
+                    {sessions.length} total captured workflows
+                  </div>
+                </div>
+
+                <div className="ent-kpi-card">
+                  <div className="ent-kpi-label">
+                    <span>Forged AI Agents</span>
+                    <Bot size={13} />
+                  </div>
+                  <div className="ent-kpi-value">{agents.length}</div>
+                  <div className="ent-kpi-sub">
+                    {agents.filter((a) => a.environment === 'production').length}{' '}
+                    in Production
+                  </div>
+                </div>
+
+                <div className="ent-kpi-card">
+                  <div className="ent-kpi-label">
+                    <span>Pending Approvals</span>
+                    <ShieldAlert size={13} />
+                  </div>
+                  <div
+                    className={`ent-kpi-value ${
+                      pendingApprovals.length > 0 ? 'is-amber' : 'is-ready'
+                    }`}
+                  >
+                    {pendingApprovals.length}
+                  </div>
+                  <div className="ent-kpi-sub">
+                    Four-Eyes dual-control queue
+                  </div>
+                </div>
+
+                <div className="ent-kpi-card">
+                  <div className="ent-kpi-label">
+                    <span>Live Connectors</span>
+                    <Plug size={13} />
+                  </div>
+                  <div className="ent-kpi-value is-slate">
+                    {connectors.filter((c) => c.enabled).length}/{connectors.length}
+                  </div>
+                  <div className="ent-kpi-sub">Vault-backed tool catalog</div>
+                </div>
+              </section>
+
+              {/* Handoff Queue Cards */}
+              <section className="panel">
+                <div className="panel-header">
+                  <div>
+                    <h2 className="panel-title">
+                      Echoform Capture → Echoform Workforce Handoff Queue
+                    </h2>
+                    <p className="panel-subtitle">
+                      Workflows captured and redacted by operations analysts,
+                      ready to synthesize into governed executable AI agents.
+                    </p>
+                  </div>
+                  <span className="tag">{intakeQueueSessions.length} items</span>
+                </div>
+
+                <div className="panel-body">
+                  {loadingLists ? (
+                    <div className="empty-state">
+                      <span className="spinner" />
+                      <h3>Loading handoff queue…</h3>
+                    </div>
+                  ) : intakeQueueSessions.length === 0 ? (
+                    <div className="empty-state">
+                      <Sparkles size={28} />
+                      <h3>No workflow handoffs received yet</h3>
+                      <p>
+                        Record or load a preset in Echoform Capture and hand off
+                        the redacted package here, or click Quick-Launch
+                        Meridian Bank Scenario above.
+                      </p>
+                      <div className="stage-actions">
+                        <button
+                          type="button"
+                          className="btn btn-primary"
+                          onClick={() => void handleQuickLaunchMeridianScenario()}
+                        >
+                          <Play size={14} />
+                          Quick-Launch Meridian Bank Scenario
+                        </button>
+                        <button
+                          type="button"
+                          className="btn"
+                          onClick={() => handleSwitchAppMode('capture', 'capture')}
+                        >
+                          <Radio size={14} />
+                          Go to Echoform Capture
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="intake-grid">
+                      {intakeQueueSessions.map((item) => {
+                        const isHandedOff =
+                          Boolean(item.handedOffAt) ||
+                          item.status === 'handed_off';
+                        const isForging = forgingSessionId === item.id;
+
+                        return (
+                          <article
+                            key={item.id}
+                            className={`intake-card ${
+                              isHandedOff ? 'is-handed-off' : ''
+                            }`}
+                          >
+                            <div className="intake-card-body">
+                              <div className="card-badges">
+                                <span className="tag tag-slate">
+                                  {item.platform}
+                                </span>
+                                <div style={{ display: 'flex', gap: 6 }}>
+                                  {isHandedOff && (
+                                    <span className="tag tag-ready">
+                                      <ShieldCheck size={11} />
+                                      Redacted Handoff
+                                    </span>
+                                  )}
+                                  <span className="tag mono">{item.status}</span>
+                                </div>
+                              </div>
+
+                              <h3 className="card-title">{item.title}</h3>
+                              {item.description && (
+                                <p className="card-desc">{item.description}</p>
+                              )}
+
+                              {isHandedOff && (
+                                <div className="intake-receipt-strip">
+                                  <span>
+                                    ✓ PII-Redacted Package Received · SHA-256
+                                    Verified
+                                  </span>
+                                  <span style={{ opacity: 0.85 }}>
+                                    Recorded by: {item.recordedBy ?? 'Analyst'}{' '}
+                                    {item.handedOffAt
+                                      ? `· ${new Date(
+                                          item.handedOffAt
+                                        ).toLocaleString()}`
+                                      : ''}
+                                  </span>
+                                </div>
+                              )}
+
+                              <div className="card-stats">
+                                <span>{item.stepCount} observed steps</span>
+                                <span>·</span>
+                                <span>
+                                  {item.answeredQuestions}/{item.totalQuestions}{' '}
+                                  interview answers
+                                </span>
+                              </div>
+                            </div>
+
+                            <div className="intake-card-footer">
+                              <button
+                                type="button"
+                                className="btn btn-sm btn-ghost"
+                                onClick={() => void handleOpenSession(item.id)}
+                              >
+                                Inspect in Capture
+                              </button>
+
+                              <div className="stage-actions">
+                                {item.agentId ? (
+                                  <button
+                                    id={`btn-open-forged-agent-${item.id}`}
+                                    type="button"
+                                    className="btn btn-sm btn-ready"
+                                    onClick={() =>
+                                      void handleOpenAgentById(
+                                        item.agentId!,
+                                        'overview'
+                                      )
+                                    }
+                                  >
+                                    <Bot size={13} />
+                                    Open {item.agentName || 'AI Agent'}
+                                    <ArrowRight size={13} />
+                                  </button>
+                                ) : isHandedOff ? (
+                                  <button
+                                    id={`btn-forge-session-${item.id}`}
+                                    type="button"
+                                    className="btn btn-sm btn-primary"
+                                    disabled={isForging}
+                                    onClick={() =>
+                                      void handleForgeFromIntake(item.id)
+                                    }
+                                  >
+                                    {isForging ? (
+                                      <span className="spinner" />
+                                    ) : (
+                                      <Sparkles size={13} />
+                                    )}
+                                    Forge AI Agent
+                                  </button>
+                                ) : (
+                                  <button
+                                    id={`btn-handoff-forge-${item.id}`}
+                                    type="button"
+                                    className="btn btn-sm btn-primary"
+                                    disabled={isForging}
+                                    onClick={() =>
+                                      void handleHandoffAndForge(item.id)
+                                    }
+                                  >
+                                    {isForging ? (
+                                      <span className="spinner" />
+                                    ) : (
+                                      <Sparkles size={13} />
+                                    )}
+                                    Handoff & Forge Agent
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                          </article>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              </section>
+            </div>
+          )}
+
+          {appMode === 'workforce' && activeNav === 'agents' && (
+            inspectingAgent && activeAgent ? (
+              <div className="forge-stage">
+                <div>
+                  <button
+                    id="btn-back-to-agents-roster"
+                    type="button"
+                    className="btn btn-sm btn-ghost"
+                    onClick={() => setInspectingAgent(false)}
+                  >
+                    <ArrowLeft size={14} />
+                    Back to AI Agents Roster
+                  </button>
+                </div>
+                <AgentForgeView
+                  key={`${activeAgent.id}:${agentInitialTab}`}
+                  agent={activeAgent}
+                  session={activeSession}
+                  connectors={connectors}
+                  activeOperator={activeOperator}
+                  initialTab={agentInitialTab}
+                  onAgentUpdated={handleAgentUpdated}
+                  onAgentPromoted={handleAgentUpdated}
+                  onSwitchToChecker={handleSwitchToChecker}
+                  onOpenLiveSystems={handleOpenLiveSystems}
+                  onRunMutated={refreshEnterpriseState}
+                  onBackToInterview={
+                    activeSession
+                      ? () => {
+                          setAppMode('capture');
+                          setActiveNav('capture');
+                          setActiveStage('interview');
+                        }
+                      : undefined
+                  }
+                  onToast={showToast}
+                />
+              </div>
+            ) : (
+              <AgentsRoster
+                agents={agents}
+                loading={loadingLists}
+                onInspectAgent={(agent) => handleInspectAgent(agent, 'overview')}
+                onDeleteAgent={handleDeleteAgent}
+                onNewCapture={handleNewCapture}
+                onToast={showToast}
+              />
+            )
+          )}
+
+          {appMode === 'workforce' && activeNav === 'approvals' && (
+            <ApprovalQueueView
+              pendingApprovals={pendingApprovals}
+              loading={loadingLists}
+              activeOperator={activeOperator}
+              fourEyesEnforced={securityConfig?.fourEyesEnforced ?? true}
+              onSwitchToChecker={handleSwitchToChecker}
+              onDecisionCompleted={refreshEnterpriseState}
+              onRefresh={refreshEnterpriseState}
+              onOpenAgent={(agentId) => void handleOpenAgentById(agentId, 'console')}
+              onOpenLiveSystems={handleOpenLiveSystems}
+              onToast={showToast}
+            />
+          )}
+
+          {appMode === 'workforce' && activeNav === 'live_systems' && (
+            <LiveSystemsMonitor
+              agents={agents}
+              pendingApprovalCount={pendingApprovals.length}
+              onOpenAgentConsole={(agent) => handleInspectAgent(agent, 'console')}
+              onOpenApprovals={() => handleSelectNav('approvals')}
+              onOpenIntake={() => handleSelectNav('intake')}
+              onLaunchRealScenario={ensureWireOpsScenarioAgent}
+              onStateMutated={refreshEnterpriseState}
+              onToast={showToast}
+            />
+          )}
+
+          {appMode === 'workforce' && activeNav === 'connectors' && (
+            <ConnectorsAdminView
+              connectors={connectors}
+              loading={loadingLists}
+              onConnectorsChanged={refreshEnterpriseState}
+              onToast={showToast}
+            />
+          )}
+
+          {appMode === 'workforce' && activeNav === 'governance' && (
+            <GovernanceSecurityView
+              securityConfig={securityConfig}
+              policies={policies}
+              loading={loadingLists}
+              activeOperator={activeOperator}
+              onSecurityConfigUpdated={setSecurityConfig}
+              onPoliciesChanged={refreshEnterpriseState}
+              onToast={showToast}
+            />
+          )}
+
+          {appMode === 'workforce' && activeNav === 'audit' && (
+            <AuditTrailView onToast={showToast} />
+          )}
+
+          {appMode === 'workforce' && activeNav === 'workforce_settings' && (
             <SettingsView
               settings={settings}
               isDesktopApp={isDesktopApp}

@@ -3,8 +3,10 @@ import crypto from 'node:crypto';
 import { Router } from 'express';
 import multer from 'multer';
 import { z } from 'zod';
-import type { MediaKind, ObservedStep } from '@cloner/shared';
+import type { HandoffPackage, MediaKind, ObservedStep } from '@cloner/shared';
 import type { ClonerDatabase } from '../db/database.js';
+import { extractActorContext } from '../services/actorContext.js';
+import { appendAudit } from '../services/auditService.js';
 import { analyzeRecordingSession } from '../services/workflowAnalyzer.js';
 import { createDemoSession, DEMO_PRESETS } from '../services/demoSeeder.js';
 
@@ -31,10 +33,16 @@ const updateSessionSchema = z.object({
       'analyzed',
       'interviewing',
       'ready_to_build',
+      'handed_off',
       'agent_built',
     ])
     .optional(),
   durationMs: z.number().nonnegative().optional(),
+});
+
+const handoffSessionSchema = z.object({
+  redactionApplied: z.boolean().optional(),
+  notes: z.string().max(2000).optional(),
 });
 
 const demoPresetSchema = z.object({
@@ -73,6 +81,24 @@ const VALID_MEDIA_KINDS = new Set<MediaKind>([
   'combined_recording',
 ]);
 
+function countRedactedPiiPatterns(texts: string[]): number {
+  const patterns = [
+    /\*{4}\d{4}/g,
+    /\b[A-Z]{2}\d{2}[A-Z0-9.]{6,26}\b/g,
+    /\b\d{3}-\d{2}-\d{4}\b/g,
+    /\b(?:sk|pk|tok|api)[-_][A-Za-z0-9]{10,}\b/gi,
+    /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g,
+  ];
+  let count = 0;
+  for (const text of texts) {
+    for (const rx of patterns) {
+      const matches = text.match(rx);
+      if (matches) count += matches.length;
+    }
+  }
+  return count;
+}
+
 export function createSessionsRouter(db: ClonerDatabase): Router {
   const router = Router();
 
@@ -103,7 +129,23 @@ export function createSessionsRouter(db: ClonerDatabase): Router {
         res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid presetId' });
         return;
       }
-      const session = createDemoSession(db, parsed.data.presetId);
+      const actor = extractActorContext(req);
+      const seeded = createDemoSession(db, parsed.data.presetId);
+      const session = db.updateSession(seeded.id, { recordedBy: actor.name }) ?? seeded;
+
+      appendAudit(db, {
+        actorId: actor.id,
+        actorName: actor.name,
+        actorRole: actor.role,
+        appSource: 'capture',
+        action: 'session.demo_loaded',
+        resourceType: 'session',
+        resourceId: session.id,
+        summary: `Loaded demo workflow recording "${session.title}" (${parsed.data.presetId}).`,
+        outcome: 'success',
+        metadata: { presetId: parsed.data.presetId, platform: session.platform },
+      });
+
       res.status(201).json(session);
     } catch (err) {
       next(err);
@@ -126,7 +168,25 @@ export function createSessionsRouter(db: ClonerDatabase): Router {
         res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid session payload' });
         return;
       }
-      const session = db.createSession(parsed.data);
+      const actor = extractActorContext(req);
+      const session = db.createSession({
+        ...parsed.data,
+        recordedBy: actor.name,
+      });
+
+      appendAudit(db, {
+        actorId: actor.id,
+        actorName: actor.name,
+        actorRole: actor.role,
+        appSource: 'capture',
+        action: 'session.created',
+        resourceType: 'session',
+        resourceId: session.id,
+        summary: `Started Capture session "${session.title}" (${session.platform}).`,
+        outcome: 'success',
+        metadata: { platform: session.platform },
+      });
+
       res.status(201).json(session);
     } catch (err) {
       next(err);
@@ -173,6 +233,102 @@ export function createSessionsRouter(db: ClonerDatabase): Router {
         return;
       }
       res.status(204).end();
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // Handoff from Echoform Capture (App 1) -> Echoform Workforce (App 2)
+  router.post('/:id/handoff', (req, res, next) => {
+    try {
+      const sessionId = paramStr(req.params.id);
+      const session = db.getSession(sessionId);
+      if (!session) {
+        res.status(404).json({ error: 'Session not found' });
+        return;
+      }
+
+      const parsed = handoffSessionSchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid handoff payload' });
+        return;
+      }
+
+      const actor = extractActorContext(req);
+      const securityConfig = db.getSecurityConfig();
+      const piiPolicy = db.getPolicy('pol_pii_redaction');
+      const redactionApplied =
+        parsed.data.redactionApplied ??
+        Boolean(securityConfig.piiRedactionEnabled || piiPolicy?.enabled);
+
+      const textsToScan: string[] = [
+        ...session.transcript.map((t) => t.text),
+        ...(session.analysis?.steps.map((s) => `${s.title} ${s.visualObservation} ${s.voiceIntent}`) ?? []),
+        ...session.questions.map((q) => `${q.question} ${q.answer ?? ''}`),
+      ];
+      const redactedFieldCount = redactionApplied ? countRedactedPiiPatterns(textsToScan) : 0;
+
+      const digestPayload = {
+        sessionId: session.id,
+        title: session.title,
+        platform: session.platform,
+        steps: session.analysis?.steps ?? [],
+        transcript: session.transcript.map((t) => ({
+          startMs: t.startMs,
+          endMs: t.endMs,
+          text: t.text,
+        })),
+        questions: session.questions.map((q) => ({
+          id: q.id,
+          category: q.category,
+          question: q.question,
+          answer: q.answer ?? null,
+        })),
+        redactionApplied,
+      };
+      const packageDigestSha256 = crypto
+        .createHash('sha256')
+        .update(JSON.stringify(digestPayload))
+        .digest('hex');
+
+      const handoff: HandoffPackage = {
+        handedOffAt: new Date().toISOString(),
+        handedOffBy: actor.name,
+        handedOffRole: actor.role,
+        redactionApplied,
+        redactedFieldCount,
+        packageDigestSha256,
+        notes: parsed.data.notes?.trim() || undefined,
+      };
+
+      const updated = db.updateSession(sessionId, {
+        status: 'handed_off',
+        handoff,
+      })!;
+
+      appendAudit(db, {
+        actorId: actor.id,
+        actorName: actor.name,
+        actorRole: actor.role,
+        appSource: 'capture',
+        action: 'session.handed_off',
+        resourceType: 'handoff',
+        resourceId: sessionId,
+        summary: `Handed off session "${session.title}" from Capture to Workforce [SHA-256 ${packageDigestSha256.slice(
+          0,
+          12
+        )}, redaction=${redactionApplied ? `${redactedFieldCount} field(s)` : 'off'}].`,
+        outcome: 'success',
+        metadata: {
+          packageDigestSha256,
+          redactionApplied,
+          redactedFieldCount,
+          stepCount: session.analysis?.steps.length ?? 0,
+          answeredQuestions: session.questions.filter((q) => Boolean(q.answer)).length,
+        },
+      });
+
+      res.json(updated);
     } catch (err) {
       next(err);
     }

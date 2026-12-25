@@ -9,9 +9,23 @@ export type SessionStatus =
   | 'analyzed'
   | 'interviewing'
   | 'ready_to_build'
+  | 'handed_off'
   | 'agent_built';
 
 export type AIProviderId = 'local' | 'gemini' | 'openai' | 'anthropic';
+
+export type AppMode = 'capture' | 'workforce';
+
+export type UserRole = 'maker' | 'checker' | 'admin' | 'auditor';
+
+export interface ActiveOperator {
+  id: string;
+  name: string;
+  email: string;
+  role: UserRole;
+  title: string;
+  department: string;
+}
 
 export type MediaKind =
   | 'screen_video'
@@ -184,6 +198,16 @@ export interface ClarificationQuestion {
   answeredAt?: string;
 }
 
+export interface HandoffPackage {
+  handedOffAt: string;
+  handedOffBy: string;
+  handedOffRole: UserRole;
+  redactionApplied: boolean;
+  redactedFieldCount: number;
+  packageDigestSha256: string;
+  notes?: string;
+}
+
 export interface AgentToolBinding {
   id: string;
   name: string;
@@ -192,6 +216,7 @@ export interface AgentToolBinding {
   configSchema: Record<string, string>;
   requiresApproval: boolean;
   status: 'ready' | 'needs_config' | 'simulated';
+  connectorId?: string;
 }
 
 export interface AgentBlueprintStep {
@@ -206,6 +231,7 @@ export interface AgentBlueprintStep {
   approvalPrompt?: string;
   onError: 'retry' | 'ask_human' | 'skip' | 'abort';
   maxRetries: number;
+  connectorId?: string;
 }
 
 export interface AgentTrigger {
@@ -226,6 +252,8 @@ export interface AgentEdgeCaseRule {
   action: string;
 }
 
+export type AgentLifecycleStage = 'draft' | 'staging' | 'production';
+
 export interface AgentSpec {
   id: string;
   sessionId: string;
@@ -237,6 +265,9 @@ export interface AgentSpec {
   avatarInitials: string;
   version: number;
   status: 'draft' | 'active' | 'paused';
+  environment: AgentLifecycleStage;
+  createdBy?: string;
+  approvedBy?: string;
   targetPlatform: PlatformType;
   persona: {
     role: string;
@@ -276,6 +307,7 @@ export interface RunStepLog {
   order: number;
   title: string;
   capability: AgentCapability;
+  connectorName?: string;
   status: RunStepStatus;
   startedAt?: string;
   finishedAt?: string;
@@ -284,9 +316,13 @@ export interface RunStepLog {
   outputSummary?: string;
   artifacts?: RunArtifact[];
   approvalPrompt?: string;
+  policyTriggered?: string;
   approvalDecision?: {
     approved: boolean;
     note?: string;
+    decidedBy?: string;
+    decidedRole?: UserRole;
+    signatureHash?: string;
     decidedAt: string;
   };
 }
@@ -294,6 +330,9 @@ export interface RunStepLog {
 export interface AgentRun {
   id: string;
   agentId: string;
+  agentName?: string;
+  initiatedBy?: string;
+  initiatedRole?: UserRole;
   mode: 'dry_run' | 'live';
   status: 'running' | 'awaiting_approval' | 'completed' | 'failed' | 'cancelled';
   inputs: Record<string, unknown>;
@@ -311,6 +350,8 @@ export interface RecordingSession {
   stage: SessionStage;
   status: SessionStatus;
   durationMs: number;
+  recordedBy?: string;
+  handoff?: HandoffPackage;
   createdAt: string;
   updatedAt: string;
   media: MediaAsset[];
@@ -329,6 +370,8 @@ export interface RecordingSessionSummary {
   stage: SessionStage;
   status: SessionStatus;
   durationMs: number;
+  recordedBy?: string;
+  handedOffAt?: string;
   mediaCount: number;
   transcriptCount: number;
   stepCount: number;
@@ -339,6 +382,231 @@ export interface RecordingSessionSummary {
   thumbnailUrl?: string;
   createdAt: string;
   updatedAt: string;
+}
+
+// ============================================================================
+// Enterprise Admin Portal: Connectors, Policies, Vault, Governance & Audit
+// ============================================================================
+
+export type ConnectorCategory =
+  | 'email'
+  | 'core_banking'
+  | 'spreadsheet'
+  | 'compliance_portal'
+  | 'desktop_vdi'
+  | 'messaging'
+  | 'mcp_custom';
+
+export type ConnectorRiskTier =
+  | 'READ_ONLY'
+  | 'REVERSIBLE_WRITE'
+  | 'HIGH_RISK_APPROVAL';
+
+export type ConnectorAuthType =
+  | 'vault_oauth2'
+  | 'vault_mtls'
+  | 'vault_api_key'
+  | 'local_sandbox'
+  | 'smtp_basic'
+  | 'mcp_bearer';
+
+export interface EnterpriseConnector {
+  id: string;
+  slug: string;
+  name: string;
+  vendor: string;
+  category: ConnectorCategory;
+  description: string;
+  capabilities: AgentCapability[];
+  riskTier: ConnectorRiskTier;
+  authType: ConnectorAuthType;
+  endpointUrl: string;
+  vaultSecretPath: string;
+  allowedDomains: string[];
+  rateLimitPerHour: number;
+  enabled: boolean;
+  status: 'connected' | 'degraded' | 'disconnected' | 'sandbox_live';
+  hasSecretConfigured: boolean;
+  lastTestedAt?: string;
+  lastTestMessage?: string;
+  config: Record<string, string>;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CreateConnectorPayload {
+  name: string;
+  vendor: string;
+  category: ConnectorCategory;
+  description: string;
+  capabilities: AgentCapability[];
+  riskTier: ConnectorRiskTier;
+  authType: ConnectorAuthType;
+  endpointUrl: string;
+  vaultSecretPath: string;
+  allowedDomains?: string[];
+  rateLimitPerHour?: number;
+  enabled?: boolean;
+  secretValue?: string;
+  config?: Record<string, string>;
+}
+
+export interface UpdateConnectorPayload {
+  name?: string;
+  description?: string;
+  riskTier?: ConnectorRiskTier;
+  authType?: ConnectorAuthType;
+  endpointUrl?: string;
+  vaultSecretPath?: string;
+  allowedDomains?: string[];
+  rateLimitPerHour?: number;
+  enabled?: boolean;
+  secretValue?: string;
+  config?: Record<string, string>;
+}
+
+export interface GovernancePolicy {
+  id: string;
+  name: string;
+  description: string;
+  category: 'maker_checker' | 'egress' | 'privacy' | 'rate_limit' | 'promotion';
+  enabled: boolean;
+  enforcement: 'block' | 'require_approval' | 'redact' | 'audit_only';
+  thresholdAmount?: number;
+  allowedDomains?: string[];
+  requireFourEyes?: boolean;
+  updatedAt: string;
+}
+
+export interface SecurityGovernanceConfig {
+  ssoProvider: 'entra_id' | 'okta' | 'ping_identity' | 'local_demo';
+  ssoTenantDomain: string;
+  ssoEnforced: boolean;
+  vaultProvider: 'hashicorp_vault' | 'cyberark' | 'azure_key_vault' | 'aws_secrets' | 'local_encrypted';
+  vaultAddress: string;
+  fourEyesEnforced: boolean;
+  piiRedactionEnabled: boolean;
+  sensitiveWindowBlocklist: string[];
+  rawMediaRetentionDays: number;
+  auditRetentionYears: number;
+  siemExportTarget: 'none' | 'splunk' | 'microsoft_sentinel' | 'datadog';
+  siemEndpoint: string;
+  updatedAt: string;
+}
+
+export interface AuditLogEntry {
+  id: string;
+  seq: number;
+  timestamp: string;
+  actorId: string;
+  actorName: string;
+  actorRole: UserRole;
+  appSource: 'capture' | 'workforce' | 'runtime' | 'admin';
+  action: string;
+  resourceType: 'session' | 'handoff' | 'agent' | 'run' | 'approval' | 'connector' | 'policy' | 'security' | 'sandbox';
+  resourceId: string;
+  summary: string;
+  outcome: 'success' | 'blocked' | 'rejected' | 'warning';
+  metadata: Record<string, unknown>;
+  prevHash: string;
+  entryHash: string;
+}
+
+export interface AuditVerificationResult {
+  valid: boolean;
+  totalEntries: number;
+  checkedEntries: number;
+  brokenAtSeq?: number;
+  headHash: string;
+  verifiedAt: string;
+}
+
+export interface PendingApprovalItem {
+  runId: string;
+  agentId: string;
+  agentName: string;
+  agentCodename: string;
+  mode: 'dry_run' | 'live';
+  initiatedBy: string;
+  initiatedRole: UserRole;
+  stepId: string;
+  stepOrder: number;
+  stepTitle: string;
+  capability: AgentCapability;
+  connectorName?: string;
+  approvalPrompt: string;
+  policyTriggered?: string;
+  artifacts: RunArtifact[];
+  startedAt: string;
+}
+
+// ============================================================================
+// Live Stateful Enterprise Bank-Ops Sandbox Systems (Real Scenario Runtime)
+// ============================================================================
+
+export interface SandboxMailMessage {
+  id: string;
+  folder: 'inbox' | 'sent';
+  from: string;
+  to: string;
+  cc?: string;
+  subject: string;
+  body: string;
+  wireRef?: string;
+  severity?: 'urgent' | 'normal';
+  receivedAt: string;
+  read: boolean;
+}
+
+export interface SandboxWireRecord {
+  wireRef: string;
+  accountNumber: string;
+  counterparty: string;
+  currency: string;
+  instructedAmount: number;
+  settledAmount: number;
+  varianceAmount: number;
+  valueDate: string;
+  cutoffWindow: string;
+  status: 'UNRECONCILED' | 'HOLD_PLACED' | 'RELEASED' | 'RESOLVED';
+  holdReference?: string;
+  holdPlacedBy?: string;
+  holdPlacedAt?: string;
+  notes?: string;
+}
+
+export interface SandboxReconEntry {
+  id: string;
+  batchId: string;
+  wireRef: string;
+  instructedAmount: number;
+  settledAmount: number;
+  varianceAmount: number;
+  thresholdExceeded: boolean;
+  reconciledBy: string;
+  reconciledAt: string;
+  status: 'OPEN_VARIANCE' | 'MATCHED' | 'ESCALATED';
+}
+
+export interface SandboxComplianceCase {
+  caseId: string;
+  wireRef: string;
+  counterparty: string;
+  varianceAmount: number;
+  severity: 'HIGH' | 'MEDIUM' | 'LOW';
+  status: 'OPEN_PENDING_REVIEW' | 'UNDER_INVESTIGATION' | 'CLOSED';
+  sanctionsScreenResult: 'CLEAR' | 'REVIEW_REQUIRED';
+  filedBy: string;
+  filedAt: string;
+  summary: string;
+}
+
+export interface LiveSandboxState {
+  mails: SandboxMailMessage[];
+  wires: SandboxWireRecord[];
+  reconEntries: SandboxReconEntry[];
+  complianceCases: SandboxComplianceCase[];
+  lastUpdatedAt: string;
 }
 
 export interface ProviderSettings {

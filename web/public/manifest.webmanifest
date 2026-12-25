@@ -1,7 +1,7 @@
 {
-  "name": "Cloner — AI Workflow & Agent Studio",
-  "short_name": "Cloner",
-  "description": "Record desktop, web, and mobile workflows with voice narration and synthesize executable AI agents.",
+  "name": "Echoform — Multi-Platform Workflow Capture & AI Workforce Studio",
+  "short_name": "Echoform",
+  "description": "Capture multi-platform workflows with on-device privacy redaction and orchestrate governed AI agents in Echoform Workforce.",
   "start_url": "/",
   "display": "standalone",
   "background_color": "#F6F5F1",

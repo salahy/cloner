@@ -49,6 +49,12 @@ function statusTagClass(status: AgentSpec['status']): string {
   return '';
 }
 
+function envTagClass(env: AgentSpec['environment']): string {
+  if (env === 'production') return 'tag-ready';
+  if (env === 'staging') return 'tag-amber';
+  return 'tag-slate';
+}
+
 export function AgentsRoster({
   agents,
   loading,
@@ -153,21 +159,23 @@ export function AgentsRoster({
     <div className="forge-stage">
       <div className="stage-intro">
         <div className="stage-intro-copy">
-          <span className="stage-eyebrow">Digital Workforce</span>
+          <span className="stage-eyebrow">Echoform Workforce · AI Agents</span>
           <h1 className="stage-heading">AI Agents Roster</h1>
           <p className="stage-description">
-            Inspect blueprints, run live or dry-run tests with Maker-Checker
-            approvals, or export standalone executable agent packages.
+            Inspect visual blueprints, promote agents from Draft → Staging →
+            Production, execute against connected live systems with
+            Maker-Checker approvals, or export portable bundles.
           </p>
         </div>
         <div className="stage-actions">
           <button
+            id="btn-roster-new-capture"
             type="button"
             className="btn btn-primary"
             onClick={onNewCapture}
           >
             <Plus size={15} />
-            Clone New Workflow
+            Capture New Workflow
           </button>
         </div>
       </div>
@@ -176,6 +184,7 @@ export function AgentsRoster({
         <div className="search-box">
           <Search size={15} className="search-box-icon" />
           <input
+            id="agents-search-input"
             type="search"
             className="input"
             placeholder="Search agents by name, codename, or platform…"
@@ -218,7 +227,7 @@ export function AgentsRoster({
             </h3>
             <p>
               {agents.length === 0
-                ? 'Record a workflow in Capture Studio, confirm the clarifying interview, and forge your first executable AI agent.'
+                ? 'Record a workflow in Echoform Capture, complete the redacted handoff, and forge your first executable AI agent in Echoform Workforce.'
                 : 'Clear your search query or select a different status filter.'}
             </p>
             <button
@@ -227,7 +236,7 @@ export function AgentsRoster({
               onClick={onNewCapture}
             >
               <Plus size={15} />
-              Start a New Recording
+              Launch Echoform Capture
             </button>
           </div>
         </div>
@@ -239,6 +248,7 @@ export function AgentsRoster({
             ).length;
             const isConfirming = confirmDeleteId === agent.id;
             const isDeleting = deletingId === agent.id;
+            const envStage = agent.environment ?? 'draft';
 
             return (
               <article key={agent.id} className="agent-card">
@@ -255,9 +265,16 @@ export function AgentsRoster({
                         <span className="dossier-codename">
                           {agent.codename}
                         </span>
-                        <span className={`tag ${statusTagClass(agent.status)}`}>
-                          {agent.status}
-                        </span>
+                        <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap' }}>
+                          <span
+                            className={`tag mono ${envTagClass(envStage)}`}
+                          >
+                            {envStage}
+                          </span>
+                          <span className={`tag ${statusTagClass(agent.status)}`}>
+                            {agent.status}
+                          </span>
+                        </div>
                       </div>
                       <h3 className="agent-card-name">{agent.name}</h3>
                     </div>

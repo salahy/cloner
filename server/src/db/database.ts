@@ -5,22 +5,45 @@ import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import type {
   AIProviderId,
+  AgentCapability,
+  AgentLifecycleStage,
   AgentRun,
   AgentSpec,
+  AuditLogEntry,
   ClarificationQuestion,
+  ConnectorAuthType,
+  ConnectorCategory,
+  ConnectorRiskTier,
+  CreateConnectorPayload,
+  EnterpriseConnector,
+  GovernancePolicy,
+  HandoffPackage,
+  LiveSandboxState,
   MediaAsset,
   MediaKind,
+  PendingApprovalItem,
   PlatformType,
   ProviderSettings,
   RecordingSession,
   RecordingSessionSummary,
+  SandboxComplianceCase,
+  SandboxMailMessage,
+  SandboxReconEntry,
+  SandboxWireRecord,
+  SecurityGovernanceConfig,
   SessionStage,
   SessionStatus,
   StepMarker,
   TranscriptSegment,
+  UpdateConnectorPayload,
   UpdateSettingsPayload,
+  UserRole,
   WorkflowAnalysis,
 } from '@cloner/shared';
+import {
+  buildDefaultSecurityConfig,
+  ensureEnterpriseSeeded,
+} from '../services/enterpriseSeed.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -118,10 +141,20 @@ export class ClonerDatabase {
 
     this.initializeSchema();
     this.ensureDefaultSettings();
+    ensureEnterpriseSeeded(this);
   }
 
   public close(): void {
     this.db.close();
+  }
+
+  private ensureColumn(table: string, column: string, definition: string): void {
+    const cols = this.db.prepare(`PRAGMA table_info(${table})`).all() as Array<
+      Record<string, unknown>
+    >;
+    if (!cols.some((c) => asString(c.name) === column)) {
+      this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+    }
   }
 
   private initializeSchema(): void {
@@ -140,6 +173,8 @@ export class ClonerDatabase {
         status TEXT NOT NULL DEFAULT 'recording',
         duration_ms INTEGER NOT NULL DEFAULT 0,
         agent_id TEXT,
+        recorded_by TEXT,
+        handoff_json TEXT,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
@@ -234,6 +269,9 @@ export class ClonerDatabase {
         avatar_initials TEXT NOT NULL,
         version INTEGER NOT NULL DEFAULT 1,
         status TEXT NOT NULL DEFAULT 'active',
+        environment TEXT NOT NULL DEFAULT 'draft',
+        created_by TEXT,
+        approved_by TEXT,
         target_platform TEXT NOT NULL,
         persona_json TEXT NOT NULL,
         system_prompt TEXT NOT NULL,
@@ -257,6 +295,8 @@ export class ClonerDatabase {
         inputs_json TEXT NOT NULL,
         steps_json TEXT NOT NULL,
         summary TEXT,
+        initiated_by TEXT,
+        initiated_role TEXT,
         started_at TEXT NOT NULL,
         finished_at TEXT
       );
@@ -283,7 +323,137 @@ export class ClonerDatabase {
         smtp_from TEXT,
         updated_at TEXT NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS connectors (
+        id TEXT PRIMARY KEY,
+        slug TEXT NOT NULL UNIQUE,
+        name TEXT NOT NULL,
+        vendor TEXT NOT NULL,
+        category TEXT NOT NULL,
+        description TEXT NOT NULL,
+        capabilities_json TEXT NOT NULL,
+        risk_tier TEXT NOT NULL,
+        auth_type TEXT NOT NULL,
+        endpoint_url TEXT NOT NULL,
+        vault_secret_path TEXT NOT NULL,
+        allowed_domains_json TEXT NOT NULL DEFAULT '[]',
+        rate_limit_per_hour INTEGER NOT NULL DEFAULT 120,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        status TEXT NOT NULL DEFAULT 'connected',
+        secret_value TEXT,
+        last_tested_at TEXT,
+        last_test_message TEXT,
+        config_json TEXT NOT NULL DEFAULT '{}',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS governance_policies (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        description TEXT NOT NULL,
+        category TEXT NOT NULL,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        enforcement TEXT NOT NULL,
+        threshold_amount REAL,
+        allowed_domains_json TEXT,
+        require_four_eyes INTEGER,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS security_governance (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        config_json TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS audit_logs (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        id TEXT NOT NULL UNIQUE,
+        timestamp TEXT NOT NULL,
+        actor_id TEXT NOT NULL,
+        actor_name TEXT NOT NULL,
+        actor_role TEXT NOT NULL,
+        app_source TEXT NOT NULL,
+        action TEXT NOT NULL,
+        resource_type TEXT NOT NULL,
+        resource_id TEXT NOT NULL,
+        summary TEXT NOT NULL,
+        outcome TEXT NOT NULL,
+        metadata_json TEXT NOT NULL DEFAULT '{}',
+        prev_hash TEXT NOT NULL,
+        entry_hash TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_audit_logs_timestamp
+        ON audit_logs(timestamp DESC);
+
+      CREATE TABLE IF NOT EXISTS sandbox_mails (
+        id TEXT PRIMARY KEY,
+        folder TEXT NOT NULL,
+        sender TEXT NOT NULL,
+        recipient TEXT NOT NULL,
+        cc TEXT,
+        subject TEXT NOT NULL,
+        body TEXT NOT NULL,
+        wire_ref TEXT,
+        severity TEXT,
+        received_at TEXT NOT NULL,
+        is_read INTEGER NOT NULL DEFAULT 0
+      );
+
+      CREATE TABLE IF NOT EXISTS sandbox_wires (
+        wire_ref TEXT PRIMARY KEY,
+        account_number TEXT NOT NULL,
+        counterparty TEXT NOT NULL,
+        currency TEXT NOT NULL,
+        instructed_amount REAL NOT NULL,
+        settled_amount REAL NOT NULL,
+        variance_amount REAL NOT NULL,
+        value_date TEXT NOT NULL,
+        cutoff_window TEXT NOT NULL,
+        status TEXT NOT NULL,
+        hold_reference TEXT,
+        hold_placed_by TEXT,
+        hold_placed_at TEXT,
+        notes TEXT
+      );
+
+      CREATE TABLE IF NOT EXISTS sandbox_recon (
+        id TEXT PRIMARY KEY,
+        batch_id TEXT NOT NULL,
+        wire_ref TEXT NOT NULL,
+        instructed_amount REAL NOT NULL,
+        settled_amount REAL NOT NULL,
+        variance_amount REAL NOT NULL,
+        threshold_exceeded INTEGER NOT NULL DEFAULT 0,
+        reconciled_by TEXT NOT NULL,
+        reconciled_at TEXT NOT NULL,
+        status TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS sandbox_compliance (
+        case_id TEXT PRIMARY KEY,
+        wire_ref TEXT NOT NULL,
+        counterparty TEXT NOT NULL,
+        variance_amount REAL NOT NULL,
+        severity TEXT NOT NULL,
+        status TEXT NOT NULL,
+        sanctions_screen_result TEXT NOT NULL,
+        filed_by TEXT NOT NULL,
+        filed_at TEXT NOT NULL,
+        summary TEXT NOT NULL
+      );
     `);
+
+    // Safe idempotent migrations for pre-existing SQLite databases
+    this.ensureColumn('sessions', 'recorded_by', 'TEXT');
+    this.ensureColumn('sessions', 'handoff_json', 'TEXT');
+    this.ensureColumn('agents', 'environment', "TEXT NOT NULL DEFAULT 'draft'");
+    this.ensureColumn('agents', 'created_by', 'TEXT');
+    this.ensureColumn('agents', 'approved_by', 'TEXT');
+    this.ensureColumn('agent_runs', 'initiated_by', 'TEXT');
+    this.ensureColumn('agent_runs', 'initiated_role', 'TEXT');
   }
 
   private ensureDefaultSettings(): void {
@@ -303,16 +473,29 @@ export class ClonerDatabase {
 
   // ==================== COUNTS ====================
 
-  public getCounts(): { sessionCount: number; agentCount: number } {
+  public getCounts(): {
+    sessionCount: number;
+    agentCount: number;
+    connectorCount: number;
+    pendingApprovalCount: number;
+  } {
     const sRow = this.db.prepare('SELECT COUNT(*) AS count FROM sessions').get() as
       | Record<string, unknown>
       | undefined;
     const aRow = this.db.prepare('SELECT COUNT(*) AS count FROM agents').get() as
       | Record<string, unknown>
       | undefined;
+    const cRow = this.db.prepare('SELECT COUNT(*) AS count FROM connectors').get() as
+      | Record<string, unknown>
+      | undefined;
+    const pRow = this.db
+      .prepare("SELECT COUNT(*) AS count FROM agent_runs WHERE status = 'awaiting_approval'")
+      .get() as Record<string, unknown> | undefined;
     return {
       sessionCount: asNumber(sRow?.count, 0),
       agentCount: asNumber(aRow?.count, 0),
+      connectorCount: asNumber(cRow?.count, 0),
+      pendingApprovalCount: asNumber(pRow?.count, 0),
     };
   }
 
@@ -479,14 +662,16 @@ export class ClonerDatabase {
     stage?: SessionStage;
     status?: SessionStatus;
     durationMs?: number;
+    recordedBy?: string;
   }): RecordingSession {
     const id = input.id ?? createId('ses');
     const ts = nowIso();
     this.db
       .prepare(
         `INSERT INTO sessions (
-          id, title, description, platform, stage, status, duration_ms, agent_id, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`
+          id, title, description, platform, stage, status, duration_ms, agent_id,
+          recorded_by, handoff_json, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, ?, ?)`
       )
       .run(
         id,
@@ -496,6 +681,7 @@ export class ClonerDatabase {
         input.stage ?? 'capture',
         input.status ?? 'recording',
         Math.max(0, Math.round(input.durationMs ?? 0)),
+        input.recordedBy?.trim() || null,
         ts,
         ts
       );
@@ -513,6 +699,9 @@ export class ClonerDatabase {
     const markers = this.listStepMarkers(id);
     const analysis = this.getAnalysis(id) ?? undefined;
     const questions = this.listQuestions(id);
+    const handoff = row.handoff_json
+      ? parseJson<HandoffPackage | undefined>(row.handoff_json, undefined)
+      : undefined;
 
     return {
       id: asString(row.id),
@@ -522,6 +711,8 @@ export class ClonerDatabase {
       stage: asString(row.stage, 'capture') as SessionStage,
       status: asString(row.status, 'recording') as SessionStatus,
       durationMs: asNumber(row.duration_ms, 0),
+      recordedBy: asOptionalString(row.recorded_by),
+      handoff,
       createdAt: asString(row.created_at),
       updatedAt: asString(row.updated_at),
       media,
@@ -573,6 +764,9 @@ export class ClonerDatabase {
         .get(id) as Record<string, unknown> | undefined;
 
       const parsedSteps = parseJson<unknown[]>(analysisRow?.steps_json, []);
+      const handoff = row.handoff_json
+        ? parseJson<HandoffPackage | undefined>(row.handoff_json, undefined)
+        : undefined;
 
       return {
         id,
@@ -582,6 +776,8 @@ export class ClonerDatabase {
         stage: asString(row.stage, 'capture') as SessionStage,
         status: asString(row.status, 'recording') as SessionStatus,
         durationMs: asNumber(row.duration_ms, 0),
+        recordedBy: asOptionalString(row.recorded_by),
+        handedOffAt: handoff?.handedOffAt,
         mediaCount: asNumber(mediaCountRow?.count, 0),
         transcriptCount: asNumber(transcriptCountRow?.count, 0),
         stepCount: Array.isArray(parsedSteps) ? parsedSteps.length : 0,
@@ -601,7 +797,15 @@ export class ClonerDatabase {
     patch: Partial<
       Pick<
         RecordingSession,
-        'title' | 'description' | 'platform' | 'stage' | 'status' | 'durationMs' | 'agentId'
+        | 'title'
+        | 'description'
+        | 'platform'
+        | 'stage'
+        | 'status'
+        | 'durationMs'
+        | 'agentId'
+        | 'recordedBy'
+        | 'handoff'
       >
     >
   ): RecordingSession | null {
@@ -624,12 +828,22 @@ export class ClonerDatabase {
       patch.agentId !== undefined
         ? patch.agentId || null
         : (asOptionalString(existing.agent_id) ?? null);
+    const nextRecordedBy =
+      patch.recordedBy !== undefined
+        ? patch.recordedBy?.trim() || null
+        : (asOptionalString(existing.recorded_by) ?? null);
+    const nextHandoffJson =
+      patch.handoff !== undefined
+        ? patch.handoff
+          ? JSON.stringify(patch.handoff)
+          : null
+        : (asOptionalString(existing.handoff_json) ?? null);
 
     this.db
       .prepare(
         `UPDATE sessions SET
           title = ?, description = ?, platform = ?, stage = ?, status = ?,
-          duration_ms = ?, agent_id = ?, updated_at = ?
+          duration_ms = ?, agent_id = ?, recorded_by = ?, handoff_json = ?, updated_at = ?
          WHERE id = ?`
       )
       .run(
@@ -640,6 +854,8 @@ export class ClonerDatabase {
         nextStatus,
         nextDuration,
         nextAgentId,
+        nextRecordedBy,
+        nextHandoffJson,
         nowIso(),
         id
       );
@@ -1182,13 +1398,15 @@ export class ClonerDatabase {
     const ts = nowIso();
     const id = agent.id || createId('agt');
     const createdAt = existing ? asString(existing.created_at) : agent.createdAt || ts;
+    const environment: AgentLifecycleStage = agent.environment ?? 'draft';
 
     if (existing) {
       this.db
         .prepare(
           `UPDATE agents SET
             session_id = ?, name = ?, codename = ?, tagline = ?, description = ?,
-            avatar_color = ?, avatar_initials = ?, version = ?, status = ?, target_platform = ?,
+            avatar_color = ?, avatar_initials = ?, version = ?, status = ?,
+            environment = ?, created_by = ?, approved_by = ?, target_platform = ?,
             persona_json = ?, system_prompt = ?, trigger_json = ?, inputs_json = ?,
             tools_json = ?, blueprint_json = ?, guardrails_json = ?,
             edge_case_rules_json = ?, success_criteria_json = ?, provider_used = ?,
@@ -1205,6 +1423,9 @@ export class ClonerDatabase {
           agent.avatarInitials,
           agent.version,
           agent.status,
+          environment,
+          agent.createdBy ?? null,
+          agent.approvedBy ?? null,
           agent.targetPlatform,
           JSON.stringify(agent.persona),
           agent.systemPrompt,
@@ -1224,12 +1445,13 @@ export class ClonerDatabase {
         .prepare(
           `INSERT INTO agents (
             id, session_id, name, codename, tagline, description,
-            avatar_color, avatar_initials, version, status, target_platform,
+            avatar_color, avatar_initials, version, status,
+            environment, created_by, approved_by, target_platform,
             persona_json, system_prompt, trigger_json, inputs_json,
             tools_json, blueprint_json, guardrails_json,
             edge_case_rules_json, success_criteria_json, provider_used,
             created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         )
         .run(
           id,
@@ -1242,6 +1464,9 @@ export class ClonerDatabase {
           agent.avatarInitials,
           agent.version,
           agent.status,
+          environment,
+          agent.createdBy ?? null,
+          agent.approvedBy ?? null,
           agent.targetPlatform,
           JSON.stringify(agent.persona),
           agent.systemPrompt,
@@ -1262,6 +1487,10 @@ export class ClonerDatabase {
   }
 
   private mapAgentRow(row: Record<string, unknown>): AgentSpec {
+    const rawEnv = asString(row.environment, 'draft');
+    const environment: AgentLifecycleStage =
+      rawEnv === 'staging' || rawEnv === 'production' ? rawEnv : 'draft';
+
     return {
       id: asString(row.id),
       sessionId: asString(row.session_id),
@@ -1273,6 +1502,9 @@ export class ClonerDatabase {
       avatarInitials: asString(row.avatar_initials, 'AG'),
       version: asNumber(row.version, 1),
       status: (asString(row.status, 'active') as AgentSpec['status']) || 'active',
+      environment,
+      createdBy: asOptionalString(row.created_by),
+      approvedBy: asOptionalString(row.approved_by),
       targetPlatform: asString(row.target_platform, 'cross-platform') as PlatformType,
       persona: parseJson(row.persona_json, {
         role: 'Operations Specialist',
@@ -1322,6 +1554,7 @@ export class ClonerDatabase {
       id: current.id,
       sessionId: current.sessionId,
       createdAt: current.createdAt,
+      environment: patch.environment ?? current.environment ?? 'draft',
       persona: patch.persona ? { ...current.persona, ...patch.persona } : current.persona,
       trigger: patch.trigger ? { ...current.trigger, ...patch.trigger } : current.trigger,
       version: patch.version ?? current.version + 1,
@@ -1339,7 +1572,7 @@ export class ClonerDatabase {
     return true;
   }
 
-  // ==================== AGENT RUNS ====================
+  // ==================== AGENT RUNS & PENDING APPROVALS ====================
 
   public saveAgentRun(run: AgentRun): AgentRun {
     const existing = this.db.prepare('SELECT id FROM agent_runs WHERE id = ?').get(run.id);
@@ -1348,7 +1581,10 @@ export class ClonerDatabase {
       this.db
         .prepare(
           `UPDATE agent_runs SET
-            status = ?, inputs_json = ?, steps_json = ?, summary = ?, finished_at = ?
+            status = ?, inputs_json = ?, steps_json = ?, summary = ?,
+            initiated_by = COALESCE(?, initiated_by),
+            initiated_role = COALESCE(?, initiated_role),
+            finished_at = ?
            WHERE id = ?`
         )
         .run(
@@ -1356,6 +1592,8 @@ export class ClonerDatabase {
           JSON.stringify(run.inputs),
           JSON.stringify(run.steps),
           run.summary ?? null,
+          run.initiatedBy ?? null,
+          run.initiatedRole ?? null,
           run.finishedAt ?? null,
           run.id
         );
@@ -1363,8 +1601,9 @@ export class ClonerDatabase {
       this.db
         .prepare(
           `INSERT INTO agent_runs (
-            id, agent_id, mode, status, inputs_json, steps_json, summary, started_at, finished_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+            id, agent_id, mode, status, inputs_json, steps_json, summary,
+            initiated_by, initiated_role, started_at, finished_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         )
         .run(
           run.id,
@@ -1374,6 +1613,8 @@ export class ClonerDatabase {
           JSON.stringify(run.inputs),
           JSON.stringify(run.steps),
           run.summary ?? null,
+          run.initiatedBy ?? null,
+          run.initiatedRole ?? null,
           run.startedAt,
           run.finishedAt ?? null
         );
@@ -1383,9 +1624,13 @@ export class ClonerDatabase {
   }
 
   private mapRunRow(row: Record<string, unknown>): AgentRun {
+    const rawRole = asOptionalString(row.initiated_role);
     return {
       id: asString(row.id),
       agentId: asString(row.agent_id),
+      agentName: asOptionalString(row.agent_name),
+      initiatedBy: asOptionalString(row.initiated_by),
+      initiatedRole: rawRole as UserRole | undefined,
       mode: (asString(row.mode, 'dry_run') as 'dry_run' | 'live') || 'dry_run',
       status: asString(row.status, 'running') as AgentRun['status'],
       inputs: parseJson<Record<string, unknown>>(row.inputs_json, {}),
@@ -1397,17 +1642,867 @@ export class ClonerDatabase {
   }
 
   public getAgentRun(runId: string): AgentRun | null {
-    const row = this.db.prepare('SELECT * FROM agent_runs WHERE id = ?').get(runId) as
-      | Record<string, unknown>
-      | undefined;
+    const row = this.db
+      .prepare(
+        `SELECT r.*, a.name AS agent_name
+         FROM agent_runs r
+         LEFT JOIN agents a ON r.agent_id = a.id
+         WHERE r.id = ?`
+      )
+      .get(runId) as Record<string, unknown> | undefined;
     if (!row) return null;
     return this.mapRunRow(row);
   }
 
   public listAgentRuns(agentId: string): AgentRun[] {
     const rows = this.db
-      .prepare('SELECT * FROM agent_runs WHERE agent_id = ? ORDER BY started_at DESC')
+      .prepare(
+        `SELECT r.*, a.name AS agent_name
+         FROM agent_runs r
+         LEFT JOIN agents a ON r.agent_id = a.id
+         WHERE r.agent_id = ?
+         ORDER BY r.started_at DESC`
+      )
       .all(agentId) as Array<Record<string, unknown>>;
     return rows.map((row) => this.mapRunRow(row));
   }
+
+  public listPendingApprovals(): PendingApprovalItem[] {
+    const rows = this.db
+      .prepare(
+        `SELECT r.*, a.name AS agent_name, a.codename AS agent_codename
+         FROM agent_runs r
+         INNER JOIN agents a ON r.agent_id = a.id
+         WHERE r.status = 'awaiting_approval'
+         ORDER BY r.started_at DESC`
+      )
+      .all() as Array<Record<string, unknown>>;
+
+    const items: PendingApprovalItem[] = [];
+    for (const row of rows) {
+      const run = this.mapRunRow(row);
+      const awaitingStep = run.steps.find((s) => s.status === 'awaiting_approval');
+      if (!awaitingStep) continue;
+      items.push({
+        runId: run.id,
+        agentId: run.agentId,
+        agentName: asString(row.agent_name, 'Echoform Agent'),
+        agentCodename: asString(row.agent_codename, 'agent'),
+        mode: run.mode,
+        initiatedBy: run.initiatedBy ?? 'Maya Chen',
+        initiatedRole: run.initiatedRole ?? 'maker',
+        stepId: awaitingStep.stepId,
+        stepOrder: awaitingStep.order,
+        stepTitle: awaitingStep.title,
+        capability: awaitingStep.capability,
+        connectorName: awaitingStep.connectorName,
+        approvalPrompt:
+          awaitingStep.approvalPrompt ??
+          `Approve Step ${awaitingStep.order} ("${awaitingStep.title}") before continuing execution.`,
+        policyTriggered: awaitingStep.policyTriggered,
+        artifacts: awaitingStep.artifacts ?? [],
+        startedAt: run.startedAt,
+      });
+    }
+    return items;
+  }
+
+  // ==================== ENTERPRISE CONNECTORS ====================
+
+  private mapConnectorRow(row: Record<string, unknown>): EnterpriseConnector {
+    return {
+      id: asString(row.id),
+      slug: asString(row.slug),
+      name: asString(row.name),
+      vendor: asString(row.vendor),
+      category: asString(row.category, 'mcp_custom') as ConnectorCategory,
+      description: asString(row.description),
+      capabilities: parseJson<AgentCapability[]>(row.capabilities_json, []),
+      riskTier: asString(row.risk_tier, 'READ_ONLY') as ConnectorRiskTier,
+      authType: asString(row.auth_type, 'vault_api_key') as ConnectorAuthType,
+      endpointUrl: asString(row.endpoint_url),
+      vaultSecretPath: asString(row.vault_secret_path),
+      allowedDomains: parseJson<string[]>(row.allowed_domains_json, []),
+      rateLimitPerHour: asNumber(row.rate_limit_per_hour, 120),
+      enabled: asNumber(row.enabled, 1) === 1,
+      status: asString(row.status, 'connected') as EnterpriseConnector['status'],
+      // NEVER expose raw secret_value — boolean indicator only
+      hasSecretConfigured: Boolean(asOptionalString(row.secret_value)),
+      lastTestedAt: asOptionalString(row.last_tested_at),
+      lastTestMessage: asOptionalString(row.last_test_message),
+      config: parseJson<Record<string, string>>(row.config_json, {}),
+      createdAt: asString(row.created_at),
+      updatedAt: asString(row.updated_at),
+    };
+  }
+
+  public countConnectors(): number {
+    const row = this.db.prepare('SELECT COUNT(*) AS count FROM connectors').get() as
+      | Record<string, unknown>
+      | undefined;
+    return asNumber(row?.count, 0);
+  }
+
+  public listConnectors(): EnterpriseConnector[] {
+    const rows = this.db
+      .prepare('SELECT * FROM connectors ORDER BY created_at ASC, name ASC')
+      .all() as Array<Record<string, unknown>>;
+    return rows.map((row) => this.mapConnectorRow(row));
+  }
+
+  public getConnector(id: string): EnterpriseConnector | null {
+    const row = this.db.prepare('SELECT * FROM connectors WHERE id = ?').get(id) as
+      | Record<string, unknown>
+      | undefined;
+    if (!row) return null;
+    return this.mapConnectorRow(row);
+  }
+
+  public getConnectorBySlug(slug: string): EnterpriseConnector | null {
+    const row = this.db.prepare('SELECT * FROM connectors WHERE slug = ?').get(slug) as
+      | Record<string, unknown>
+      | undefined;
+    if (!row) return null;
+    return this.mapConnectorRow(row);
+  }
+
+  public createConnector(
+    payload: CreateConnectorPayload & {
+      id?: string;
+      slug?: string;
+      status?: EnterpriseConnector['status'];
+      lastTestedAt?: string;
+      lastTestMessage?: string;
+    }
+  ): EnterpriseConnector {
+    const id = payload.id ?? createId('conn');
+    const baseSlug = (
+      payload.slug ??
+      payload.name
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-+|-+$/g, '')
+        .slice(0, 48)
+    ) || id;
+
+    let slug = baseSlug;
+    let suffix = 1;
+    while (this.getConnectorBySlug(slug)) {
+      slug = `${baseSlug}-${suffix++}`;
+    }
+
+    const ts = nowIso();
+    const enabled = payload.enabled ?? true;
+    const defaultStatus: EnterpriseConnector['status'] =
+      payload.status ??
+      (!enabled
+        ? 'disconnected'
+        : payload.authType === 'local_sandbox'
+          ? 'sandbox_live'
+          : 'connected');
+
+    this.db
+      .prepare(
+        `INSERT INTO connectors (
+          id, slug, name, vendor, category, description,
+          capabilities_json, risk_tier, auth_type, endpoint_url, vault_secret_path,
+          allowed_domains_json, rate_limit_per_hour, enabled, status,
+          secret_value, last_tested_at, last_test_message, config_json,
+          created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        id,
+        slug,
+        payload.name.trim(),
+        payload.vendor.trim(),
+        payload.category,
+        payload.description.trim(),
+        JSON.stringify(payload.capabilities),
+        payload.riskTier,
+        payload.authType,
+        payload.endpointUrl.trim(),
+        payload.vaultSecretPath.trim(),
+        JSON.stringify(payload.allowedDomains ?? []),
+        Math.max(1, Math.round(payload.rateLimitPerHour ?? 120)),
+        enabled ? 1 : 0,
+        defaultStatus,
+        payload.secretValue?.trim() || null,
+        payload.lastTestedAt ?? null,
+        payload.lastTestMessage ?? null,
+        JSON.stringify(payload.config ?? {}),
+        ts,
+        ts
+      );
+
+    return this.getConnector(id)!;
+  }
+
+  public updateConnector(
+    id: string,
+    payload: UpdateConnectorPayload & {
+      status?: EnterpriseConnector['status'];
+      lastTestedAt?: string;
+      lastTestMessage?: string;
+    }
+  ): EnterpriseConnector | null {
+    const existing = this.db.prepare('SELECT * FROM connectors WHERE id = ?').get(id) as
+      | Record<string, unknown>
+      | undefined;
+    if (!existing) return null;
+
+    const nextName = payload.name !== undefined ? payload.name.trim() : asString(existing.name);
+    const nextDesc =
+      payload.description !== undefined ? payload.description.trim() : asString(existing.description);
+    const nextRiskTier = payload.riskTier ?? asString(existing.risk_tier);
+    const nextAuthType = payload.authType ?? asString(existing.auth_type);
+    const nextEndpointUrl =
+      payload.endpointUrl !== undefined ? payload.endpointUrl.trim() : asString(existing.endpoint_url);
+    const nextVaultPath =
+      payload.vaultSecretPath !== undefined
+        ? payload.vaultSecretPath.trim()
+        : asString(existing.vault_secret_path);
+    const nextAllowedDomains =
+      payload.allowedDomains !== undefined
+        ? JSON.stringify(payload.allowedDomains)
+        : asString(existing.allowed_domains_json, '[]');
+    const nextRateLimit =
+      payload.rateLimitPerHour !== undefined
+        ? Math.max(1, Math.round(payload.rateLimitPerHour))
+        : asNumber(existing.rate_limit_per_hour, 120);
+    const nextEnabled =
+      payload.enabled !== undefined ? (payload.enabled ? 1 : 0) : asNumber(existing.enabled, 1);
+    const nextStatus =
+      payload.status ??
+      (payload.enabled === false
+        ? 'disconnected'
+        : payload.enabled === true && asString(existing.status) === 'disconnected'
+          ? nextAuthType === 'local_sandbox'
+            ? 'sandbox_live'
+            : 'connected'
+          : asString(existing.status, 'connected'));
+    const nextSecretValue =
+      payload.secretValue !== undefined
+        ? payload.secretValue.trim() || null
+        : (asOptionalString(existing.secret_value) ?? null);
+    const nextLastTestedAt =
+      payload.lastTestedAt !== undefined
+        ? payload.lastTestedAt
+        : (asOptionalString(existing.last_tested_at) ?? null);
+    const nextLastTestMessage =
+      payload.lastTestMessage !== undefined
+        ? payload.lastTestMessage
+        : (asOptionalString(existing.last_test_message) ?? null);
+    const nextConfigJson =
+      payload.config !== undefined
+        ? JSON.stringify(payload.config)
+        : asString(existing.config_json, '{}');
+
+    this.db
+      .prepare(
+        `UPDATE connectors SET
+          name = ?, description = ?, risk_tier = ?, auth_type = ?,
+          endpoint_url = ?, vault_secret_path = ?, allowed_domains_json = ?,
+          rate_limit_per_hour = ?, enabled = ?, status = ?, secret_value = ?,
+          last_tested_at = ?, last_test_message = ?, config_json = ?, updated_at = ?
+         WHERE id = ?`
+      )
+      .run(
+        nextName,
+        nextDesc,
+        nextRiskTier,
+        nextAuthType,
+        nextEndpointUrl,
+        nextVaultPath,
+        nextAllowedDomains,
+        nextRateLimit,
+        nextEnabled,
+        nextStatus,
+        nextSecretValue,
+        nextLastTestedAt,
+        nextLastTestMessage,
+        nextConfigJson,
+        nowIso(),
+        id
+      );
+
+    return this.getConnector(id);
+  }
+
+  public deleteConnector(id: string): boolean {
+    const existing = this.db.prepare('SELECT id FROM connectors WHERE id = ?').get(id);
+    if (!existing) return false;
+    this.db.prepare('DELETE FROM connectors WHERE id = ?').run(id);
+    return true;
+  }
+
+  // ==================== GOVERNANCE POLICIES ====================
+
+  private mapPolicyRow(row: Record<string, unknown>): GovernancePolicy {
+    return {
+      id: asString(row.id),
+      name: asString(row.name),
+      description: asString(row.description),
+      category: asString(row.category, 'maker_checker') as GovernancePolicy['category'],
+      enabled: asNumber(row.enabled, 1) === 1,
+      enforcement: asString(row.enforcement, 'require_approval') as GovernancePolicy['enforcement'],
+      thresholdAmount: asOptionalNumber(row.threshold_amount),
+      allowedDomains: row.allowed_domains_json
+        ? parseJson<string[] | undefined>(row.allowed_domains_json, undefined)
+        : undefined,
+      requireFourEyes:
+        row.require_four_eyes !== null && row.require_four_eyes !== undefined
+          ? asNumber(row.require_four_eyes, 0) === 1
+          : undefined,
+      updatedAt: asString(row.updated_at),
+    };
+  }
+
+  public countPolicies(): number {
+    const row = this.db.prepare('SELECT COUNT(*) AS count FROM governance_policies').get() as
+      | Record<string, unknown>
+      | undefined;
+    return asNumber(row?.count, 0);
+  }
+
+  public listPolicies(): GovernancePolicy[] {
+    const rows = this.db
+      .prepare('SELECT * FROM governance_policies ORDER BY rowid ASC')
+      .all() as Array<Record<string, unknown>>;
+    return rows.map((row) => this.mapPolicyRow(row));
+  }
+
+  public getPolicy(id: string): GovernancePolicy | null {
+    const row = this.db.prepare('SELECT * FROM governance_policies WHERE id = ?').get(id) as
+      | Record<string, unknown>
+      | undefined;
+    if (!row) return null;
+    return this.mapPolicyRow(row);
+  }
+
+  public upsertPolicy(policy: GovernancePolicy): GovernancePolicy {
+    const existing = this.db.prepare('SELECT id FROM governance_policies WHERE id = ?').get(policy.id);
+    const ts = policy.updatedAt || nowIso();
+
+    if (existing) {
+      this.db
+        .prepare(
+          `UPDATE governance_policies SET
+            name = ?, description = ?, category = ?, enabled = ?, enforcement = ?,
+            threshold_amount = ?, allowed_domains_json = ?, require_four_eyes = ?, updated_at = ?
+           WHERE id = ?`
+        )
+        .run(
+          policy.name,
+          policy.description,
+          policy.category,
+          policy.enabled ? 1 : 0,
+          policy.enforcement,
+          policy.thresholdAmount ?? null,
+          policy.allowedDomains ? JSON.stringify(policy.allowedDomains) : null,
+          policy.requireFourEyes !== undefined ? (policy.requireFourEyes ? 1 : 0) : null,
+          ts,
+          policy.id
+        );
+    } else {
+      this.db
+        .prepare(
+          `INSERT INTO governance_policies (
+            id, name, description, category, enabled, enforcement,
+            threshold_amount, allowed_domains_json, require_four_eyes, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          policy.id,
+          policy.name,
+          policy.description,
+          policy.category,
+          policy.enabled ? 1 : 0,
+          policy.enforcement,
+          policy.thresholdAmount ?? null,
+          policy.allowedDomains ? JSON.stringify(policy.allowedDomains) : null,
+          policy.requireFourEyes !== undefined ? (policy.requireFourEyes ? 1 : 0) : null,
+          ts
+        );
+    }
+
+    return this.getPolicy(policy.id)!;
+  }
+
+  public updatePolicy(
+    id: string,
+    patch: Partial<
+      Pick<
+        GovernancePolicy,
+        'enabled' | 'enforcement' | 'thresholdAmount' | 'allowedDomains' | 'requireFourEyes'
+      >
+    >
+  ): GovernancePolicy | null {
+    const current = this.getPolicy(id);
+    if (!current) return null;
+    return this.upsertPolicy({
+      ...current,
+      ...patch,
+      updatedAt: nowIso(),
+    });
+  }
+
+  // ==================== SECURITY GOVERNANCE CONFIG ====================
+
+  public hasSecurityConfig(): boolean {
+    const row = this.db.prepare('SELECT id FROM security_governance WHERE id = 1').get();
+    return Boolean(row);
+  }
+
+  public getSecurityConfig(): SecurityGovernanceConfig {
+    const row = this.db.prepare('SELECT * FROM security_governance WHERE id = 1').get() as
+      | Record<string, unknown>
+      | undefined;
+    const defaults = buildDefaultSecurityConfig();
+    if (!row) return defaults;
+    const parsed = parseJson<Partial<SecurityGovernanceConfig>>(row.config_json, {});
+    return {
+      ...defaults,
+      ...parsed,
+      updatedAt: asString(row.updated_at, defaults.updatedAt),
+    };
+  }
+
+  public saveSecurityConfig(config: SecurityGovernanceConfig): SecurityGovernanceConfig {
+    const ts = nowIso();
+    const merged: SecurityGovernanceConfig = { ...config, updatedAt: ts };
+    const existing = this.db.prepare('SELECT id FROM security_governance WHERE id = 1').get();
+    if (existing) {
+      this.db
+        .prepare('UPDATE security_governance SET config_json = ?, updated_at = ? WHERE id = 1')
+        .run(JSON.stringify(merged), ts);
+    } else {
+      this.db
+        .prepare('INSERT INTO security_governance (id, config_json, updated_at) VALUES (1, ?, ?)')
+        .run(JSON.stringify(merged), ts);
+    }
+    return this.getSecurityConfig();
+  }
+
+  public updateSecurityConfig(
+    patch: Partial<SecurityGovernanceConfig>
+  ): SecurityGovernanceConfig {
+    const current = this.getSecurityConfig();
+    return this.saveSecurityConfig({
+      ...current,
+      ...patch,
+    });
+  }
+
+  // ==================== HASH-CHAINED AUDIT LOGS ====================
+
+  private mapAuditRow(row: Record<string, unknown>): AuditLogEntry {
+    return {
+      id: asString(row.id),
+      seq: asNumber(row.seq, 0),
+      timestamp: asString(row.timestamp),
+      actorId: asString(row.actor_id),
+      actorName: asString(row.actor_name),
+      actorRole: asString(row.actor_role, 'maker') as UserRole,
+      appSource: asString(row.app_source, 'workforce') as AuditLogEntry['appSource'],
+      action: asString(row.action),
+      resourceType: asString(row.resource_type, 'agent') as AuditLogEntry['resourceType'],
+      resourceId: asString(row.resource_id),
+      summary: asString(row.summary),
+      outcome: asString(row.outcome, 'success') as AuditLogEntry['outcome'],
+      metadata: parseJson<Record<string, unknown>>(row.metadata_json, {}),
+      prevHash: asString(row.prev_hash),
+      entryHash: asString(row.entry_hash),
+    };
+  }
+
+  public countAuditLogs(): number {
+    const row = this.db.prepare('SELECT COUNT(*) AS count FROM audit_logs').get() as
+      | Record<string, unknown>
+      | undefined;
+    return asNumber(row?.count, 0);
+  }
+
+  public getLatestAuditEntry(): { seq: number; entryHash: string } | null {
+    const row = this.db
+      .prepare('SELECT seq, entry_hash FROM audit_logs ORDER BY seq DESC LIMIT 1')
+      .get() as Record<string, unknown> | undefined;
+    if (!row) return null;
+    return {
+      seq: asNumber(row.seq, 0),
+      entryHash: asString(row.entry_hash),
+    };
+  }
+
+  public insertAuditLog(entry: AuditLogEntry): AuditLogEntry {
+    this.db
+      .prepare(
+        `INSERT INTO audit_logs (
+          seq, id, timestamp, actor_id, actor_name, actor_role,
+          app_source, action, resource_type, resource_id, summary,
+          outcome, metadata_json, prev_hash, entry_hash
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        entry.seq,
+        entry.id,
+        entry.timestamp,
+        entry.actorId,
+        entry.actorName,
+        entry.actorRole,
+        entry.appSource,
+        entry.action,
+        entry.resourceType,
+        entry.resourceId,
+        entry.summary,
+        entry.outcome,
+        JSON.stringify(entry.metadata ?? {}),
+        entry.prevHash,
+        entry.entryHash
+      );
+    return entry;
+  }
+
+  public listAuditLogs(limit = 100): AuditLogEntry[] {
+    const safeLimit = Math.max(1, Math.min(500, Math.round(limit)));
+    const rows = this.db
+      .prepare('SELECT * FROM audit_logs ORDER BY seq DESC LIMIT ?')
+      .all(safeLimit) as Array<Record<string, unknown>>;
+    return rows.map((row) => this.mapAuditRow(row));
+  }
+
+  public listAllAuditLogsAsc(): AuditLogEntry[] {
+    const rows = this.db
+      .prepare('SELECT * FROM audit_logs ORDER BY seq ASC')
+      .all() as Array<Record<string, unknown>>;
+    return rows.map((row) => this.mapAuditRow(row));
+  }
+
+  // ==================== LIVE STATEFUL BANK-OPS SANDBOX ====================
+
+  public clearLiveSandbox(): void {
+    this.db.prepare('DELETE FROM sandbox_mails').run();
+    this.db.prepare('DELETE FROM sandbox_wires').run();
+    this.db.prepare('DELETE FROM sandbox_recon').run();
+    this.db.prepare('DELETE FROM sandbox_compliance').run();
+  }
+
+  public countSandboxWires(): number {
+    const row = this.db.prepare('SELECT COUNT(*) AS count FROM sandbox_wires').get() as
+      | Record<string, unknown>
+      | undefined;
+    return asNumber(row?.count, 0);
+  }
+
+  private mapMailRow(row: Record<string, unknown>): SandboxMailMessage {
+    return {
+      id: asString(row.id),
+      folder: (asString(row.folder, 'inbox') as 'inbox' | 'sent') || 'inbox',
+      from: asString(row.sender),
+      to: asString(row.recipient),
+      cc: asOptionalString(row.cc),
+      subject: asString(row.subject),
+      body: asString(row.body),
+      wireRef: asOptionalString(row.wire_ref),
+      severity: asOptionalString(row.severity) as 'urgent' | 'normal' | undefined,
+      receivedAt: asString(row.received_at),
+      read: asNumber(row.is_read, 0) === 1,
+    };
+  }
+
+  public listSandboxMails(folder?: 'inbox' | 'sent'): SandboxMailMessage[] {
+    const rows = folder
+      ? (this.db
+          .prepare('SELECT * FROM sandbox_mails WHERE folder = ? ORDER BY received_at DESC')
+          .all(folder) as Array<Record<string, unknown>>)
+      : (this.db
+          .prepare('SELECT * FROM sandbox_mails ORDER BY received_at DESC')
+          .all() as Array<Record<string, unknown>>);
+    return rows.map((row) => this.mapMailRow(row));
+  }
+
+  public insertSandboxMail(mail: SandboxMailMessage): SandboxMailMessage {
+    this.db
+      .prepare(
+        `INSERT OR REPLACE INTO sandbox_mails (
+          id, folder, sender, recipient, cc, subject, body, wire_ref, severity, received_at, is_read
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        mail.id,
+        mail.folder,
+        mail.from,
+        mail.to,
+        mail.cc ?? null,
+        mail.subject,
+        mail.body,
+        mail.wireRef ?? null,
+        mail.severity ?? null,
+        mail.receivedAt,
+        mail.read ? 1 : 0
+      );
+    return mail;
+  }
+
+  public insertSentMail(input: {
+    from: string;
+    to: string;
+    cc?: string;
+    subject: string;
+    body: string;
+    wireRef?: string;
+    severity?: 'urgent' | 'normal';
+  }): SandboxMailMessage {
+    const mail: SandboxMailMessage = {
+      id: createId('mail'),
+      folder: 'sent',
+      from: input.from,
+      to: input.to,
+      cc: input.cc,
+      subject: input.subject,
+      body: input.body,
+      wireRef: input.wireRef,
+      severity: input.severity ?? 'urgent',
+      receivedAt: nowIso(),
+      read: true,
+    };
+    return this.insertSandboxMail(mail);
+  }
+
+  public markMailRead(id: string): SandboxMailMessage | null {
+    const existing = this.db.prepare('SELECT * FROM sandbox_mails WHERE id = ?').get(id) as
+      | Record<string, unknown>
+      | undefined;
+    if (!existing) return null;
+    this.db.prepare('UPDATE sandbox_mails SET is_read = 1 WHERE id = ?').run(id);
+    const updated = this.db.prepare('SELECT * FROM sandbox_mails WHERE id = ?').get(id) as
+      | Record<string, unknown>
+      | undefined;
+    return updated ? this.mapMailRow(updated) : null;
+  }
+
+  private mapWireRow(row: Record<string, unknown>): SandboxWireRecord {
+    return {
+      wireRef: asString(row.wire_ref),
+      accountNumber: asString(row.account_number),
+      counterparty: asString(row.counterparty),
+      currency: asString(row.currency, 'USD'),
+      instructedAmount: asNumber(row.instructed_amount, 0),
+      settledAmount: asNumber(row.settled_amount, 0),
+      varianceAmount: asNumber(row.variance_amount, 0),
+      valueDate: asString(row.value_date),
+      cutoffWindow: asString(row.cutoff_window),
+      status: asString(row.status, 'UNRECONCILED') as SandboxWireRecord['status'],
+      holdReference: asOptionalString(row.hold_reference),
+      holdPlacedBy: asOptionalString(row.hold_placed_by),
+      holdPlacedAt: asOptionalString(row.hold_placed_at),
+      notes: asOptionalString(row.notes),
+    };
+  }
+
+  public upsertSandboxWire(wire: SandboxWireRecord): SandboxWireRecord {
+    this.db
+      .prepare(
+        `INSERT OR REPLACE INTO sandbox_wires (
+          wire_ref, account_number, counterparty, currency,
+          instructed_amount, settled_amount, variance_amount,
+          value_date, cutoff_window, status,
+          hold_reference, hold_placed_by, hold_placed_at, notes
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        wire.wireRef,
+        wire.accountNumber,
+        wire.counterparty,
+        wire.currency,
+        wire.instructedAmount,
+        wire.settledAmount,
+        wire.varianceAmount,
+        wire.valueDate,
+        wire.cutoffWindow,
+        wire.status,
+        wire.holdReference ?? null,
+        wire.holdPlacedBy ?? null,
+        wire.holdPlacedAt ?? null,
+        wire.notes ?? null
+      );
+    return this.getWire(wire.wireRef)!;
+  }
+
+  public getWire(wireRef: string): SandboxWireRecord | null {
+    const row = this.db
+      .prepare('SELECT * FROM sandbox_wires WHERE UPPER(wire_ref) = UPPER(?)')
+      .get(wireRef.trim()) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    return this.mapWireRow(row);
+  }
+
+  public listSandboxWires(): SandboxWireRecord[] {
+    const rows = this.db
+      .prepare('SELECT * FROM sandbox_wires ORDER BY wire_ref DESC')
+      .all() as Array<Record<string, unknown>>;
+    return rows.map((row) => this.mapWireRow(row));
+  }
+
+  public placeWireHold(
+    wireRef: string,
+    placedBy: string,
+    notes?: string
+  ): SandboxWireRecord | null {
+    const existing = this.getWire(wireRef);
+    if (!existing) return null;
+
+    const holdReference =
+      existing.holdReference ?? `HLD-2026-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
+    const holdPlacedAt = nowIso();
+    const combinedNotes = notes
+      ? `${existing.notes ? `${existing.notes} | ` : ''}${notes}`
+      : existing.notes;
+
+    this.db
+      .prepare(
+        `UPDATE sandbox_wires SET
+          status = 'HOLD_PLACED',
+          hold_reference = ?,
+          hold_placed_by = ?,
+          hold_placed_at = ?,
+          notes = ?
+         WHERE wire_ref = ?`
+      )
+      .run(holdReference, placedBy, holdPlacedAt, combinedNotes ?? null, existing.wireRef);
+
+    return this.getWire(existing.wireRef);
+  }
+
+  private mapReconRow(row: Record<string, unknown>): SandboxReconEntry {
+    return {
+      id: asString(row.id),
+      batchId: asString(row.batch_id),
+      wireRef: asString(row.wire_ref),
+      instructedAmount: asNumber(row.instructed_amount, 0),
+      settledAmount: asNumber(row.settled_amount, 0),
+      varianceAmount: asNumber(row.variance_amount, 0),
+      thresholdExceeded: asNumber(row.threshold_exceeded, 0) === 1,
+      reconciledBy: asString(row.reconciled_by),
+      reconciledAt: asString(row.reconciled_at),
+      status: asString(row.status, 'OPEN_VARIANCE') as SandboxReconEntry['status'],
+    };
+  }
+
+  public insertReconEntry(
+    entry: Omit<SandboxReconEntry, 'id' | 'reconciledAt'> & { id?: string; reconciledAt?: string }
+  ): SandboxReconEntry {
+    const record: SandboxReconEntry = {
+      id: entry.id ?? createId('rec'),
+      batchId: entry.batchId,
+      wireRef: entry.wireRef,
+      instructedAmount: entry.instructedAmount,
+      settledAmount: entry.settledAmount,
+      varianceAmount: entry.varianceAmount,
+      thresholdExceeded: entry.thresholdExceeded,
+      reconciledBy: entry.reconciledBy,
+      reconciledAt: entry.reconciledAt ?? nowIso(),
+      status: entry.status,
+    };
+    this.db
+      .prepare(
+        `INSERT INTO sandbox_recon (
+          id, batch_id, wire_ref, instructed_amount, settled_amount,
+          variance_amount, threshold_exceeded, reconciled_by, reconciled_at, status
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        record.id,
+        record.batchId,
+        record.wireRef,
+        record.instructedAmount,
+        record.settledAmount,
+        record.varianceAmount,
+        record.thresholdExceeded ? 1 : 0,
+        record.reconciledBy,
+        record.reconciledAt,
+        record.status
+      );
+    return record;
+  }
+
+  public listReconEntries(): SandboxReconEntry[] {
+    const rows = this.db
+      .prepare('SELECT * FROM sandbox_recon ORDER BY reconciled_at DESC')
+      .all() as Array<Record<string, unknown>>;
+    return rows.map((row) => this.mapReconRow(row));
+  }
+
+  private mapComplianceRow(row: Record<string, unknown>): SandboxComplianceCase {
+    return {
+      caseId: asString(row.case_id),
+      wireRef: asString(row.wire_ref),
+      counterparty: asString(row.counterparty),
+      varianceAmount: asNumber(row.variance_amount, 0),
+      severity: asString(row.severity, 'HIGH') as SandboxComplianceCase['severity'],
+      status: asString(row.status, 'OPEN_PENDING_REVIEW') as SandboxComplianceCase['status'],
+      sanctionsScreenResult: asString(
+        row.sanctions_screen_result,
+        'CLEAR'
+      ) as SandboxComplianceCase['sanctionsScreenResult'],
+      filedBy: asString(row.filed_by),
+      filedAt: asString(row.filed_at),
+      summary: asString(row.summary),
+    };
+  }
+
+  public insertComplianceCase(
+    input: Omit<SandboxComplianceCase, 'caseId' | 'filedAt'> & { caseId?: string; filedAt?: string }
+  ): SandboxComplianceCase {
+    const record: SandboxComplianceCase = {
+      caseId: input.caseId ?? `EXC-2026-${crypto.randomBytes(2).toString('hex').toUpperCase()}`,
+      wireRef: input.wireRef,
+      counterparty: input.counterparty,
+      varianceAmount: input.varianceAmount,
+      severity: input.severity,
+      status: input.status,
+      sanctionsScreenResult: input.sanctionsScreenResult,
+      filedBy: input.filedBy,
+      filedAt: input.filedAt ?? nowIso(),
+      summary: input.summary,
+    };
+    this.db
+      .prepare(
+        `INSERT INTO sandbox_compliance (
+          case_id, wire_ref, counterparty, variance_amount, severity,
+          status, sanctions_screen_result, filed_by, filed_at, summary
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        record.caseId,
+        record.wireRef,
+        record.counterparty,
+        record.varianceAmount,
+        record.severity,
+        record.status,
+        record.sanctionsScreenResult,
+        record.filedBy,
+        record.filedAt,
+        record.summary
+      );
+    return record;
+  }
+
+  public listComplianceCases(): SandboxComplianceCase[] {
+    const rows = this.db
+      .prepare('SELECT * FROM sandbox_compliance ORDER BY filed_at DESC')
+      .all() as Array<Record<string, unknown>>;
+    return rows.map((row) => this.mapComplianceRow(row));
+  }
+
+  public getLiveSandboxState(): LiveSandboxState {
+    return {
+      mails: this.listSandboxMails(),
+      wires: this.listSandboxWires(),
+      reconEntries: this.listReconEntries(),
+      complianceCases: this.listComplianceCases(),
+      lastUpdatedAt: nowIso(),
+    };
+  }
 }
+

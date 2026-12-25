@@ -1,103 +1,72 @@
-# Cloner — Multi-Platform Workflow Recorder & AI Agent Studio
+# Echoform — Observe the Craft. Deploy the Operator.
 
-**Record how someone works across desktop apps, web portals, email clients, spreadsheets, and mobile apps — narrate the workflow aloud by voice — answer targeted clarifying questions — and forge an executable, named AI Agent to do the exact job.**
+**Enterprise Multi-Platform Workflow Capture & Autonomous AI Workforce Platform** — built as **two distinct applications** sharing one unified, auditable control plane:
 
-Designed for multi-platform operations teams (such as bank operations analysts switching between Outlook Desktop, Core Banking terminals, Excel reconciliation sheets, compliance portals, and mobile approval companions) as well as everyday desktop and mobile workflows.
+1. **App 1 · Echoform Capture (`/capture` + Lightweight Desktop HUD)**
+   - Installed on domain experts' and ops analysts' workstations (or mobile devices) with **zero production credentials and zero execution privileges**.
+   - Records multi-app workflows across **native desktop terminals, Outlook/Exchange, Excel spreadsheets, compliance web portals, and mobile apps** while capturing live voice narration and active-app context switches.
+   - Enforces **On-Device Privacy Guard** (PII/IBAN/account-number redaction + Sensitive-Window Blocklist for password managers and HSM/2FA tokens).
+   - Conducts a **voice/text Clarifying Interview** while the workflow is fresh, then publishes a signed **SHA-256 Redacted Handoff Package** to Echoform Workforce.
 
----
-
-## Core 4-Stage Studio Pipeline
-
-1. **01 · Capture Studio (Record Screen/Apps + Voice Explanation)**
-   - **Live Desktop & Voice**: Capture full screen, specific native app windows (Outlook, Excel, Core Banking terminal, browser), or tabs while speaking through the workflow with live audio waveform visualization, live speech-to-text narration, timestamped step markers, and automatic keyframe extraction.
-   - **Mobile & File Upload + Voiceover**: Upload any iOS/Android/desktop `.mp4`, `.webm`, or `.mov` screen recording (auto-extracting keyframes), then record a live voiceover explanation or upload an audio track.
-   - **Multi-App Ops Sandbox**: Built-in interactive multi-window workstation (*Outlook Desktop*, *CoreBank Ledger*, *Recon Sheet*, *Compliance Portal*) to demonstrate and capture multi-platform workflows directly in the browser.
-   - **Instant Demo Presets**: One-click pre-recorded multi-platform sessions (*Bank Wire Reconciliation*, *Client KYC Onboarding*, *Mobile Expense Approval*) with visual keyframes and playable WAV voice narration.
-
-2. **02 · Multimodal Understanding (Watch + Listen → Structured Workflow)**
-   - Fuses visual keyframes, app-switch markers, and spoken explanation into a structured chronological workflow showing **what was seen on screen** alongside **why it was done (voice intent)**.
-   - Automatically detects apps/platforms (`desktop.action`, `browser.automate`, `email.read`, `email.send`, `spreadsheet.ops`, `mobile.action`, `fs.read_write`, `http.request`, `llm.reason`, `notify.user`), dynamic variables, estimated time saved, and workflow ambiguities.
-   - Supports inline editing, reordering, adding, and removing observed steps.
-
-3. **03 · Clarifying Interview (Ask Questions to the Operator)**
-   - Generates targeted clarifying questions grounded in specific gaps from the recording (trigger/schedule, maker-checker approval gates, decision thresholds, edge cases, credentials/access, tone/output format, and agent identity).
-   - Supports **push-to-talk Voice Answers**, **1-click suggested chips**, typed answers, and **multi-round follow-up questions** when an answer introduces new branches.
-
-4. **04 · AI Agent Forge, Runner & Exporter**
-   - Synthesizes a complete named AI Agent with custom identity, persona, system prompt, trigger/schedule, typed inputs, tool bindings, compliance guardrails, edge-case rules, and an ordered execution blueprint.
-   - **Live Execution Console**: Run the agent in **Safe Dry-Run** or **Live Execution** mode with step-by-step traces, artifacts, and **interactive Maker-Checker Human Approval Checkpoints** (pause, inspect drafted email/payload, Approve & Continue or Reject & Halt with an audit note).
-   - **5 Export Formats**:
-     - Standalone Runnable Node.js Agent Script (`.mjs`)
-     - Agent JSON Blueprint (`.json`)
-     - MCP Tool Manifest (`.json`)
-     - System Prompt + Function-Calling Tool Spec (`.json`)
-     - Enterprise Ops SOP & Audit Runbook (`.md`)
+2. **App 2 · Echoform Workforce (`/workforce` + Enterprise Admin & Runtime Console)**
+   - Used by **Ops Managers, Automation Leads, Checkers/Approvers, Security Admins, and Auditors**.
+   - **Handoff Intake & AI Agent Forge**: Turns published handoff packages into named, executable AI agents with an interactive **Visual Branching DAG Blueprint** and `Draft → Staging → Production` lifecycle promotion.
+   - **Admin & Connectors Hub**: Configure, rotate Vault secret paths, enforce domain allowlists & rate limits, test live connections, and register custom **MCP Servers** across Microsoft Graph (Outlook/Exchange), CoreBank ISO 20022 Ledger API, Treasury Excel Recon, Compliance Portal (Playwright), Windows UIA/VDI Pools, Teams/Mobile Push, and custom MCP tools.
+   - **Security, Identity & Policy-as-Code**: Configure SSO (Entra ID / Okta), Secrets Vault (HashiCorp Vault / CyberArk / Azure Key Vault), **Four-Eyes Separation of Duties** (Makers cannot self-approve dual-control gates or Production promotions), and deterministic policy thresholds evaluated outside the LLM.
+   - **Central Maker-Checker Approval Queue**: Review pending high-risk actions across all agents, inspect exact payloads/email drafts, and countersign with cryptographic SHA-256 approval digests.
+   - **Live Bank-Ops Scenario Monitor (Meridian Bank Cross-Border Wire Ops)**: Real stateful backend systems (Enterprise Mail Inbox/Outbox, CoreBank Nostro Ledger, Excel Recon Workbook, Compliance Case Portal) that agents actually query and mutate in **Live Execution Mode**.
+   - **Immutable SHA-256 Hash-Chained Audit Trail**: Append-only audit ledger (`prevHash → entryHash`) with one-click cryptographic chain integrity verification and SIEM JSON/CSV export.
 
 ---
 
-## Privacy & Pluggable AI Providers
+## Quick Start (Windows, macOS & Linux)
 
-- **Local Built-in Engine (`local_only` default)**: Zero API keys required; works 100% locally/offline with SQLite persistence (`node:sqlite`). Ideal for sensitive banking/enterprise operations.
-- **Redacted Cloud Mode (`redacted_cloud`)**: Automatically masks account numbers, IBANs, SSNs, card numbers, and secrets before calling cloud models.
-- **Supported Cloud Multimodal Providers**:
-  - **Google Gemini** (`gemini-2.5-flash` / `gemini-2.5-pro` — native multimodal vision keyframes + inline voice audio)
-  - **OpenAI** (`gpt-4o` Vision + Whisper audio transcription)
-  - **Anthropic** (`claude-sonnet-4-5` Vision)
+> Requires **Node.js 22.5+** (uses Node's built-in `node:sqlite`).
 
-Configure providers, privacy mode, speech language, and optional SMTP email delivery in the **Settings** view or via environment variables (`GEMINI_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`).
-
----
-
-## Project Architecture
-
-```text
-cloner/
-├── shared/     # Shared TypeScript domain models (@cloner/shared)
-├── server/     # Express + TypeScript + node:sqlite backend, AI pipeline, runner & exporter
-├── web/        # React + Vite + Vanilla CSS Warm Industrial Studio UI & installable PWA
-└── desktop/    # Native Electron Desktop App (window picker, active-app tracking, global hotkeys, floating mini-mode)
-```
-
----
-
-## Quick Start
-
-### 1. Install & Run Web Studio + Backend Server
+### 1. Run the Full Echoform Platform (Web + API)
 
 ```bash
 npm install
-npm --workspace=shared run build
-npm run dev
-```
-
-- Web Studio UI: `http://localhost:5173`
-- Backend API Server: `http://localhost:4100`
-
-### 2. Run Production Build (Single Port)
-
-```bash
 npm run build
 npm start
 ```
 
-Serves both the API and built Studio UI on `http://localhost:4100`.
+- **App 1 (Echoform Capture)**: `http://localhost:4100/capture`
+- **App 2 (Echoform Workforce & Admin Portal)**: `http://localhost:4100/workforce`
 
-### 3. Run Native Desktop App (Electron — macOS / Windows / Linux)
+### 2. Run Native Desktop Apps (Electron)
 
 ```bash
-npm run build
-cd desktop && npm install && npm start
+cd desktop
+npm install
+
+# Launch App 1: Echoform Capture (workstation recorder + floating HUD + global hotkeys)
+npm run capture
+
+# Launch App 2: Echoform Workforce (enterprise admin, connectors & approvals console)
+npm run workforce
 ```
 
-Global shortcuts while working inside other desktop apps (Outlook, Excel, Core Banking terminals):
-- `Cmd/Ctrl + Shift + R` — Start / Pause Recording
-- `Cmd/Ctrl + Shift + M` — Mark Step & Capture Active App Context
+Global desktop shortcuts in **Echoform Capture**:
+- `Cmd/Ctrl + Shift + R` — Toggle Recording
+- `Cmd/Ctrl + Shift + M` — Mark Step & Capture Active Desktop Window
 
-See [`desktop/README.md`](./desktop/README.md) for packaging native macOS DMG, Windows NSIS, and Linux AppImage installers.
-
-### 4. Run Automated Tests & Typechecks
+### 3. Run Automated Verification
 
 ```bash
 npm run typecheck
 npm test
+```
+
+---
+
+## Repository Structure
+
+```text
+cloner/
+├── shared/     # Shared TypeScript contracts (@cloner/shared)
+├── server/     # Echoform Control Plane API, SQLite DB, AI Engine, Policy Gate,
+│               # Hash-Chained Audit Ledger, Live Bank-Ops Sandbox & Agent Runtime
+├── web/        # Dual-App Studio Frontend (/capture + /workforce) & Mobile PWA
+└── desktop/    # Dual-Mode Electron Desktop Apps (Echoform Capture HUD & Workforce Console)
 ```

@@ -1,12 +1,16 @@
 {
-  "name": "cloner-desktop",
-  "version": "1.0.0",
+  "name": "echoform-desktop",
+  "version": "2.0.0",
   "private": true,
-  "description": "Cloner Desktop — Native multi-platform Electron app for recording desktop operations workflows with global shortcuts, active-window detection, and floating mini-mode.",
+  "description": "Echoform Desktop — Native dual-app Electron wrapper for Echoform Capture (workstation recorder with Privacy Guard, active-window tracking & Mini-HUD) and Echoform Workforce (enterprise operations console).",
   "main": "main.js",
   "scripts": {
     "start": "electron .",
-    "dev": "CLONER_DEV=1 electron .",
+    "capture": "ECHOFORM_APP=capture electron .",
+    "workforce": "ECHOFORM_APP=workforce electron .",
+    "dev": "ECHOFORM_DEV=1 ECHOFORM_APP=capture electron .",
+    "dev:capture": "ECHOFORM_DEV=1 ECHOFORM_APP=capture electron .",
+    "dev:workforce": "ECHOFORM_DEV=1 ECHOFORM_APP=workforce electron .",
     "pack": "electron-builder --dir",
     "dist": "electron-builder",
     "dist:mac": "electron-builder --mac",
@@ -18,8 +22,8 @@
     "electron-builder": "^25.1.8"
   },
   "build": {
-    "appId": "com.cloner.studio",
-    "productName": "Cloner",
+    "appId": "com.echoform.suite",
+    "productName": "Echoform",
     "directories": {
       "output": "release"
     },
@@ -44,8 +48,8 @@
         "dmg"
       ],
       "extendInfo": {
-        "NSMicrophoneUsageDescription": "Cloner records your voice narration while capturing desktop workflows.",
-        "NSScreenCaptureUsageDescription": "Cloner captures screen and application windows to synthesize executable AI agents."
+        "NSMicrophoneUsageDescription": "Echoform Capture records your voice narration while documenting enterprise workflows.",
+        "NSScreenCaptureUsageDescription": "Echoform Capture records screen and application windows with on-device privacy redaction to synthesize AI agents."
       }
     },
     "win": {

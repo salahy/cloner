@@ -12,15 +12,57 @@ const fs = require('node:fs');
 const http = require('node:http');
 const path = require('node:path');
 
-const IS_DEV = process.env.CLONER_DEV === '1';
-const SERVER_PORT = Number(process.env.CLONER_PORT || 4100);
-const DEV_URL = process.env.CLONER_DEV_URL || 'http://localhost:5173';
+const APP_MODE =
+  (process.env.ECHOFORM_APP || 'capture').toLowerCase() === 'workforce'
+    ? 'workforce'
+    : 'capture';
+const IS_DEV =
+  process.env.ECHOFORM_DEV === '1' || process.env.CLONER_DEV === '1';
+const SERVER_PORT = Number(
+  process.env.ECHOFORM_PORT || process.env.CLONER_PORT || 4100
+);
+const DEV_URL =
+  process.env.ECHOFORM_DEV_URL ||
+  process.env.CLONER_DEV_URL ||
+  'http://localhost:5173';
 const PROD_URL = `http://127.0.0.1:${SERVER_PORT}`;
+
+const DEFAULT_SENSITIVE_BLOCKLIST = [
+  '1Password',
+  'KeePass',
+  'Bitwarden',
+  'CyberArk',
+  'Keychain Access',
+  'Private Banking VIP',
+];
 
 let mainWindow = null;
 let serverProcess = null;
 let isMiniMode = false;
 let normalBounds = null;
+let sensitiveWindowBlocklist = [...DEFAULT_SENSITIVE_BLOCKLIST];
+
+function matchSensitiveBlocklist(appName, windowTitle) {
+  const haystack = `${appName || ''} ${windowTitle || ''}`.toLowerCase();
+  if (!haystack.trim()) return null;
+  for (const pattern of sensitiveWindowBlocklist) {
+    const p = String(pattern || '').trim();
+    if (p && haystack.includes(p.toLowerCase())) {
+      return p;
+    }
+  }
+  return null;
+}
+
+function annotateWindowPrivacy(info) {
+  if (!info) return null;
+  const matched = matchSensitiveBlocklist(info.appName, info.windowTitle);
+  return {
+    ...info,
+    isSensitiveWindow: Boolean(matched),
+    matchedBlocklistRule: matched,
+  };
+}
 
 function execFileAsync(command, args, timeoutMs = 1500) {
   return new Promise((resolve, reject) => {
@@ -40,9 +82,9 @@ function execFileAsync(command, args, timeoutMs = 1500) {
 }
 
 /**
- * Lightweight cross-platform OS active window detector.
- * Enables Cloner to detect context switches across native apps
- * (e.g. Outlook -> Core Banking terminal -> Excel) without heavy native bindings.
+ * Lightweight cross-platform OS active window detector with Privacy Guard blocklist.
+ * Enables Echoform Capture to detect context switches across native apps
+ * (e.g. Outlook -> CoreBank terminal -> Excel) while flagging/pausing on sensitive windows.
  */
 async function getActiveWindowInfo() {
   const platform = process.platform;
@@ -64,7 +106,12 @@ async function getActiveWindowInfo() {
       const output = await execFileAsync('osascript', ['-e', script]);
       const [appName = '', windowTitle = ''] = output.split('|||');
       if (appName) {
-        return { appName: appName.trim(), windowTitle: windowTitle.trim(), platform, timestamp };
+        return annotateWindowPrivacy({
+          appName: appName.trim(),
+          windowTitle: windowTitle.trim(),
+          platform,
+          timestamp,
+        });
       }
       return null;
     }
@@ -72,7 +119,10 @@ async function getActiveWindowInfo() {
     if (platform === 'linux') {
       try {
         const winId = await execFileAsync('xdotool', ['getactivewindow']);
-        const windowTitle = await execFileAsync('xdotool', ['getwindowname', winId]);
+        const windowTitle = await execFileAsync('xdotool', [
+          'getwindowname',
+          winId,
+        ]);
         let appName = '';
         try {
           const pid = await execFileAsync('xdotool', ['getwindowpid', winId]);
@@ -82,25 +132,24 @@ async function getActiveWindowInfo() {
         } catch {
           appName = windowTitle.split(' - ').pop() || 'Desktop App';
         }
-        return {
+        return annotateWindowPrivacy({
           appName: appName.trim() || 'Desktop App',
           windowTitle: windowTitle.trim(),
           platform,
           timestamp,
-        };
+        });
       } catch {
-        // Fallback to wmctrl if xdotool is unavailable
         const list = await execFileAsync('wmctrl', ['-lp']);
         const firstLine = list.split('\n').find(Boolean);
         if (firstLine) {
           const parts = firstLine.trim().split(/\s+/);
           const windowTitle = parts.slice(4).join(' ');
-          return {
+          return annotateWindowPrivacy({
             appName: windowTitle.split(' - ').pop() || 'Desktop App',
             windowTitle,
             platform,
             timestamp,
-          };
+          });
         }
         return null;
       }
@@ -134,12 +183,12 @@ Write-Output ("{0}|||{1}" -f $proc.ProcessName, $sb.ToString())
       ]);
       const [appName = '', windowTitle = ''] = output.split('|||');
       if (appName || windowTitle) {
-        return {
+        return annotateWindowPrivacy({
           appName: appName.trim() || 'Desktop App',
           windowTitle: windowTitle.trim(),
           platform,
           timestamp,
-        };
+        });
       }
       return null;
     }
@@ -164,6 +213,35 @@ function checkHealth(url) {
   });
 }
 
+function syncBlocklistFromBackend(baseUrl) {
+  return new Promise((resolve) => {
+    const req = http.get(`${baseUrl}/api/admin/security`, (res) => {
+      let raw = '';
+      res.on('data', (chunk) => {
+        raw += chunk;
+      });
+      res.on('end', () => {
+        try {
+          const parsed = JSON.parse(raw);
+          if (Array.isArray(parsed?.sensitiveWindowBlocklist)) {
+            sensitiveWindowBlocklist = parsed.sensitiveWindowBlocklist
+              .map((s) => String(s || '').trim())
+              .filter(Boolean);
+          }
+        } catch {
+          // Retain default blocklist
+        }
+        resolve();
+      });
+    });
+    req.on('error', () => resolve());
+    req.setTimeout(1500, () => {
+      req.destroy();
+      resolve();
+    });
+  });
+}
+
 async function waitForHealth(url, timeoutMs = 15000) {
   const start = Date.now();
   while (Date.now() - start < timeoutMs) {
@@ -183,17 +261,21 @@ function resolveServerEntry() {
 }
 
 async function ensureBackendServer() {
-  if (IS_DEV) return;
+  if (IS_DEV) {
+    await syncBlocklistFromBackend(PROD_URL);
+    return;
+  }
 
   const healthUrl = `${PROD_URL}/api/health`;
   if (await checkHealth(healthUrl)) {
+    await syncBlocklistFromBackend(PROD_URL);
     return;
   }
 
   const serverEntry = resolveServerEntry();
   if (!serverEntry) {
     console.warn(
-      '[Cloner Desktop] Built server/dist/index.js not found. Run `npm run build` in repo root first.'
+      '[Echoform Desktop] Built server/dist/index.js not found. Run `npm run build` in repo root first.'
     );
     return;
   }
@@ -213,28 +295,39 @@ async function ensureBackendServer() {
     serverProcess = null;
   });
 
-  await waitForHealth(healthUrl, 15000);
+  const healthy = await waitForHealth(healthUrl, 15000);
+  if (healthy) {
+    await syncBlocklistFromBackend(PROD_URL);
+  }
 }
 
 function createMainWindow() {
+  const isWorkforce = APP_MODE === 'workforce';
+  const windowWidth = isWorkforce ? 1440 : 1180;
+  const windowHeight = isWorkforce ? 920 : 800;
+  const routePath = isWorkforce ? '/workforce' : '/capture';
+
   mainWindow = new BrowserWindow({
-    width: 1360,
-    height: 880,
+    width: windowWidth,
+    height: windowHeight,
     minWidth: 380,
     minHeight: 140,
     backgroundColor: '#f6f5f1',
-    title: 'Cloner — Multi-Platform Workflow Recorder & AI Agent Studio',
+    title: isWorkforce
+      ? 'Echoform Workforce — Enterprise AI Agents & Operations Portal'
+      : 'Echoform Capture — Workstation Workflow Recorder',
     titleBarStyle: process.platform === 'darwin' ? 'hiddenInset' : 'default',
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: false,
+      additionalArguments: [`--echoform-app-mode=${APP_MODE}`],
     },
   });
 
-  const targetUrl = IS_DEV ? DEV_URL : PROD_URL;
-  mainWindow.loadURL(targetUrl);
+  const baseUrl = (IS_DEV ? DEV_URL : PROD_URL).replace(/\/$/, '');
+  mainWindow.loadURL(`${baseUrl}${routePath}`);
 
   mainWindow.on('closed', () => {
     mainWindow = null;
@@ -244,12 +337,19 @@ function createMainWindow() {
 function registerDisplayAndMediaPermissions() {
   session.defaultSession.setPermissionRequestHandler(
     (_webContents, permission, callback) => {
-      const allowed = ['media', 'display-capture', 'clipboard-read', 'clipboard-sanitized-write'];
+      const allowed = [
+        'media',
+        'display-capture',
+        'clipboard-read',
+        'clipboard-sanitized-write',
+      ];
       callback(allowed.includes(permission));
     }
   );
 
-  if (typeof session.defaultSession.setDisplayMediaRequestHandler === 'function') {
+  if (
+    typeof session.defaultSession.setDisplayMediaRequestHandler === 'function'
+  ) {
     session.defaultSession.setDisplayMediaRequestHandler(
       async (_request, callback) => {
         try {
@@ -271,7 +371,7 @@ function registerDisplayAndMediaPermissions() {
 }
 
 function registerIpcHandlers() {
-  ipcMain.handle('cloner:get-desktop-sources', async () => {
+  const getSourcesHandler = async () => {
     const sources = await desktopCapturer.getSources({
       types: ['screen', 'window'],
       thumbnailSize: { width: 320, height: 180 },
@@ -287,17 +387,14 @@ function registerIpcHandlers() {
           ? source.appIcon.toDataURL()
           : null,
     }));
-  });
+  };
 
-  ipcMain.handle('cloner:get-active-window', async () => {
-    return getActiveWindowInfo();
-  });
+  const getActiveWindowHandler = async () => getActiveWindowInfo();
 
-  ipcMain.handle('cloner:toggle-mini-mode', (_event, enable) => {
+  const toggleMiniModeHandler = (_event, enable) => {
     if (!mainWindow) return { miniMode: false };
 
-    const targetState =
-      typeof enable === 'boolean' ? enable : !isMiniMode;
+    const targetState = typeof enable === 'boolean' ? enable : !isMiniMode;
 
     if (targetState && !isMiniMode) {
       normalBounds = mainWindow.getBounds();
@@ -322,33 +419,59 @@ function registerIpcHandlers() {
       if (normalBounds) {
         mainWindow.setBounds(normalBounds, true);
       } else {
-        mainWindow.setSize(1360, 880, true);
+        const w = APP_MODE === 'workforce' ? 1440 : 1180;
+        const h = APP_MODE === 'workforce' ? 920 : 800;
+        mainWindow.setSize(w, h, true);
         mainWindow.center();
       }
       isMiniMode = false;
     }
 
     return { miniMode: isMiniMode };
-  });
+  };
+
+  const setBlocklistHandler = (_event, patterns) => {
+    if (Array.isArray(patterns)) {
+      sensitiveWindowBlocklist = patterns
+        .map((p) => String(p || '').trim())
+        .filter(Boolean);
+    }
+    return { ok: true, count: sensitiveWindowBlocklist.length };
+  };
+
+  // Register both echoform:* and legacy cloner:* channels cleanly
+  ipcMain.handle('echoform:get-desktop-sources', getSourcesHandler);
+  ipcMain.handle('cloner:get-desktop-sources', getSourcesHandler);
+
+  ipcMain.handle('echoform:get-active-window', getActiveWindowHandler);
+  ipcMain.handle('cloner:get-active-window', getActiveWindowHandler);
+
+  ipcMain.handle('echoform:toggle-mini-mode', toggleMiniModeHandler);
+  ipcMain.handle('cloner:toggle-mini-mode', toggleMiniModeHandler);
+
+  ipcMain.handle('echoform:set-blocklist', setBlocklistHandler);
+  ipcMain.handle('cloner:set-blocklist', setBlocklistHandler);
 }
 
 function registerGlobalShortcuts() {
   globalShortcut.register('CommandOrControl+Shift+R', async () => {
     if (!mainWindow || mainWindow.isDestroyed()) return;
     const activeWindow = await getActiveWindowInfo();
-    mainWindow.webContents.send('cloner:shortcut', {
+    const payload = {
       action: 'toggle-recording',
       activeWindow,
-    });
+    };
+    mainWindow.webContents.send('echoform:shortcut', payload);
   });
 
   globalShortcut.register('CommandOrControl+Shift+M', async () => {
     if (!mainWindow || mainWindow.isDestroyed()) return;
     const activeWindow = await getActiveWindowInfo();
-    mainWindow.webContents.send('cloner:shortcut', {
+    const payload = {
       action: 'mark-step',
       activeWindow,
-    });
+    };
+    mainWindow.webContents.send('echoform:shortcut', payload);
   });
 }
 
