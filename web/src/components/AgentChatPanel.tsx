@@ -295,7 +295,21 @@ export function AgentChatPanel({
                   </span>
                 </div>
 
-                <div className="chat-bubble-body">{msg.content}</div>
+                <div className="chat-bubble-body">
+                  {msg.content.split(/(\*\*[^*]+\*\*|`[^`]+`)/g).map((part, idx) => {
+                    if (part.startsWith('**') && part.endsWith('**') && part.length > 4) {
+                      return <strong key={idx}>{part.slice(2, -2)}</strong>;
+                    }
+                    if (part.startsWith('`') && part.endsWith('`') && part.length > 2) {
+                      return (
+                        <code key={idx} className="mono">
+                          {part.slice(1, -1)}
+                        </code>
+                      );
+                    }
+                    return <span key={idx}>{part}</span>;
+                  })}
+                </div>
 
                 {/* RAG Knowledge Citations */}
                 {!isUser && msg.citations && msg.citations.length > 0 && (
