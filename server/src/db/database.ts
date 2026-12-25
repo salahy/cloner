@@ -5,16 +5,23 @@ import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import type {
   AIProviderId,
+  AgentArchetype,
   AgentCapability,
+  AgentChatCitation,
+  AgentChatMessage,
+  AgentKnowledgeDoc,
   AgentLifecycleStage,
+  AgentMemoryItem,
   AgentRun,
   AgentSpec,
   AuditLogEntry,
+  AuthUser,
   ClarificationQuestion,
   ConnectorAuthType,
   ConnectorCategory,
   ConnectorRiskTier,
   CreateConnectorPayload,
+  DesktopWorkerJob,
   EnterpriseConnector,
   GovernancePolicy,
   HandoffPackage,
@@ -38,12 +45,18 @@ import type {
   UpdateConnectorPayload,
   UpdateSettingsPayload,
   UserRole,
+  WebhookConfigInfo,
   WorkflowAnalysis,
 } from '@cloner/shared';
 import {
   buildDefaultSecurityConfig,
   ensureEnterpriseSeeded,
 } from '../services/enterpriseSeed.js';
+import {
+  decryptSecret,
+  encryptSecret,
+  formatSecretPreview,
+} from '../services/cryptoService.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -137,6 +150,7 @@ export class ClonerDatabase {
     this.db.exec('PRAGMA busy_timeout = 5000;');
     if (this.dbPath !== ':memory:') {
       this.db.exec('PRAGMA journal_mode = WAL;');
+      this.db.exec('PRAGMA synchronous = NORMAL;');
     }
 
     this.initializeSchema();
@@ -146,6 +160,15 @@ export class ClonerDatabase {
 
   public close(): void {
     this.db.close();
+  }
+
+  public ping(): boolean {
+    try {
+      const row = this.db.prepare('SELECT 1 AS ok').get() as Record<string, unknown> | undefined;
+      return asNumber(row?.ok, 0) === 1;
+    } catch {
+      return false;
+    }
   }
 
   private ensureColumn(table: string, column: string, definition: string): void {
@@ -159,9 +182,6 @@ export class ClonerDatabase {
 
   private initializeSchema(): void {
     this.db.exec('PRAGMA foreign_keys = ON;');
-    if (this.dbPath !== ':memory:') {
-      this.db.exec('PRAGMA journal_mode = WAL;');
-    }
 
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS sessions (
@@ -265,6 +285,7 @@ export class ClonerDatabase {
         codename TEXT NOT NULL,
         tagline TEXT NOT NULL,
         description TEXT NOT NULL,
+        archetype TEXT,
         avatar_color TEXT NOT NULL,
         avatar_initials TEXT NOT NULL,
         version INTEGER NOT NULL DEFAULT 1,
@@ -444,11 +465,99 @@ export class ClonerDatabase {
         filed_at TEXT NOT NULL,
         summary TEXT NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS users (
+        id TEXT PRIMARY KEY,
+        email TEXT NOT NULL UNIQUE,
+        name TEXT NOT NULL,
+        password_hash TEXT NOT NULL,
+        role TEXT NOT NULL,
+        title TEXT NOT NULL DEFAULT '',
+        department TEXT NOT NULL DEFAULT '',
+        active INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL,
+        last_login_at TEXT
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_users_email
+        ON users(email);
+
+      CREATE TABLE IF NOT EXISTS agent_knowledge_docs (
+        id TEXT PRIMARY KEY,
+        agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+        title TEXT NOT NULL,
+        source_type TEXT NOT NULL DEFAULT 'sop',
+        content TEXT NOT NULL,
+        chunk_count INTEGER NOT NULL DEFAULT 1,
+        size_bytes INTEGER NOT NULL DEFAULT 0,
+        created_by TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_knowledge_agent
+        ON agent_knowledge_docs(agent_id, created_at DESC);
+
+      CREATE TABLE IF NOT EXISTS agent_memories (
+        id TEXT PRIMARY KEY,
+        agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+        mem_key TEXT NOT NULL,
+        mem_value TEXT NOT NULL,
+        kind TEXT NOT NULL DEFAULT 'fact',
+        updated_by TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        UNIQUE(agent_id, mem_key)
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_memories_agent
+        ON agent_memories(agent_id, updated_at DESC);
+
+      CREATE TABLE IF NOT EXISTS agent_chat_messages (
+        id TEXT PRIMARY KEY,
+        agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+        role TEXT NOT NULL,
+        content TEXT NOT NULL,
+        citations_json TEXT,
+        triggered_run_id TEXT,
+        memory_updates_json TEXT,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_chat_agent
+        ON agent_chat_messages(agent_id, created_at ASC);
+
+      CREATE TABLE IF NOT EXISTS agent_webhooks (
+        agent_id TEXT PRIMARY KEY REFERENCES agents(id) ON DELETE CASCADE,
+        enabled INTEGER NOT NULL DEFAULT 0,
+        secret_encrypted TEXT,
+        secret_preview TEXT,
+        last_triggered_at TEXT,
+        trigger_count INTEGER NOT NULL DEFAULT 0,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS desktop_worker_jobs (
+        id TEXT PRIMARY KEY,
+        agent_id TEXT NOT NULL,
+        run_id TEXT NOT NULL,
+        step_id TEXT NOT NULL,
+        platform TEXT NOT NULL,
+        target_app TEXT NOT NULL,
+        action_script TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'queued',
+        worker_id TEXT,
+        output TEXT,
+        created_at TEXT NOT NULL,
+        completed_at TEXT
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_worker_jobs_status
+        ON desktop_worker_jobs(status, created_at DESC);
     `);
 
     // Safe idempotent migrations for pre-existing SQLite databases
     this.ensureColumn('sessions', 'recorded_by', 'TEXT');
     this.ensureColumn('sessions', 'handoff_json', 'TEXT');
+    this.ensureColumn('agents', 'archetype', 'TEXT');
     this.ensureColumn('agents', 'environment', "TEXT NOT NULL DEFAULT 'draft'");
     this.ensureColumn('agents', 'created_by', 'TEXT');
     this.ensureColumn('agents', 'approved_by', 'TEXT');
@@ -513,10 +622,15 @@ export class ClonerDatabase {
       privacyMode:
         (asString(row?.privacy_mode, 'local_only') as InternalSettings['privacyMode']) ||
         'local_only',
-      geminiApiKey: asOptionalString(row?.gemini_api_key) ?? (process.env.GEMINI_API_KEY || undefined),
-      openaiApiKey: asOptionalString(row?.openai_api_key) ?? (process.env.OPENAI_API_KEY || undefined),
+      geminiApiKey:
+        decryptSecret(asOptionalString(row?.gemini_api_key)) ??
+        (process.env.GEMINI_API_KEY || undefined),
+      openaiApiKey:
+        decryptSecret(asOptionalString(row?.openai_api_key)) ??
+        (process.env.OPENAI_API_KEY || undefined),
       anthropicApiKey:
-        asOptionalString(row?.anthropic_api_key) ?? (process.env.ANTHROPIC_API_KEY || undefined),
+        decryptSecret(asOptionalString(row?.anthropic_api_key)) ??
+        (process.env.ANTHROPIC_API_KEY || undefined),
       geminiModel: asString(row?.gemini_model, 'gemini-2.5-flash'),
       openaiModel: asString(row?.openai_model, 'gpt-4o'),
       anthropicModel: asString(row?.anthropic_model, 'claude-sonnet-4-5'),
@@ -527,7 +641,8 @@ export class ClonerDatabase {
         asOptionalNumber(row?.smtp_port) ??
         (envSmtpPort && !Number.isNaN(envSmtpPort) ? envSmtpPort : undefined),
       smtpUser: asOptionalString(row?.smtp_user) ?? (process.env.SMTP_USER || undefined),
-      smtpPass: asOptionalString(row?.smtp_pass) ?? (process.env.SMTP_PASS || undefined),
+      smtpPass:
+        decryptSecret(asOptionalString(row?.smtp_pass)) ?? (process.env.SMTP_PASS || undefined),
       smtpFrom: asOptionalString(row?.smtp_from) ?? (process.env.SMTP_FROM || undefined),
       updatedAt: asString(row?.updated_at, nowIso()),
     };
@@ -558,22 +673,22 @@ export class ClonerDatabase {
       | Record<string, unknown>
       | undefined;
 
+    const encryptOrNull = (incoming: string | undefined, existingRaw: unknown): string | null => {
+      if (incoming !== undefined) {
+        const trimmed = incoming.trim();
+        return trimmed ? encryptSecret(trimmed) : null;
+      }
+      const existing = asOptionalString(existingRaw);
+      return existing ? encryptSecret(existing) : null;
+    };
+
     const nextActiveProvider =
       payload.activeProvider ?? asString(currentRow?.active_provider, 'local');
     const nextPrivacyMode =
       payload.privacyMode ?? asString(currentRow?.privacy_mode, 'local_only');
-    const nextGeminiKey =
-      payload.geminiApiKey !== undefined
-        ? payload.geminiApiKey.trim() || null
-        : (asOptionalString(currentRow?.gemini_api_key) ?? null);
-    const nextOpenaiKey =
-      payload.openaiApiKey !== undefined
-        ? payload.openaiApiKey.trim() || null
-        : (asOptionalString(currentRow?.openai_api_key) ?? null);
-    const nextAnthropicKey =
-      payload.anthropicApiKey !== undefined
-        ? payload.anthropicApiKey.trim() || null
-        : (asOptionalString(currentRow?.anthropic_api_key) ?? null);
+    const nextGeminiKey = encryptOrNull(payload.geminiApiKey, currentRow?.gemini_api_key);
+    const nextOpenaiKey = encryptOrNull(payload.openaiApiKey, currentRow?.openai_api_key);
+    const nextAnthropicKey = encryptOrNull(payload.anthropicApiKey, currentRow?.anthropic_api_key);
     const nextGeminiModel =
       payload.geminiModel?.trim() || asString(currentRow?.gemini_model, 'gemini-2.5-flash');
     const nextOpenaiModel =
@@ -600,10 +715,7 @@ export class ClonerDatabase {
       payload.smtpUser !== undefined
         ? payload.smtpUser.trim() || null
         : (asOptionalString(currentRow?.smtp_user) ?? null);
-    const nextSmtpPass =
-      payload.smtpPass !== undefined
-        ? payload.smtpPass.trim() || null
-        : (asOptionalString(currentRow?.smtp_pass) ?? null);
+    const nextSmtpPass = encryptOrNull(payload.smtpPass, currentRow?.smtp_pass);
     const nextSmtpFrom =
       payload.smtpFrom !== undefined
         ? payload.smtpFrom.trim() || null
@@ -1405,7 +1517,7 @@ export class ClonerDatabase {
         .prepare(
           `UPDATE agents SET
             session_id = ?, name = ?, codename = ?, tagline = ?, description = ?,
-            avatar_color = ?, avatar_initials = ?, version = ?, status = ?,
+            archetype = ?, avatar_color = ?, avatar_initials = ?, version = ?, status = ?,
             environment = ?, created_by = ?, approved_by = ?, target_platform = ?,
             persona_json = ?, system_prompt = ?, trigger_json = ?, inputs_json = ?,
             tools_json = ?, blueprint_json = ?, guardrails_json = ?,
@@ -1419,6 +1531,7 @@ export class ClonerDatabase {
           agent.codename,
           agent.tagline,
           agent.description,
+          agent.archetype ?? null,
           agent.avatarColor,
           agent.avatarInitials,
           agent.version,
@@ -1445,13 +1558,13 @@ export class ClonerDatabase {
         .prepare(
           `INSERT INTO agents (
             id, session_id, name, codename, tagline, description,
-            avatar_color, avatar_initials, version, status,
+            archetype, avatar_color, avatar_initials, version, status,
             environment, created_by, approved_by, target_platform,
             persona_json, system_prompt, trigger_json, inputs_json,
             tools_json, blueprint_json, guardrails_json,
             edge_case_rules_json, success_criteria_json, provider_used,
             created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         )
         .run(
           id,
@@ -1460,6 +1573,7 @@ export class ClonerDatabase {
           agent.codename,
           agent.tagline,
           agent.description,
+          agent.archetype ?? null,
           agent.avatarColor,
           agent.avatarInitials,
           agent.version,
@@ -1490,6 +1604,7 @@ export class ClonerDatabase {
     const rawEnv = asString(row.environment, 'draft');
     const environment: AgentLifecycleStage =
       rawEnv === 'staging' || rawEnv === 'production' ? rawEnv : 'draft';
+    const rawArchetype = asOptionalString(row.archetype);
 
     return {
       id: asString(row.id),
@@ -1498,6 +1613,7 @@ export class ClonerDatabase {
       codename: asString(row.codename),
       tagline: asString(row.tagline),
       description: asString(row.description),
+      archetype: rawArchetype as AgentArchetype | undefined,
       avatarColor: asString(row.avatar_color, '#1D6F52'),
       avatarInitials: asString(row.avatar_initials, 'AG'),
       version: asNumber(row.version, 1),
@@ -1517,6 +1633,8 @@ export class ClonerDatabase {
         description: 'Manual execution',
         enabled: true,
       }),
+      webhookEnabled: asNumber(row.webhook_enabled, 0) === 1,
+      hasWebhookSecret: Boolean(asOptionalString(row.webhook_secret_encrypted)),
       inputs: parseJson(row.inputs_json, []),
       tools: parseJson(row.tools_json, []),
       blueprint: parseJson(row.blueprint_json, []),
@@ -1530,16 +1648,26 @@ export class ClonerDatabase {
   }
 
   public getAgent(id: string): AgentSpec | null {
-    const row = this.db.prepare('SELECT * FROM agents WHERE id = ?').get(id) as
-      | Record<string, unknown>
-      | undefined;
+    const row = this.db
+      .prepare(
+        `SELECT a.*, w.enabled AS webhook_enabled, w.secret_encrypted AS webhook_secret_encrypted
+         FROM agents a
+         LEFT JOIN agent_webhooks w ON a.id = w.agent_id
+         WHERE a.id = ?`
+      )
+      .get(id) as Record<string, unknown> | undefined;
     if (!row) return null;
     return this.mapAgentRow(row);
   }
 
   public listAgents(): AgentSpec[] {
     const rows = this.db
-      .prepare('SELECT * FROM agents ORDER BY updated_at DESC, created_at DESC')
+      .prepare(
+        `SELECT a.*, w.enabled AS webhook_enabled, w.secret_encrypted AS webhook_secret_encrypted
+         FROM agents a
+         LEFT JOIN agent_webhooks w ON a.id = w.agent_id
+         ORDER BY a.updated_at DESC, a.created_at DESC`
+      )
       .all() as Array<Record<string, unknown>>;
     return rows.map((row) => this.mapAgentRow(row));
   }
@@ -1766,6 +1894,13 @@ export class ClonerDatabase {
     return this.mapConnectorRow(row);
   }
 
+  public getConnectorDecryptedSecret(id: string): string | undefined {
+    const row = this.db.prepare('SELECT secret_value FROM connectors WHERE id = ?').get(id) as
+      | Record<string, unknown>
+      | undefined;
+    return decryptSecret(asOptionalString(row?.secret_value));
+  }
+
   public createConnector(
     payload: CreateConnectorPayload & {
       id?: string;
@@ -1801,6 +1936,10 @@ export class ClonerDatabase {
           ? 'sandbox_live'
           : 'connected');
 
+    const encryptedSecret = payload.secretValue?.trim()
+      ? encryptSecret(payload.secretValue.trim())
+      : null;
+
     this.db
       .prepare(
         `INSERT INTO connectors (
@@ -1827,7 +1966,7 @@ export class ClonerDatabase {
         Math.max(1, Math.round(payload.rateLimitPerHour ?? 120)),
         enabled ? 1 : 0,
         defaultStatus,
-        payload.secretValue?.trim() || null,
+        encryptedSecret,
         payload.lastTestedAt ?? null,
         payload.lastTestMessage ?? null,
         JSON.stringify(payload.config ?? {}),
@@ -1881,10 +2020,15 @@ export class ClonerDatabase {
             ? 'sandbox_live'
             : 'connected'
           : asString(existing.status, 'connected'));
+    const existingSecretRaw = asOptionalString(existing.secret_value);
     const nextSecretValue =
       payload.secretValue !== undefined
-        ? payload.secretValue.trim() || null
-        : (asOptionalString(existing.secret_value) ?? null);
+        ? payload.secretValue.trim()
+          ? encryptSecret(payload.secretValue.trim())
+          : null
+        : existingSecretRaw
+          ? encryptSecret(existingSecretRaw)
+          : null;
     const nextLastTestedAt =
       payload.lastTestedAt !== undefined
         ? payload.lastTestedAt
@@ -2504,5 +2648,507 @@ export class ClonerDatabase {
       lastUpdatedAt: nowIso(),
     };
   }
+
+  // ==================== USERS & AUTH ====================
+
+  private mapUserRow(row: Record<string, unknown>): AuthUser {
+    return {
+      id: asString(row.id),
+      email: asString(row.email),
+      name: asString(row.name),
+      role: asString(row.role, 'maker') as UserRole,
+      title: asString(row.title, ''),
+      department: asString(row.department, ''),
+      active: asNumber(row.active, 1) === 1,
+      createdAt: asString(row.created_at),
+      lastLoginAt: asOptionalString(row.last_login_at),
+    };
+  }
+
+  public countUsers(): number {
+    const row = this.db.prepare('SELECT COUNT(*) AS count FROM users').get() as
+      | Record<string, unknown>
+      | undefined;
+    return asNumber(row?.count, 0);
+  }
+
+  public listUsers(): AuthUser[] {
+    const rows = this.db
+      .prepare('SELECT * FROM users ORDER BY created_at ASC, name ASC')
+      .all() as Array<Record<string, unknown>>;
+    return rows.map((row) => this.mapUserRow(row));
+  }
+
+  public getUserById(id: string): (AuthUser & { passwordHash: string }) | null {
+    const row = this.db.prepare('SELECT * FROM users WHERE id = ?').get(id) as
+      | Record<string, unknown>
+      | undefined;
+    if (!row) return null;
+    return {
+      ...this.mapUserRow(row),
+      passwordHash: asString(row.password_hash),
+    };
+  }
+
+  public getUserByEmail(email: string): (AuthUser & { passwordHash: string }) | null {
+    const row = this.db
+      .prepare('SELECT * FROM users WHERE LOWER(email) = LOWER(?)')
+      .get(email.trim()) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    return {
+      ...this.mapUserRow(row),
+      passwordHash: asString(row.password_hash),
+    };
+  }
+
+  public getUserByRole(role: UserRole): AuthUser | null {
+    const row = this.db
+      .prepare('SELECT * FROM users WHERE role = ? AND active = 1 ORDER BY created_at ASC LIMIT 1')
+      .get(role) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    return this.mapUserRow(row);
+  }
+
+  public createUser(input: {
+    id?: string;
+    email: string;
+    name: string;
+    passwordHash: string;
+    role: UserRole;
+    title?: string;
+    department?: string;
+    active?: boolean;
+  }): AuthUser {
+    const id = input.id ?? createId('usr');
+    const createdAt = nowIso();
+    this.db
+      .prepare(
+        `INSERT INTO users (
+          id, email, name, password_hash, role, title, department, active, created_at, last_login_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`
+      )
+      .run(
+        id,
+        input.email.trim().toLowerCase(),
+        input.name.trim(),
+        input.passwordHash,
+        input.role,
+        input.title?.trim() ?? '',
+        input.department?.trim() ?? '',
+        input.active === false ? 0 : 1,
+        createdAt
+      );
+    return this.mapUserRow(
+      this.db.prepare('SELECT * FROM users WHERE id = ?').get(id) as Record<string, unknown>
+    );
+  }
+
+  public updateUserLastLogin(id: string): AuthUser | null {
+    const ts = nowIso();
+    this.db.prepare('UPDATE users SET last_login_at = ? WHERE id = ?').run(ts, id);
+    const row = this.db.prepare('SELECT * FROM users WHERE id = ?').get(id) as
+      | Record<string, unknown>
+      | undefined;
+    return row ? this.mapUserRow(row) : null;
+  }
+
+  // ==================== AGENT KNOWLEDGE BASE (RAG) ====================
+
+  private mapKnowledgeRow(row: Record<string, unknown>): AgentKnowledgeDoc {
+    return {
+      id: asString(row.id),
+      agentId: asString(row.agent_id),
+      title: asString(row.title),
+      sourceType: asString(row.source_type, 'sop') as AgentKnowledgeDoc['sourceType'],
+      content: asString(row.content),
+      chunkCount: asNumber(row.chunk_count, 1),
+      sizeBytes: asNumber(row.size_bytes, 0),
+      createdBy: asString(row.created_by, 'System'),
+      createdAt: asString(row.created_at),
+    };
+  }
+
+  public listKnowledgeDocs(agentId: string): AgentKnowledgeDoc[] {
+    const rows = this.db
+      .prepare('SELECT * FROM agent_knowledge_docs WHERE agent_id = ? ORDER BY created_at DESC')
+      .all(agentId) as Array<Record<string, unknown>>;
+    return rows.map((row) => this.mapKnowledgeRow(row));
+  }
+
+  public addKnowledgeDoc(input: {
+    id?: string;
+    agentId: string;
+    title: string;
+    sourceType: AgentKnowledgeDoc['sourceType'];
+    content: string;
+    chunkCount: number;
+    createdBy: string;
+  }): AgentKnowledgeDoc {
+    const id = input.id ?? createId('kdoc');
+    const createdAt = nowIso();
+    const content = input.content.trim();
+    const sizeBytes = Buffer.byteLength(content, 'utf8');
+    this.db
+      .prepare(
+        `INSERT INTO agent_knowledge_docs (
+          id, agent_id, title, source_type, content, chunk_count, size_bytes, created_by, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        id,
+        input.agentId,
+        input.title.trim(),
+        input.sourceType,
+        content,
+        Math.max(1, Math.round(input.chunkCount)),
+        sizeBytes,
+        input.createdBy,
+        createdAt
+      );
+    const row = this.db.prepare('SELECT * FROM agent_knowledge_docs WHERE id = ?').get(id) as Record<
+      string,
+      unknown
+    >;
+    return this.mapKnowledgeRow(row);
+  }
+
+  public deleteKnowledgeDoc(agentId: string, docId: string): boolean {
+    const existing = this.db
+      .prepare('SELECT id FROM agent_knowledge_docs WHERE id = ? AND agent_id = ?')
+      .get(docId, agentId);
+    if (!existing) return false;
+    this.db
+      .prepare('DELETE FROM agent_knowledge_docs WHERE id = ? AND agent_id = ?')
+      .run(docId, agentId);
+    return true;
+  }
+
+  // ==================== AGENT LONG-TERM MEMORY ====================
+
+  private mapMemoryRow(row: Record<string, unknown>): AgentMemoryItem {
+    return {
+      id: asString(row.id),
+      agentId: asString(row.agent_id),
+      key: asString(row.mem_key),
+      value: asString(row.mem_value),
+      kind: asString(row.kind, 'fact') as AgentMemoryItem['kind'],
+      updatedBy: asString(row.updated_by, 'System'),
+      updatedAt: asString(row.updated_at),
+    };
+  }
+
+  public listAgentMemories(agentId: string): AgentMemoryItem[] {
+    const rows = this.db
+      .prepare('SELECT * FROM agent_memories WHERE agent_id = ? ORDER BY updated_at DESC')
+      .all(agentId) as Array<Record<string, unknown>>;
+    return rows.map((row) => this.mapMemoryRow(row));
+  }
+
+  public upsertAgentMemory(input: {
+    agentId: string;
+    key: string;
+    value: string;
+    kind: AgentMemoryItem['kind'];
+    updatedBy: string;
+  }): AgentMemoryItem {
+    const key = input.key.trim();
+    const value = input.value.trim();
+    const updatedAt = nowIso();
+    const existing = this.db
+      .prepare('SELECT id FROM agent_memories WHERE agent_id = ? AND mem_key = ?')
+      .get(input.agentId, key) as Record<string, unknown> | undefined;
+
+    if (existing) {
+      const id = asString(existing.id);
+      this.db
+        .prepare(
+          `UPDATE agent_memories
+           SET mem_value = ?, kind = ?, updated_by = ?, updated_at = ?
+           WHERE id = ?`
+        )
+        .run(value, input.kind, input.updatedBy, updatedAt, id);
+      const row = this.db.prepare('SELECT * FROM agent_memories WHERE id = ?').get(id) as Record<
+        string,
+        unknown
+      >;
+      return this.mapMemoryRow(row);
+    }
+
+    const id = createId('mem');
+    this.db
+      .prepare(
+        `INSERT INTO agent_memories (id, agent_id, mem_key, mem_value, kind, updated_by, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(id, input.agentId, key, value, input.kind, input.updatedBy, updatedAt);
+    const row = this.db.prepare('SELECT * FROM agent_memories WHERE id = ?').get(id) as Record<
+      string,
+      unknown
+    >;
+    return this.mapMemoryRow(row);
+  }
+
+  public deleteAgentMemory(agentId: string, memoryId: string): boolean {
+    const existing = this.db
+      .prepare('SELECT id FROM agent_memories WHERE id = ? AND agent_id = ?')
+      .get(memoryId, agentId);
+    if (!existing) return false;
+    this.db
+      .prepare('DELETE FROM agent_memories WHERE id = ? AND agent_id = ?')
+      .run(memoryId, agentId);
+    return true;
+  }
+
+  // ==================== AGENT CONVERSATIONAL CHAT ====================
+
+  private mapChatMessageRow(row: Record<string, unknown>): AgentChatMessage {
+    return {
+      id: asString(row.id),
+      agentId: asString(row.agent_id),
+      role: (asString(row.role, 'user') as 'user' | 'assistant') || 'user',
+      content: asString(row.content),
+      citations: row.citations_json
+        ? parseJson<AgentChatCitation[] | undefined>(row.citations_json, undefined)
+        : undefined,
+      triggeredRunId: asOptionalString(row.triggered_run_id),
+      memoryUpdates: row.memory_updates_json
+        ? parseJson<string[] | undefined>(row.memory_updates_json, undefined)
+        : undefined,
+      createdAt: asString(row.created_at),
+    };
+  }
+
+  public listChatMessages(agentId: string): AgentChatMessage[] {
+    const rows = this.db
+      .prepare('SELECT * FROM agent_chat_messages WHERE agent_id = ? ORDER BY created_at ASC, rowid ASC')
+      .all(agentId) as Array<Record<string, unknown>>;
+    return rows.map((row) => this.mapChatMessageRow(row));
+  }
+
+  public addChatMessage(input: {
+    agentId: string;
+    role: 'user' | 'assistant';
+    content: string;
+    citations?: AgentChatCitation[];
+    triggeredRunId?: string;
+    memoryUpdates?: string[];
+  }): AgentChatMessage {
+    const id = createId('msg');
+    const createdAt = nowIso();
+    this.db
+      .prepare(
+        `INSERT INTO agent_chat_messages (
+          id, agent_id, role, content, citations_json, triggered_run_id, memory_updates_json, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        id,
+        input.agentId,
+        input.role,
+        input.content,
+        input.citations && input.citations.length > 0 ? JSON.stringify(input.citations) : null,
+        input.triggeredRunId ?? null,
+        input.memoryUpdates && input.memoryUpdates.length > 0
+          ? JSON.stringify(input.memoryUpdates)
+          : null,
+        createdAt
+      );
+    const row = this.db.prepare('SELECT * FROM agent_chat_messages WHERE id = ?').get(id) as Record<
+      string,
+      unknown
+    >;
+    return this.mapChatMessageRow(row);
+  }
+
+  public clearChatHistory(agentId: string): void {
+    this.db.prepare('DELETE FROM agent_chat_messages WHERE agent_id = ?').run(agentId);
+  }
+
+  // ==================== AGENT SIGNED WEBHOOKS ====================
+
+  public getWebhookConfig(agentId: string): WebhookConfigInfo {
+    const row = this.db
+      .prepare('SELECT * FROM agent_webhooks WHERE agent_id = ?')
+      .get(agentId) as Record<string, unknown> | undefined;
+
+    if (!row) {
+      return {
+        agentId,
+        enabled: false,
+        webhookPath: `/api/webhooks/${agentId}`,
+        hasSecret: false,
+        triggerCount: 0,
+      };
+    }
+
+    return {
+      agentId,
+      enabled: asNumber(row.enabled, 0) === 1,
+      webhookPath: `/api/webhooks/${agentId}`,
+      hasSecret: Boolean(asOptionalString(row.secret_encrypted)),
+      secretPreview: asOptionalString(row.secret_preview),
+      lastTriggeredAt: asOptionalString(row.last_triggered_at),
+      triggerCount: asNumber(row.trigger_count, 0),
+    };
+  }
+
+  public getWebhookSecretDecrypted(agentId: string): string | undefined {
+    const row = this.db
+      .prepare('SELECT secret_encrypted FROM agent_webhooks WHERE agent_id = ?')
+      .get(agentId) as Record<string, unknown> | undefined;
+    return decryptSecret(asOptionalString(row?.secret_encrypted));
+  }
+
+  public upsertWebhookConfig(
+    agentId: string,
+    patch: { enabled?: boolean; plainSecret?: string }
+  ): WebhookConfigInfo {
+    const existing = this.db
+      .prepare('SELECT * FROM agent_webhooks WHERE agent_id = ?')
+      .get(agentId) as Record<string, unknown> | undefined;
+
+    const ts = nowIso();
+    const nextEnabled =
+      patch.enabled !== undefined
+        ? patch.enabled
+          ? 1
+          : 0
+        : existing
+          ? asNumber(existing.enabled, 0)
+          : 0;
+    const nextEncrypted =
+      patch.plainSecret !== undefined
+        ? encryptSecret(patch.plainSecret)
+        : (asOptionalString(existing?.secret_encrypted) ?? null);
+    const nextPreview =
+      patch.plainSecret !== undefined
+        ? formatSecretPreview(patch.plainSecret)
+        : (asOptionalString(existing?.secret_preview) ?? null);
+
+    if (existing) {
+      this.db
+        .prepare(
+          `UPDATE agent_webhooks
+           SET enabled = ?, secret_encrypted = ?, secret_preview = ?, updated_at = ?
+           WHERE agent_id = ?`
+        )
+        .run(nextEnabled, nextEncrypted, nextPreview, ts, agentId);
+    } else {
+      this.db
+        .prepare(
+          `INSERT INTO agent_webhooks (
+            agent_id, enabled, secret_encrypted, secret_preview, last_triggered_at, trigger_count, updated_at
+          ) VALUES (?, ?, ?, ?, NULL, 0, ?)`
+        )
+        .run(agentId, nextEnabled, nextEncrypted, nextPreview, ts);
+    }
+
+    return this.getWebhookConfig(agentId);
+  }
+
+  public recordWebhookTrigger(agentId: string): WebhookConfigInfo {
+    const ts = nowIso();
+    this.db
+      .prepare(
+        `UPDATE agent_webhooks
+         SET last_triggered_at = ?, trigger_count = trigger_count + 1, updated_at = ?
+         WHERE agent_id = ?`
+      )
+      .run(ts, ts, agentId);
+    return this.getWebhookConfig(agentId);
+  }
+
+  // ==================== DESKTOP / VDI WORKER JOB QUEUE ====================
+
+  private mapWorkerJobRow(row: Record<string, unknown>): DesktopWorkerJob {
+    return {
+      id: asString(row.id),
+      agentId: asString(row.agent_id),
+      runId: asString(row.run_id),
+      stepId: asString(row.step_id),
+      platform: asString(row.platform, 'desktop') as PlatformType,
+      targetApp: asString(row.target_app),
+      actionScript: asString(row.action_script),
+      status: asString(row.status, 'queued') as DesktopWorkerJob['status'],
+      workerId: asOptionalString(row.worker_id),
+      output: asOptionalString(row.output),
+      createdAt: asString(row.created_at),
+      completedAt: asOptionalString(row.completed_at),
+    };
+  }
+
+  public listWorkerJobs(status?: DesktopWorkerJob['status']): DesktopWorkerJob[] {
+    const rows = status
+      ? (this.db
+          .prepare('SELECT * FROM desktop_worker_jobs WHERE status = ? ORDER BY created_at DESC LIMIT 100')
+          .all(status) as Array<Record<string, unknown>>)
+      : (this.db
+          .prepare('SELECT * FROM desktop_worker_jobs ORDER BY created_at DESC LIMIT 100')
+          .all() as Array<Record<string, unknown>>);
+    return rows.map((row) => this.mapWorkerJobRow(row));
+  }
+
+  public getWorkerJob(id: string): DesktopWorkerJob | null {
+    const row = this.db.prepare('SELECT * FROM desktop_worker_jobs WHERE id = ?').get(id) as
+      | Record<string, unknown>
+      | undefined;
+    return row ? this.mapWorkerJobRow(row) : null;
+  }
+
+  public createWorkerJob(input: {
+    agentId: string;
+    runId: string;
+    stepId: string;
+    platform: PlatformType;
+    targetApp: string;
+    actionScript: string;
+  }): DesktopWorkerJob {
+    const id = createId('wjob');
+    const createdAt = nowIso();
+    this.db
+      .prepare(
+        `INSERT INTO desktop_worker_jobs (
+          id, agent_id, run_id, step_id, platform, target_app, action_script, status, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?)`
+      )
+      .run(
+        id,
+        input.agentId,
+        input.runId,
+        input.stepId,
+        input.platform,
+        input.targetApp,
+        input.actionScript,
+        createdAt
+      );
+    return this.getWorkerJob(id)!;
+  }
+
+  public claimWorkerJob(id: string, workerId: string): DesktopWorkerJob | null {
+    const existing = this.getWorkerJob(id);
+    if (!existing) return null;
+    this.db
+      .prepare("UPDATE desktop_worker_jobs SET status = 'claimed', worker_id = ? WHERE id = ?")
+      .run(workerId.trim(), id);
+    return this.getWorkerJob(id);
+  }
+
+  public completeWorkerJob(
+    id: string,
+    input: { status: 'completed' | 'failed'; output?: string; workerId?: string }
+  ): DesktopWorkerJob | null {
+    const existing = this.getWorkerJob(id);
+    if (!existing) return null;
+    const completedAt = nowIso();
+    this.db
+      .prepare(
+        `UPDATE desktop_worker_jobs
+         SET status = ?, output = ?, worker_id = COALESCE(?, worker_id), completed_at = ?
+         WHERE id = ?`
+      )
+      .run(input.status, input.output ?? null, input.workerId?.trim() ?? null, completedAt, id);
+    return this.getWorkerJob(id);
+  }
 }
+
 

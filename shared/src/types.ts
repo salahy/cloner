@@ -139,7 +139,12 @@ export type AgentCapability =
   | 'mobile.action'
   | 'llm.reason'
   | 'notify.user'
-  | 'schedule.cron';
+  | 'schedule.cron'
+  | 'mcp.call'
+  | 'agent.delegate'
+  | 'knowledge.search'
+  | 'memory.ops'
+  | 'code.transform';
 
 export interface DetectedApp {
   name: string;
@@ -254,6 +259,16 @@ export interface AgentEdgeCaseRule {
 
 export type AgentLifecycleStage = 'draft' | 'staging' | 'production';
 
+export type AgentArchetype =
+  | 'workflow_ops'
+  | 'autonomous_react'
+  | 'conversational_rag'
+  | 'browser_web'
+  | 'desktop_rpa'
+  | 'data_analyst'
+  | 'mcp_specialist'
+  | 'multi_agent_supervisor';
+
 export interface AgentSpec {
   id: string;
   sessionId: string;
@@ -261,6 +276,7 @@ export interface AgentSpec {
   codename: string;
   tagline: string;
   description: string;
+  archetype?: AgentArchetype;
   avatarColor: string;
   avatarInitials: string;
   version: number;
@@ -276,6 +292,8 @@ export interface AgentSpec {
   };
   systemPrompt: string;
   trigger: AgentTrigger;
+  webhookEnabled?: boolean;
+  hasWebhookSecret?: boolean;
   inputs: DetectedVariable[];
   tools: AgentToolBinding[];
   blueprint: AgentBlueprintStep[];
@@ -298,7 +316,7 @@ export type RunStepStatus =
 
 export interface RunArtifact {
   label: string;
-  type: 'email_preview' | 'json' | 'text' | 'script' | 'http_response';
+  type: 'email_preview' | 'json' | 'text' | 'script' | 'http_response' | 'screenshot' | 'table';
   content: string;
 }
 
@@ -660,3 +678,168 @@ export interface ExportBundle {
   mimeType: string;
   content: string;
 }
+
+// ============================================================================
+// Echoform v3: Production Auth, MCP, RAG Knowledge, Memory, Chat & Triggers
+// ============================================================================
+
+export interface AuthUser {
+  id: string;
+  email: string;
+  name: string;
+  role: UserRole;
+  title: string;
+  department: string;
+  active: boolean;
+  createdAt: string;
+  lastLoginAt?: string;
+}
+
+export interface AuthSessionState {
+  authenticated: boolean;
+  authMode: 'demo_hybrid' | 'enforced';
+  encryptionAtRest: boolean;
+  user: AuthUser;
+}
+
+export interface CreateUserPayload {
+  email: string;
+  name: string;
+  password: string;
+  role: UserRole;
+  title?: string;
+  department?: string;
+}
+
+export interface AgentKnowledgeDoc {
+  id: string;
+  agentId: string;
+  title: string;
+  sourceType: 'sop' | 'policy' | 'csv' | 'markdown' | 'notes';
+  content: string;
+  chunkCount: number;
+  sizeBytes: number;
+  createdBy: string;
+  createdAt: string;
+}
+
+export interface AgentMemoryItem {
+  id: string;
+  agentId: string;
+  key: string;
+  value: string;
+  kind: 'fact' | 'preference' | 'episodic' | 'rule';
+  updatedBy: string;
+  updatedAt: string;
+}
+
+export interface AgentChatCitation {
+  docId: string;
+  docTitle: string;
+  excerpt: string;
+  score: number;
+}
+
+export interface AgentChatMessage {
+  id: string;
+  agentId: string;
+  role: 'user' | 'assistant';
+  content: string;
+  citations?: AgentChatCitation[];
+  triggeredRunId?: string;
+  memoryUpdates?: string[];
+  createdAt: string;
+}
+
+export interface McpToolDescriptor {
+  name: string;
+  description: string;
+  inputSchema?: Record<string, unknown>;
+}
+
+export interface McpDiscoveryResult {
+  connectorId: string;
+  connectorName: string;
+  endpointUrl: string;
+  protocolVersion: string;
+  serverName: string;
+  tools: McpToolDescriptor[];
+  latencyMs: number;
+  discoveredAt: string;
+}
+
+export interface McpToolCallResult {
+  ok: boolean;
+  toolName: string;
+  latencyMs: number;
+  output: unknown;
+  error?: string;
+}
+
+export interface WebhookConfigInfo {
+  agentId: string;
+  enabled: boolean;
+  webhookPath: string;
+  hasSecret: boolean;
+  secretPreview?: string;
+  lastTriggeredAt?: string;
+  triggerCount: number;
+}
+
+export interface SchedulerStatus {
+  running: boolean;
+  tickIntervalMs: number;
+  lastTickAt?: string;
+  scheduledAgents: Array<{
+    agentId: string;
+    agentName: string;
+    cronExpression: string;
+    enabled: boolean;
+    lastFiredAt?: string;
+  }>;
+}
+
+export interface DesktopWorkerJob {
+  id: string;
+  agentId: string;
+  runId: string;
+  stepId: string;
+  platform: PlatformType;
+  targetApp: string;
+  actionScript: string;
+  status: 'queued' | 'claimed' | 'completed' | 'failed';
+  workerId?: string;
+  output?: string;
+  createdAt: string;
+  completedAt?: string;
+}
+
+export interface AgentArchetypeTemplate {
+  id: string;
+  archetype: AgentArchetype;
+  name: string;
+  tagline: string;
+  description: string;
+  platform: PlatformType;
+  capabilities: AgentCapability[];
+  sampleTrigger: string;
+  highlights: string[];
+}
+
+export interface ReadinessCheckItem {
+  id: string;
+  category: 'security' | 'runtime' | 'governance' | 'observability';
+  label: string;
+  status: 'pass' | 'warn' | 'fail';
+  detail: string;
+}
+
+export interface ProductionReadinessReport {
+  scorePercent: number;
+  environment: string;
+  encryptionAlgorithm: string;
+  authMode: 'demo_hybrid' | 'enforced';
+  checks: ReadinessCheckItem[];
+  generatedAt: string;
+}
+

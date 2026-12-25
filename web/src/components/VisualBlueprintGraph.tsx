@@ -8,13 +8,18 @@ import type {
 } from '@cloner/shared';
 import {
   Bell,
+  BookOpen,
   Clock,
+  Code2,
   Cpu,
+  Database,
   FileCode,
   GitBranch,
   Globe,
   Mail,
+  Network,
   PlayCircle,
+  Plug,
   Send,
   ShieldAlert,
   ShieldCheck,
@@ -103,6 +108,33 @@ function getCapabilityIcon(capability: AgentCapability) {
       return Bell;
     case 'schedule.cron':
       return Clock;
+    case 'mcp.call':
+      return Plug;
+    case 'agent.delegate':
+      return Network;
+    case 'knowledge.search':
+      return BookOpen;
+    case 'memory.ops':
+      return Database;
+    case 'code.transform':
+      return Code2;
+  }
+}
+
+function formatCapabilityLabel(capability: AgentCapability): string {
+  switch (capability) {
+    case 'mcp.call':
+      return 'MCP Tool';
+    case 'agent.delegate':
+      return 'Sub-Agent';
+    case 'knowledge.search':
+      return 'RAG Search';
+    case 'memory.ops':
+      return 'Memory';
+    case 'code.transform':
+      return 'Code / Data';
+    default:
+      return capability;
   }
 }
 
@@ -318,9 +350,9 @@ export function VisualBlueprintGraph({
                       </div>
 
                       <div className="bp-node-badges">
-                        <span className="bp-cap-pill">
+                        <span className="bp-cap-pill" title={step.capability}>
                           <CapIcon size={11} strokeWidth={2} />
-                          <span>{step.capability}</span>
+                          <span>{formatCapabilityLabel(step.capability)}</span>
                         </span>
                       </div>
                     </div>

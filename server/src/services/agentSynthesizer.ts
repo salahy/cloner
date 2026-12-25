@@ -523,6 +523,36 @@ function buildToolBindings(
       configSchema: { cronExpression: 'string', timezone: 'string' },
       requiresApproval: false,
     },
+    'mcp.call': {
+      name: 'Model Context Protocol (MCP) Tool Runner',
+      description: 'Discovers and invokes JSON-RPC 2.0 tools exposed by connected MCP servers.',
+      configSchema: { endpointUrl: 'url', toolName: 'string' },
+      requiresApproval: false,
+    },
+    'agent.delegate': {
+      name: 'Multi-Agent Supervisor Delegation Engine',
+      description: 'Delegates bounded sub-tasks to specialist Echoform worker agents with cycle protection.',
+      configSchema: { targetAgentId: 'string', maxDepth: 'number' },
+      requiresApproval: false,
+    },
+    'knowledge.search': {
+      name: 'RAG Knowledge Base Retriever',
+      description: 'Performs BM25 chunked retrieval over indexed SOPs, policies, and institutional docs.',
+      configSchema: { topK: 'number', sourceFilter: 'string' },
+      requiresApproval: false,
+    },
+    'memory.ops': {
+      name: 'Long-Term Persistent Agent Memory',
+      description: 'Reads and persists structured operational rules, preferences, and episodic facts across runs.',
+      configSchema: { operation: 'read|write|read_all', kind: 'fact|preference|episodic|rule' },
+      requiresApproval: false,
+    },
+    'code.transform': {
+      name: 'Sandboxed JavaScript Transform (node:vm)',
+      description: 'Executes isolated deterministic data transforms and aggregations inside a 500ms VM sandbox.',
+      configSchema: { timeoutMs: 'number', runtime: 'node:vm' },
+      requiresApproval: false,
+    },
   };
 
   const smtpReady = Boolean(settings.smtpHost && settings.smtpUser && settings.smtpPass);
@@ -811,6 +841,7 @@ Tone: ${persona.tone}. ${persona.communicationStyle}`;
     codename,
     tagline,
     description,
+    archetype: 'workflow_ops',
     avatarColor,
     avatarInitials,
     version: 1,

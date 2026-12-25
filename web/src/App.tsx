@@ -21,6 +21,7 @@ import type {
   ActiveOperator,
   AgentSpec,
   AppMode,
+  AuthUser,
   DemoPresetInfo,
   EnterpriseConnector,
   GovernancePolicy,
@@ -47,7 +48,7 @@ import { PipelineHeader } from './components/PipelineHeader';
 import { CaptureStudio } from './components/CaptureStudio';
 import { UnderstandingView } from './components/UnderstandingView';
 import { InterviewView } from './components/InterviewView';
-import { AgentForgeView } from './components/AgentForgeView';
+import { AgentForgeView, type DossierTab } from './components/AgentForgeView';
 import { SessionsLibrary } from './components/SessionsLibrary';
 import { AgentsRoster } from './components/AgentsRoster';
 import { SettingsView } from './components/SettingsView';
@@ -56,6 +57,7 @@ import { GovernanceSecurityView } from './components/GovernanceSecurityView';
 import { ApprovalQueueView } from './components/ApprovalQueueView';
 import { LiveSystemsMonitor } from './components/LiveSystemsMonitor';
 import { AuditTrailView } from './components/AuditTrailView';
+import { UniversalAgentCreatorModal } from './components/UniversalAgentCreatorModal';
 
 export interface ClonerDesktopSource {
   id: string;
@@ -152,9 +154,7 @@ export function App() {
   );
   const [activeAgent, setActiveAgent] = useState<AgentSpec | null>(null);
   const [inspectingAgent, setInspectingAgent] = useState(false);
-  const [agentInitialTab, setAgentInitialTab] = useState<
-    'overview' | 'prompt' | 'console' | 'export'
-  >('overview');
+  const [agentInitialTab, setAgentInitialTab] = useState<DossierTab>('overview');
 
   // Enterprise & Workspace State
   const [activeOperator, setActiveOperatorState] = useState<ActiveOperator>(() =>
@@ -176,6 +176,7 @@ export function App() {
   // Workforce Handoff Intake interactive states
   const [forgingSessionId, setForgingSessionId] = useState<string | null>(null);
   const [launchingScenario, setLaunchingScenario] = useState(false);
+  const [showIntakeCreatorModal, setShowIntakeCreatorModal] = useState(false);
 
   const [desktopMiniMode, setDesktopMiniMode] = useState(false);
   const [toast, setToast] = useState<ToastState | null>(null);
@@ -389,12 +390,28 @@ export function App() {
     (operator: ActiveOperator) => {
       setActiveOperator(operator);
       setActiveOperatorState(operator);
+      void api.demoSwitchUser(operator.role).catch(() => {
+        // Silent fallback when authMode === 'enforced'
+      });
       showToast(
         `Active operator switched to ${operator.name} (${operator.role.toUpperCase()}).`
       );
     },
     [showToast]
   );
+
+  const handleAuthenticatedOperator = useCallback((user: AuthUser) => {
+    const nextOp: ActiveOperator = {
+      id: user.id,
+      name: user.name,
+      email: user.email,
+      role: user.role,
+      title: user.title,
+      department: user.department,
+    };
+    setActiveOperator(nextOp);
+    setActiveOperatorState(nextOp);
+  }, []);
 
   const handleSwitchToChecker = useCallback(() => {
     const checker =
@@ -546,6 +563,20 @@ export function App() {
     setAgents((prev) => prev.map((a) => (a.id === updated.id ? updated : a)));
   }, []);
 
+  const handleUniversalAgentCreated = useCallback(
+    (agent: AgentSpec) => {
+      setAgents((prev) => [agent, ...prev.filter((a) => a.id !== agent.id)]);
+      setActiveAgent(agent);
+      setActiveSession(null);
+      setAgentInitialTab('overview');
+      setAppMode('workforce');
+      setActiveNav('agents');
+      setInspectingAgent(true);
+      void refreshEnterpriseState();
+    },
+    [refreshEnterpriseState]
+  );
+
   const handleOpenSession = useCallback(
     async (sessionId: string) => {
       try {
@@ -580,10 +611,7 @@ export function App() {
   );
 
   const handleOpenAgentById = useCallback(
-    async (
-      agentId: string,
-      tab: 'overview' | 'prompt' | 'console' | 'export' = 'overview'
-    ) => {
+    async (agentId: string, tab: DossierTab = 'overview') => {
       try {
         const agent = await api.getAgent(agentId);
         setActiveAgent(agent);
@@ -610,10 +638,7 @@ export function App() {
   );
 
   const handleInspectAgent = useCallback(
-    (
-      agent: AgentSpec,
-      tab: 'overview' | 'prompt' | 'console' | 'export' = 'overview'
-    ) => {
+    (agent: AgentSpec, tab: DossierTab = 'overview') => {
       setActiveAgent(agent);
       setAgentInitialTab(tab);
       setAppMode('workforce');
@@ -995,6 +1020,15 @@ export function App() {
                 </div>
                 <div className="stage-actions">
                   <button
+                    id="btn-intake-create-universal-agent"
+                    type="button"
+                    className="btn btn-sm btn-ready"
+                    onClick={() => setShowIntakeCreatorModal(true)}
+                  >
+                    <Sparkles size={14} />
+                    Create Any AI Agent Archetype (8 Types)
+                  </button>
+                  <button
                     id="btn-intake-open-capture"
                     type="button"
                     className="btn btn-sm"
@@ -1342,6 +1376,7 @@ export function App() {
                 agents={agents}
                 loading={loadingLists}
                 onInspectAgent={(agent) => handleInspectAgent(agent, 'overview')}
+                onAgentCreated={handleUniversalAgentCreated}
                 onDeleteAgent={handleDeleteAgent}
                 onNewCapture={handleNewCapture}
                 onToast={showToast}
@@ -1394,6 +1429,7 @@ export function App() {
               activeOperator={activeOperator}
               onSecurityConfigUpdated={setSecurityConfig}
               onPoliciesChanged={refreshEnterpriseState}
+              onAuthenticatedOperator={handleAuthenticatedOperator}
               onToast={showToast}
             />
           )}
@@ -1412,6 +1448,17 @@ export function App() {
           )}
         </main>
       </div>
+
+      <UniversalAgentCreatorModal
+        open={showIntakeCreatorModal}
+        agents={agents}
+        onClose={() => setShowIntakeCreatorModal(false)}
+        onAgentCreated={(agent) => {
+          setShowIntakeCreatorModal(false);
+          handleUniversalAgentCreated(agent);
+        }}
+        onToast={showToast}
+      />
 
       {toast && (
         <div

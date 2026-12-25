@@ -1,18 +1,30 @@
-import { useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import {
+  AlertTriangle,
+  CheckCircle2,
   KeyRound,
   Lock,
+  LogIn,
+  LogOut,
   Plus,
+  RefreshCw,
   Save,
+  ShieldAlert,
   ShieldCheck,
   ShieldEllipsis,
+  UserPlus,
   Users,
   X,
 } from 'lucide-react';
 import type {
   ActiveOperator,
+  AuthSessionState,
+  AuthUser,
   GovernancePolicy,
+  ProductionReadinessReport,
+  ReadinessCheckItem,
   SecurityGovernanceConfig,
+  UserRole,
 } from '@cloner/shared';
 import { api } from '../api/client';
 
@@ -23,6 +35,7 @@ export interface GovernanceSecurityViewProps {
   activeOperator: ActiveOperator;
   onSecurityConfigUpdated: (config: SecurityGovernanceConfig) => void;
   onPoliciesChanged: () => Promise<void> | void;
+  onAuthenticatedOperator?: (user: AuthUser) => void;
   onToast: (message: string, isError?: boolean) => void;
 }
 
@@ -67,6 +80,40 @@ const ENFORCEMENT_MODES: Array<{
   { value: 'audit_only', label: 'Log Warning (Audit Only)' },
 ];
 
+const USER_ROLES: Array<{ value: UserRole; label: string }> = [
+  { value: 'maker', label: 'Maker (Analyst)' },
+  { value: 'checker', label: 'Checker (VP Control)' },
+  { value: 'admin', label: 'Admin (InfoSec)' },
+  { value: 'auditor', label: 'Auditor (Compliance)' },
+];
+
+const DEMO_LOGIN_ACCOUNTS: Array<{
+  email: string;
+  role: string;
+  label: string;
+}> = [
+  {
+    email: 'maya.chen@meridianbank.internal',
+    role: 'MAKER',
+    label: 'Maya Chen',
+  },
+  {
+    email: 'david.alvarez@meridianbank.internal',
+    role: 'CHECKER',
+    label: 'David Alvarez',
+  },
+  {
+    email: 'nadia.khoury@meridianbank.internal',
+    role: 'ADMIN',
+    label: 'Nadia Khoury',
+  },
+  {
+    email: 'robert.patel@meridianbank.internal',
+    role: 'AUDITOR',
+    label: 'Robert Patel',
+  },
+];
+
 interface PolicyDraft {
   enabled: boolean;
   enforcement: GovernancePolicy['enforcement'];
@@ -90,6 +137,18 @@ function categoryLabel(category: GovernancePolicy['category']): string {
   }
 }
 
+function readinessCheckTagClass(status: ReadinessCheckItem['status']): string {
+  if (status === 'pass') return 'tag-ready';
+  if (status === 'warn') return 'tag-amber';
+  return 'tag-signal';
+}
+
+function readinessSummaryLabel(score: number): string {
+  if (score >= 85) return 'Enterprise Ready';
+  if (score >= 65) return 'Needs Attention';
+  return 'Action Required';
+}
+
 export function GovernanceSecurityView({
   securityConfig,
   policies,
@@ -97,6 +156,7 @@ export function GovernanceSecurityView({
   activeOperator,
   onSecurityConfigUpdated,
   onPoliciesChanged,
+  onAuthenticatedOperator,
   onToast,
 }: GovernanceSecurityViewProps) {
   const [secDraft, setSecDraft] = useState<Partial<SecurityGovernanceConfig>>(
@@ -110,6 +170,147 @@ export function GovernanceSecurityView({
     Record<string, PolicyDraft>
   >({});
   const [savingPolicyId, setSavingPolicyId] = useState<string | null>(null);
+
+  // Production Readiness Scorecard state
+  const [readiness, setReadiness] = useState<ProductionReadinessReport | null>(
+    null
+  );
+  const [loadingReadiness, setLoadingReadiness] = useState(true);
+
+  // Enterprise Users & Auth Session state
+  const [authSession, setAuthSession] = useState<AuthSessionState | null>(null);
+  const [users, setUsers] = useState<AuthUser[]>([]);
+  const [loadingUsers, setLoadingUsers] = useState(true);
+  const [showAddUserForm, setShowAddUserForm] = useState(false);
+  const [creatingUser, setCreatingUser] = useState(false);
+  const [newUserName, setNewUserName] = useState('');
+  const [newUserEmail, setNewUserEmail] = useState('');
+  const [newUserPassword, setNewUserPassword] = useState('');
+  const [newUserRole, setNewUserRole] = useState<UserRole>('checker');
+  const [newUserTitle, setNewUserTitle] = useState('');
+  const [newUserDept, setNewUserDept] = useState('');
+
+  // Real Email & Password Sign-In Modal state
+  const [showSignInModal, setShowSignInModal] = useState(false);
+  const [loginEmail, setLoginEmail] = useState(
+    'nadia.khoury@meridianbank.internal'
+  );
+  const [loginPassword, setLoginPassword] = useState('EchoformDemo2026!');
+  const [signingIn, setSigningIn] = useState(false);
+  const [signingOut, setSigningOut] = useState(false);
+
+  const refreshReadinessAndAuth = useCallback(async () => {
+    setLoadingReadiness(true);
+    setLoadingUsers(true);
+    const [readinessRes, authRes, usersRes] = await Promise.allSettled([
+      api.getReadinessReport(),
+      api.getAuthMe(),
+      api.listUsers(),
+    ]);
+    if (readinessRes.status === 'fulfilled') setReadiness(readinessRes.value);
+    if (authRes.status === 'fulfilled') setAuthSession(authRes.value);
+    if (usersRes.status === 'fulfilled') setUsers(usersRes.value);
+    setLoadingReadiness(false);
+    setLoadingUsers(false);
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    async function loadInitial() {
+      const [readinessRes, authRes, usersRes] = await Promise.allSettled([
+        api.getReadinessReport(),
+        api.getAuthMe(),
+        api.listUsers(),
+      ]);
+      if (cancelled) return;
+      if (readinessRes.status === 'fulfilled') setReadiness(readinessRes.value);
+      if (authRes.status === 'fulfilled') setAuthSession(authRes.value);
+      if (usersRes.status === 'fulfilled') setUsers(usersRes.value);
+      setLoadingReadiness(false);
+      setLoadingUsers(false);
+    }
+    void loadInitial();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  async function handleCreateUser() {
+    if (!newUserName.trim() || !newUserEmail.trim() || !newUserPassword.trim()) {
+      onToast('Name, email, and password are required.', true);
+      return;
+    }
+    setCreatingUser(true);
+    try {
+      const created = await api.createUser({
+        name: newUserName.trim(),
+        email: newUserEmail.trim(),
+        password: newUserPassword,
+        role: newUserRole,
+        title: newUserTitle.trim() || undefined,
+        department: newUserDept.trim() || undefined,
+      });
+      setUsers((prev) => [created, ...prev.filter((u) => u.id !== created.id)]);
+      setNewUserName('');
+      setNewUserEmail('');
+      setNewUserPassword('');
+      setNewUserTitle('');
+      setNewUserDept('');
+      setShowAddUserForm(false);
+      onToast(`Created enterprise user "${created.name}" (${created.role.toUpperCase()}).`);
+    } catch (err) {
+      onToast(
+        err instanceof Error ? err.message : 'Failed to create enterprise user',
+        true
+      );
+    } finally {
+      setCreatingUser(false);
+    }
+  }
+
+  async function handleSignIn() {
+    if (!loginEmail.trim() || !loginPassword) {
+      onToast('Email and password are required to sign in.', true);
+      return;
+    }
+    setSigningIn(true);
+    try {
+      const session = await api.login({
+        email: loginEmail.trim(),
+        password: loginPassword,
+      });
+      setAuthSession(session);
+      onAuthenticatedOperator?.(session.user);
+      setShowSignInModal(false);
+      void refreshReadinessAndAuth();
+      onToast(
+        `Signed in as ${session.user.name} (${session.user.role.toUpperCase()}) with signed HttpOnly session cookie.`
+      );
+    } catch (err) {
+      onToast(
+        err instanceof Error ? err.message : 'Invalid email or password',
+        true
+      );
+    } finally {
+      setSigningIn(false);
+    }
+  }
+
+  async function handleSignOut() {
+    setSigningOut(true);
+    try {
+      await api.logout();
+      await refreshReadinessAndAuth();
+      onToast('Signed out of cryptographically signed session.');
+    } catch (err) {
+      onToast(
+        err instanceof Error ? err.message : 'Failed to sign out',
+        true
+      );
+    } finally {
+      setSigningOut(false);
+    }
+  }
 
   const effectiveConfig: SecurityGovernanceConfig = {
     ssoProvider: secDraft.ssoProvider ?? securityConfig?.ssoProvider ?? 'entra_id',
@@ -306,6 +507,15 @@ export function GovernanceSecurityView({
             Operator: {activeOperator.name} ({activeOperator.role.toUpperCase()})
           </span>
           <button
+            id="btn-open-signin-modal"
+            type="button"
+            className="btn btn-sm"
+            onClick={() => setShowSignInModal(true)}
+          >
+            <LogIn size={14} />
+            Sign In
+          </button>
+          <button
             id="btn-save-security-config"
             type="button"
             className="btn btn-primary"
@@ -318,6 +528,124 @@ export function GovernanceSecurityView({
         </div>
       </div>
 
+      {/* SECTION 0: LIVE PRODUCTION READINESS SCORECARD */}
+      <section
+        className="readiness-scorecard"
+        aria-label="Production Readiness Scorecard"
+      >
+        <div className="readiness-scorecard-head">
+          <div className="readiness-score-block">
+            <span className="stage-eyebrow">
+              Echoform v3 · Live Production Readiness Audit
+            </span>
+            <div className="readiness-score-row">
+              <span
+                className={`readiness-score-num ${
+                  readiness
+                    ? readiness.scorePercent >= 85
+                      ? 'is-ready'
+                      : readiness.scorePercent >= 65
+                        ? 'is-amber'
+                        : 'is-signal'
+                    : ''
+                }`}
+              >
+                {readiness ? `${readiness.scorePercent}%` : '—'}
+              </span>
+              <span className="readiness-score-label">
+                {readiness
+                  ? readinessSummaryLabel(readiness.scorePercent)
+                  : 'Evaluating…'}
+              </span>
+            </div>
+          </div>
+
+          <div className="readiness-meta-pills">
+            {readiness && (
+              <>
+                <span className="tag tag-ready mono">
+                  <Lock size={11} />
+                  {readiness.encryptionAlgorithm}
+                </span>
+                <span
+                  className={`tag mono ${
+                    readiness.authMode === 'enforced'
+                      ? 'tag-ready'
+                      : 'tag-amber'
+                  }`}
+                >
+                  Auth: {readiness.authMode}
+                </span>
+                <span className="tag tag-slate mono">
+                  Env: {readiness.environment}
+                </span>
+              </>
+            )}
+            <button
+              id="btn-refresh-readiness"
+              type="button"
+              className="btn btn-sm btn-ghost"
+              disabled={loadingReadiness}
+              onClick={() => void refreshReadinessAndAuth()}
+            >
+              <RefreshCw size={13} />
+              Refresh
+            </button>
+          </div>
+        </div>
+
+        {/* Readiness Progress Meter */}
+        <div className="readiness-meter" role="progressbar" aria-valuenow={readiness?.scorePercent ?? 0} aria-valuemin={0} aria-valuemax={100}>
+          <div
+            className={`readiness-meter-fill ${
+              readiness
+                ? readiness.scorePercent >= 85
+                  ? 'is-ready'
+                  : readiness.scorePercent >= 65
+                    ? 'is-amber'
+                    : 'is-signal'
+                : ''
+            }`}
+            style={{ width: `${Math.min(100, Math.max(0, readiness?.scorePercent ?? 0))}%` }}
+          />
+        </div>
+
+        {loadingReadiness && !readiness ? (
+          <div className="empty-state" style={{ padding: '20px 12px' }}>
+            <span className="spinner" />
+            <p>Running live security, runtime, and governance checks…</p>
+          </div>
+        ) : readiness ? (
+          <div className="readiness-check-grid">
+            {readiness.checks.map((chk) => (
+              <div key={chk.id} className="readiness-check-row">
+                <div className="readiness-check-top">
+                  <div className="readiness-check-title-wrap">
+                    {chk.status === 'pass' ? (
+                      <CheckCircle2 size={14} color="var(--accent-ready)" />
+                    ) : chk.status === 'warn' ? (
+                      <AlertTriangle size={14} color="var(--accent-amber)" />
+                    ) : (
+                      <ShieldAlert size={14} color="var(--accent-signal)" />
+                    )}
+                    <span className="readiness-check-label">{chk.label}</span>
+                  </div>
+                  <div style={{ display: 'flex', gap: 5, alignItems: 'center' }}>
+                    <span className="tag mono">{chk.category}</span>
+                    <span
+                      className={`tag mono ${readinessCheckTagClass(chk.status)}`}
+                    >
+                      {chk.status.toUpperCase()}
+                    </span>
+                  </div>
+                </div>
+                <p className="readiness-check-detail">{chk.detail}</p>
+              </div>
+            ))}
+          </div>
+        ) : null}
+      </section>
+
       {loading && !securityConfig ? (
         <div className="panel">
           <div className="empty-state">
@@ -327,6 +655,258 @@ export function GovernanceSecurityView({
         </div>
       ) : (
         <div className="gov-layout">
+          {/* SECTION 0B: ENTERPRISE USERS & AUTHENTICATION */}
+          <section
+            className="panel"
+            aria-label="Enterprise Users and Authentication"
+          >
+            <div className="panel-header">
+              <div>
+                <h2 className="panel-title">
+                  <Users
+                    size={15}
+                    style={{ marginRight: 7, verticalAlign: -2 }}
+                  />
+                  Enterprise Users &amp; Authentication
+                </h2>
+                <p className="panel-subtitle">
+                  Manage local RBAC directory accounts, inspect signed HttpOnly
+                  session state, and test real email/password sign-in.
+                </p>
+              </div>
+
+              <div className="stage-actions">
+                {authSession && (
+                  <span
+                    className={`tag mono ${
+                      authSession.authenticated ? 'tag-ready' : 'tag-amber'
+                    }`}
+                  >
+                    <Lock size={11} />
+                    {authSession.authenticated
+                      ? `Signed In · ${authSession.user.email}`
+                      : `Session: ${authSession.authMode}`}
+                  </span>
+                )}
+                <button
+                  id="btn-section-signin"
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => setShowSignInModal(true)}
+                >
+                  <LogIn size={13} />
+                  Sign In with Email &amp; Password
+                </button>
+                {authSession?.authenticated && (
+                  <button
+                    id="btn-sign-out"
+                    type="button"
+                    className="btn btn-sm btn-ghost"
+                    disabled={signingOut}
+                    onClick={() => void handleSignOut()}
+                  >
+                    <LogOut size={13} />
+                    Sign Out
+                  </button>
+                )}
+                <button
+                  id="btn-toggle-create-user"
+                  type="button"
+                  className="btn btn-sm btn-primary"
+                  onClick={() => setShowAddUserForm((prev) => !prev)}
+                >
+                  <UserPlus size={13} />
+                  {showAddUserForm ? 'Close Form' : 'Add Enterprise User'}
+                </button>
+              </div>
+            </div>
+
+            <div
+              className="panel-body"
+              style={{ display: 'flex', flexDirection: 'column', gap: 16 }}
+            >
+              {showAddUserForm && (
+                <div className="km-form-box">
+                  <span className="field-label">
+                    Provision New Enterprise User (scrypt password hash)
+                  </span>
+                  <div className="gov-form-grid">
+                    <label className="field">
+                      <span className="field-label">Full Name *</span>
+                      <input
+                        id="new-user-name"
+                        type="text"
+                        className="input"
+                        placeholder="e.g., Elena Rostova"
+                        value={newUserName}
+                        onChange={(e) => setNewUserName(e.target.value)}
+                        disabled={creatingUser}
+                      />
+                    </label>
+                    <label className="field">
+                      <span className="field-label">Corporate Email *</span>
+                      <input
+                        id="new-user-email"
+                        type="email"
+                        className="input mono"
+                        placeholder="elena.rostova@meridianbank.internal"
+                        value={newUserEmail}
+                        onChange={(e) => setNewUserEmail(e.target.value)}
+                        disabled={creatingUser}
+                      />
+                    </label>
+                    <label className="field">
+                      <span className="field-label">Initial Password *</span>
+                      <input
+                        id="new-user-password"
+                        type="password"
+                        className="input mono"
+                        placeholder="Minimum 8 characters"
+                        value={newUserPassword}
+                        onChange={(e) => setNewUserPassword(e.target.value)}
+                        disabled={creatingUser}
+                      />
+                    </label>
+                    <label className="field">
+                      <span className="field-label">RBAC Role</span>
+                      <select
+                        id="new-user-role"
+                        className="select"
+                        value={newUserRole}
+                        onChange={(e) =>
+                          setNewUserRole(e.target.value as UserRole)
+                        }
+                        disabled={creatingUser}
+                      >
+                        {USER_ROLES.map((r) => (
+                          <option key={r.value} value={r.value}>
+                            {r.label}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    <label className="field">
+                      <span className="field-label">Title</span>
+                      <input
+                        id="new-user-title"
+                        type="text"
+                        className="input"
+                        placeholder="VP, Risk & Treasury Control"
+                        value={newUserTitle}
+                        onChange={(e) => setNewUserTitle(e.target.value)}
+                        disabled={creatingUser}
+                      />
+                    </label>
+                    <label className="field">
+                      <span className="field-label">Department</span>
+                      <input
+                        id="new-user-dept"
+                        type="text"
+                        className="input"
+                        placeholder="Global Operations Control"
+                        value={newUserDept}
+                        onChange={(e) => setNewUserDept(e.target.value)}
+                        disabled={creatingUser}
+                      />
+                    </label>
+                  </div>
+                  <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-ghost"
+                      disabled={creatingUser}
+                      onClick={() => setShowAddUserForm(false)}
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      id="btn-submit-new-user"
+                      type="button"
+                      className="btn btn-sm btn-primary"
+                      disabled={creatingUser}
+                      onClick={() => void handleCreateUser()}
+                    >
+                      {creatingUser ? (
+                        <span className="spinner" />
+                      ) : (
+                        <UserPlus size={13} />
+                      )}
+                      Create Enterprise User
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {loadingUsers && users.length === 0 ? (
+                <div className="empty-state" style={{ padding: '24px 12px' }}>
+                  <span className="spinner" />
+                  <p>Loading enterprise directory…</p>
+                </div>
+              ) : users.length === 0 ? (
+                <p className="panel-subtitle">
+                  No users returned from enterprise directory.
+                </p>
+              ) : (
+                <div className="live-table-wrap">
+                  <table className="user-table">
+                    <thead>
+                      <tr>
+                        <th>Operator</th>
+                        <th>Email</th>
+                        <th>RBAC Role</th>
+                        <th>Title &amp; Department</th>
+                        <th>Status</th>
+                        <th>Last Login</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {users.map((u) => (
+                        <tr key={u.id}>
+                          <td>
+                            <strong>{u.name}</strong>
+                          </td>
+                          <td className="mono">{u.email}</td>
+                          <td>
+                            <span className={`rail-role-pill role-${u.role}`}>
+                              {u.role}
+                            </span>
+                          </td>
+                          <td>
+                            <div>{u.title || '—'}</div>
+                            {u.department && (
+                              <span
+                                style={{
+                                  fontSize: '0.68rem',
+                                  color: 'var(--ink-muted)',
+                                }}
+                              >
+                                {u.department}
+                              </span>
+                            )}
+                          </td>
+                          <td>
+                            <span
+                              className={`tag ${
+                                u.active ? 'tag-ready' : 'tag-signal'
+                              }`}
+                            >
+                              {u.active ? 'Active' : 'Disabled'}
+                            </span>
+                          </td>
+                          <td className="mono" style={{ fontSize: '0.7rem' }}>
+                            {u.lastLoginAt
+                              ? new Date(u.lastLoginAt).toLocaleString()
+                              : 'Never'}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          </section>
+
           {/* SECTION 1: Identity (SSO), Vault & Enterprise Readiness */}
           <section className="panel" aria-label="Identity, Vault and Privacy">
             <div className="panel-header">
@@ -858,6 +1438,149 @@ export function GovernanceSecurityView({
               </div>
             </div>
           </section>
+        </div>
+      )}
+
+      {/* Real Enterprise Sign-In Modal */}
+      {showSignInModal && (
+        <div
+          id="signin-modal"
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Sign In with Email and Password"
+          onClick={() => {
+            if (!signingIn) setShowSignInModal(false);
+          }}
+        >
+          <div
+            className="modal-dialog"
+            style={{ maxWidth: 520 }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="modal-header">
+              <div>
+                <span className="stage-eyebrow">
+                  Echoform v3 · Signed HttpOnly Session Auth
+                </span>
+                <h2 className="panel-title" style={{ marginTop: 2 }}>
+                  Sign In with Email &amp; Password
+                </h2>
+                <p className="panel-subtitle">
+                  Authenticates against scrypt-hashed enterprise users and
+                  issues a cryptographically signed HttpOnly session cookie.
+                </p>
+              </div>
+              <button
+                type="button"
+                className="btn btn-sm btn-ghost"
+                aria-label="Close sign in modal"
+                disabled={signingIn}
+                onClick={() => setShowSignInModal(false)}
+              >
+                <X size={16} />
+              </button>
+            </div>
+
+            <div className="modal-body">
+              {(!authSession || authSession.authMode === 'demo_hybrid') && (
+                <div className="ent-banner is-slate" style={{ padding: '12px 14px' }}>
+                  <div className="ent-banner-copy">
+                    <KeyRound size={15} style={{ marginTop: 2, flexShrink: 0 }} />
+                    <div>
+                      <div className="ent-banner-title">
+                        Demo Hybrid Mode Credentials Hint
+                      </div>
+                      <p className="ent-banner-desc">
+                        Seeded Meridian Bank password:{' '}
+                        <code className="mono">EchoformDemo2026!</code> — click
+                        any operator below to prefill:
+                      </p>
+                      <div className="quick-chips" style={{ marginTop: 8 }}>
+                        {DEMO_LOGIN_ACCOUNTS.map((acct) => (
+                          <button
+                            key={acct.email}
+                            type="button"
+                            className={`quick-chip ${
+                              loginEmail === acct.email ? 'is-selected' : ''
+                            }`}
+                            onClick={() => {
+                              setLoginEmail(acct.email);
+                              setLoginPassword('EchoformDemo2026!');
+                            }}
+                          >
+                            {acct.label} ({acct.role})
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              <label className="field">
+                <span className="field-label">Corporate Email</span>
+                <input
+                  id="signin-email-input"
+                  type="email"
+                  className="input mono"
+                  placeholder="nadia.khoury@meridianbank.internal"
+                  value={loginEmail}
+                  disabled={signingIn}
+                  onChange={(e) => setLoginEmail(e.target.value)}
+                />
+              </label>
+
+              <label className="field">
+                <span className="field-label">Password</span>
+                <input
+                  id="signin-password-input"
+                  type="password"
+                  className="input mono"
+                  placeholder="Enter password"
+                  value={loginPassword}
+                  disabled={signingIn}
+                  onChange={(e) => setLoginPassword(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      void handleSignIn();
+                    }
+                  }}
+                />
+              </label>
+
+              <div className="identity-editor-actions" style={{ marginTop: 4 }}>
+                <button
+                  type="button"
+                  className="btn btn-ghost"
+                  disabled={signingIn}
+                  onClick={() => setShowSignInModal(false)}
+                >
+                  Cancel
+                </button>
+                <button
+                  id="btn-submit-signin"
+                  type="button"
+                  className="btn btn-primary"
+                  disabled={signingIn || !loginEmail.trim() || !loginPassword}
+                  onClick={() => void handleSignIn()}
+                >
+                  {signingIn ? (
+                    <>
+                      <span className="spinner" />
+                      Authenticating…
+                    </>
+                  ) : (
+                    <>
+                      <LogIn size={14} />
+                      Sign In
+                    </>
+                  )}
+                </button>
+              </div>
+            </div>
+          </div>
         </div>
       )}
     </div>

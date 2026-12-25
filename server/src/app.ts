@@ -11,6 +11,16 @@ import { createAgentsRouter } from './routes/agents.js';
 import { createSettingsRouter } from './routes/settings.js';
 import { createAdminRouter } from './routes/admin.js';
 import { createSandboxSystemsRouter } from './routes/sandboxSystems.js';
+import { createAuthRouter } from './routes/auth.js';
+import { createMcpDemoRouter } from './routes/mcpDemo.js';
+import { createWebhooksRouter } from './routes/webhooks.js';
+import { createWorkerRouter } from './routes/worker.js';
+import { extractCookieActor, getAuthMode } from './services/actorContext.js';
+import { getEncryptionStatus } from './services/cryptoService.js';
+import {
+  createRateLimiter,
+  securityHeadersMiddleware,
+} from './services/securityMiddleware.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -21,13 +31,57 @@ export interface CreatedApp {
   db: ClonerDatabase;
 }
 
+const PUBLIC_API_PREFIXES = [
+  '/api/health',
+  '/api/live',
+  '/api/ready',
+  '/api/auth/login',
+  '/api/auth/demo-switch',
+  '/api/auth/logout',
+  '/api/auth/me',
+  '/api/webhooks/',
+  '/api/mcp/demo',
+];
+
+function isPublicApiPath(reqPath: string): boolean {
+  return PUBLIC_API_PREFIXES.some(
+    (prefix) => reqPath === prefix || reqPath.startsWith(prefix)
+  );
+}
+
 export function createApp(options: DatabaseOptions = {}): CreatedApp {
   const db = new ClonerDatabase(options);
   const app = express();
 
-  app.use(cors());
-  app.use(express.json({ limit: '25mb' }));
+  app.disable('x-powered-by');
+  app.use(securityHeadersMiddleware);
+  app.use(
+    cors({
+      origin: true,
+      credentials: true,
+    })
+  );
+
+  // Capture raw request bytes for exact HMAC-SHA256 webhook signature verification
+  app.use(
+    express.json({
+      limit: '25mb',
+      verify: (req, _res, buf) => {
+        (req as Request & { rawBody?: Buffer }).rawBody = buf;
+      },
+    })
+  );
   app.use(express.urlencoded({ extended: true }));
+
+  // Sliding-window API rate limiter (300 req/min per IP; skipped cleanly in Vitest/test mode)
+  app.use(
+    '/api',
+    createRateLimiter({
+      windowMs: 60_000,
+      maxRequests: 300,
+      keyPrefix: 'api-general',
+    })
+  );
 
   // Static media uploads (keyframes, video, audio narration, voice answers)
   app.use(
@@ -40,6 +94,40 @@ export function createApp(options: DatabaseOptions = {}): CreatedApp {
     })
   );
 
+  // Kubernetes / Docker liveness probe
+  app.get('/api/live', (_req, res) => {
+    res.json({
+      ok: true,
+      status: 'live',
+      timestamp: new Date().toISOString(),
+    });
+  });
+
+  // Kubernetes / Docker readiness probe
+  app.get('/api/ready', (_req, res) => {
+    const dbOk = db.ping();
+    const enc = getEncryptionStatus();
+    if (!dbOk) {
+      res.status(503).json({
+        ok: false,
+        status: 'not_ready',
+        db: 'disconnected',
+        timestamp: new Date().toISOString(),
+      });
+      return;
+    }
+    res.json({
+      ok: true,
+      status: 'ready',
+      db: 'connected',
+      version: '3.0.0',
+      authMode: getAuthMode(),
+      encryptionAtRest: enc.enabled,
+      encryptionAlgorithm: enc.algorithm,
+      timestamp: new Date().toISOString(),
+    });
+  });
+
   // Health endpoint
   app.get('/api/health', (_req, res) => {
     const settings = db.getPublicSettings();
@@ -47,7 +135,7 @@ export function createApp(options: DatabaseOptions = {}): CreatedApp {
     res.json({
       ok: true,
       brand: 'Echoform',
-      version: '2.0.0',
+      version: '3.0.0',
       activeProvider: settings.activeProvider,
       sessionCount: counts.sessionCount,
       agentCount: counts.agentCount,
@@ -56,7 +144,32 @@ export function createApp(options: DatabaseOptions = {}): CreatedApp {
     });
   });
 
-  // Core API routers
+  // Enforce signed HttpOnly cookie authentication when authMode === 'enforced'
+  app.use('/api', (req, res, next) => {
+    if (getAuthMode() !== 'enforced') {
+      next();
+      return;
+    }
+    const fullPath = `/api${req.path}`;
+    if (isPublicApiPath(fullPath)) {
+      next();
+      return;
+    }
+    const cookieActor = extractCookieActor(req);
+    if (!cookieActor) {
+      res.status(401).json({
+        error: 'Authentication required. Sign in via POST /api/auth/login to obtain a session cookie.',
+      });
+      return;
+    }
+    next();
+  });
+
+  // Core & v3 API routers
+  app.use('/api/auth', createAuthRouter(db));
+  app.use('/api/mcp', createMcpDemoRouter(db));
+  app.use('/api/webhooks', createWebhooksRouter(db));
+  app.use('/api/worker', createWorkerRouter(db));
   app.use('/api/sessions', createSessionsRouter(db));
   app.use('/api/sessions', createInterviewRouter(db));
   app.use('/api/agents', createAgentsRouter(db));

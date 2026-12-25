@@ -1,7 +1,9 @@
 import { useMemo, useState } from 'react';
 import {
   CheckCircle2,
+  Compass,
   KeyRound,
+  Play,
   Plug,
   PlugZap,
   Plus,
@@ -10,6 +12,7 @@ import {
   Settings2,
   ShieldAlert,
   Trash2,
+  Wrench,
   X,
 } from 'lucide-react';
 import type {
@@ -19,6 +22,9 @@ import type {
   ConnectorRiskTier,
   CreateConnectorPayload,
   EnterpriseConnector,
+  McpDiscoveryResult,
+  McpToolCallResult,
+  McpToolDescriptor,
   UpdateConnectorPayload,
 } from '@cloner/shared';
 import { api } from '../api/client';
@@ -53,6 +59,11 @@ const ALL_CAPABILITIES: AgentCapability[] = [
   'llm.reason',
   'notify.user',
   'schedule.cron',
+  'mcp.call',
+  'agent.delegate',
+  'knowledge.search',
+  'memory.ops',
+  'code.transform',
 ];
 
 const RISK_TIERS: Array<{ value: ConnectorRiskTier; label: string }> = [
@@ -69,6 +80,89 @@ const AUTH_TYPES: Array<{ value: ConnectorAuthType; label: string }> = [
   { value: 'smtp_basic', label: 'SMTP Credentials' },
   { value: 'local_sandbox', label: 'Local Live Sandbox' },
 ];
+
+function isMcpCapableConnector(c: EnterpriseConnector): boolean {
+  return (
+    c.category === 'mcp_custom' ||
+    c.capabilities.includes('mcp.call') ||
+    c.authType === 'mcp_bearer' ||
+    /mcp/i.test(c.endpointUrl)
+  );
+}
+
+function buildSampleMcpArgs(tool: McpToolDescriptor): string {
+  const lowerName = tool.name.toLowerCase();
+  if (lowerName.includes('swift') || lowerName.includes('mt103')) {
+    return JSON.stringify(
+      {
+        wireRef: 'WR-88412',
+        rawMessage:
+          ':20:WR-88412\n:32A:261225USD42500,00\n:50K:/US9100028841\nAPEX INDUSTRIAL CORP\n:59:/DE89370400440532013000\nRHEINMETALL LOGISTICS GMBH',
+      },
+      null,
+      2
+    );
+  }
+  if (lowerName.includes('fx') || lowerName.includes('currency')) {
+    return JSON.stringify(
+      {
+        amount: 42500,
+        from: 'USD',
+        to: 'EUR',
+      },
+      null,
+      2
+    );
+  }
+  if (lowerName.includes('sanction') || lowerName.includes('screen')) {
+    return JSON.stringify(
+      {
+        entityName: 'Apex Industrial Corp',
+        country: 'US',
+        wireRef: 'WR-88412',
+      },
+      null,
+      2
+    );
+  }
+
+  const schemaProps = tool.inputSchema?.properties;
+  if (schemaProps && typeof schemaProps === 'object' && !Array.isArray(schemaProps)) {
+    const sample: Record<string, unknown> = {};
+    for (const [key, def] of Object.entries(
+      schemaProps as Record<string, Record<string, unknown>>
+    )) {
+      if (def?.default !== undefined) {
+        sample[key] = def.default;
+      } else if (def?.example !== undefined) {
+        sample[key] = def.example;
+      } else if (Array.isArray(def?.enum) && def.enum.length > 0) {
+        sample[key] = def.enum[0];
+      } else if (def?.type === 'number' || def?.type === 'integer') {
+        sample[key] = /amount|limit|usd/i.test(key) ? 42500 : 1;
+      } else if (def?.type === 'boolean') {
+        sample[key] = true;
+      } else if (def?.type === 'array') {
+        sample[key] = ['WR-88412'];
+      } else if (def?.type === 'object') {
+        sample[key] = {};
+      } else if (/currency|from/i.test(key)) {
+        sample[key] = 'USD';
+      } else if (/^to$/i.test(key)) {
+        sample[key] = 'EUR';
+      } else if (/wire|ref/i.test(key)) {
+        sample[key] = 'WR-88412';
+      } else if (/entity|name|counterparty/i.test(key)) {
+        sample[key] = 'Apex Industrial Corp';
+      } else {
+        sample[key] = 'sample_value';
+      }
+    }
+    return JSON.stringify(sample, null, 2);
+  }
+
+  return JSON.stringify({ wireRef: 'WR-88412' }, null, 2);
+}
 
 function formatStatusLabel(status: EnterpriseConnector['status']): string {
   switch (status) {
@@ -146,7 +240,7 @@ const MCP_TEMPLATE: NewConnectorForm = {
   category: 'mcp_custom',
   description:
     'Model Context Protocol tool server exposing real-time OFAC/EU sanctions screening, BIC verification, and counterparty risk scoring for wire operations agents.',
-  capabilities: ['http.request', 'llm.reason'],
+  capabilities: ['mcp.call', 'http.request', 'llm.reason'],
   riskTier: 'READ_ONLY',
   authType: 'mcp_bearer',
   endpointUrl: 'https://mcp-sanctions.meridianbank.internal/v1/mcp',
@@ -190,6 +284,17 @@ export function ConnectorsAdminView({
   const [togglingId, setTogglingId] = useState<string | null>(null);
   const [liveTestResults, setLiveTestResults] = useState<
     Record<string, { ok: boolean; latencyMs: number; message: string }>
+  >({});
+
+  // Live MCP Discovery & Tool Invocation Explorer state
+  const [discoveringMcpId, setDiscoveringMcpId] = useState<string | null>(null);
+  const [mcpDiscoveries, setMcpDiscoveries] = useState<
+    Record<string, McpDiscoveryResult>
+  >({});
+  const [mcpArgDrafts, setMcpArgDrafts] = useState<Record<string, string>>({});
+  const [invokingMcpKey, setInvokingMcpKey] = useState<string | null>(null);
+  const [mcpCallResults, setMcpCallResults] = useState<
+    Record<string, McpToolCallResult>
   >({});
 
   // Inline Config Drawer state
@@ -300,6 +405,87 @@ export function ConnectorsAdminView({
       onToast(`${connector.name}: ${msg}`, true);
     } finally {
       setTestingId(null);
+    }
+  }
+
+  async function handleDiscoverMcpTools(connector: EnterpriseConnector) {
+    setDiscoveringMcpId(connector.id);
+    try {
+      const discovery = await api.discoverMcpTools(connector.id);
+      setMcpDiscoveries((prev) => ({ ...prev, [connector.id]: discovery }));
+      setMcpArgDrafts((prev) => {
+        const next = { ...prev };
+        for (const tool of discovery.tools) {
+          const key = `${connector.id}:${tool.name}`;
+          if (!(key in next)) {
+            next[key] = buildSampleMcpArgs(tool);
+          }
+        }
+        return next;
+      });
+      onToast(
+        `Discovered ${discovery.tools.length} live MCP tool${discovery.tools.length === 1 ? '' : 's'} on ${discovery.serverName} (${discovery.latencyMs}ms).`
+      );
+    } catch (err) {
+      onToast(
+        err instanceof Error
+          ? err.message
+          : `Failed to discover MCP tools on ${connector.name}`,
+        true
+      );
+    } finally {
+      setDiscoveringMcpId(null);
+    }
+  }
+
+  async function handleInvokeMcpTool(
+    connector: EnterpriseConnector,
+    tool: McpToolDescriptor
+  ) {
+    const key = `${connector.id}:${tool.name}`;
+    const rawArgs = mcpArgDrafts[key] ?? buildSampleMcpArgs(tool);
+    let parsedArgs: Record<string, unknown>;
+    try {
+      const parsed: unknown = JSON.parse(rawArgs);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        onToast('MCP tool arguments must be a valid JSON object.', true);
+        return;
+      }
+      parsedArgs = parsed as Record<string, unknown>;
+    } catch {
+      onToast(`Invalid JSON arguments for ${tool.name}.`, true);
+      return;
+    }
+
+    setInvokingMcpKey(key);
+    try {
+      const result = await api.invokeMcpTool(connector.id, {
+        toolName: tool.name,
+        args: parsedArgs,
+      });
+      setMcpCallResults((prev) => ({ ...prev, [key]: result }));
+      onToast(
+        result.ok
+          ? `MCP tool "${tool.name}" succeeded (${result.latencyMs}ms).`
+          : `MCP tool "${tool.name}" returned an error: ${result.error ?? 'Unknown error'}`,
+        !result.ok
+      );
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : 'MCP tool invocation failed';
+      setMcpCallResults((prev) => ({
+        ...prev,
+        [key]: {
+          ok: false,
+          toolName: tool.name,
+          latencyMs: 0,
+          output: null,
+          error: msg,
+        },
+      }));
+      onToast(`${tool.name}: ${msg}`, true);
+    } finally {
+      setInvokingMcpKey(null);
     }
   }
 
@@ -564,6 +750,9 @@ export function ConnectorsAdminView({
             const isTesting = testingId === connector.id;
             const isToggling = togglingId === connector.id;
             const testInfo = liveTestResults[connector.id];
+            const supportsMcp = isMcpCapableConnector(connector);
+            const isDiscoveringMcp = discoveringMcpId === connector.id;
+            const mcpDiscovery = mcpDiscoveries[connector.id];
 
             return (
               <article
@@ -708,6 +897,22 @@ export function ConnectorsAdminView({
                   </label>
 
                   <div className="stage-actions">
+                    {supportsMcp && (
+                      <button
+                        id={`btn-discover-mcp-${connector.id}`}
+                        type="button"
+                        className="btn btn-sm btn-ready"
+                        disabled={isDiscoveringMcp}
+                        onClick={() => void handleDiscoverMcpTools(connector)}
+                      >
+                        {isDiscoveringMcp ? (
+                          <span className="spinner" />
+                        ) : (
+                          <Compass size={13} />
+                        )}
+                        Discover MCP Tools
+                      </button>
+                    )}
                     <button
                       id={`btn-test-connector-${connector.slug}`}
                       type="button"
@@ -733,6 +938,159 @@ export function ConnectorsAdminView({
                     </button>
                   </div>
                 </div>
+
+                {/* Live MCP Tool Explorer */}
+                {mcpDiscovery && (
+                  <div
+                    className="mcp-explorer"
+                    aria-label={`Live MCP Tool Explorer for ${connector.name}`}
+                  >
+                    <div className="mcp-explorer-head">
+                      <div>
+                        <span className="stage-eyebrow">
+                          Live MCP Tool Explorer · JSON-RPC 2.0
+                        </span>
+                        <div className="mcp-explorer-meta">
+                          <strong>{mcpDiscovery.serverName}</strong>
+                          <span className="tag tag-slate mono">
+                            protocol {mcpDiscovery.protocolVersion}
+                          </span>
+                          <span className="tag tag-ready mono">
+                            {mcpDiscovery.tools.length} tool
+                            {mcpDiscovery.tools.length === 1 ? '' : 's'}
+                          </span>
+                          <span className="tag mono">
+                            {mcpDiscovery.latencyMs}ms
+                          </span>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-ghost"
+                        aria-label="Close MCP tool explorer"
+                        onClick={() =>
+                          setMcpDiscoveries((prev) => {
+                            const next = { ...prev };
+                            delete next[connector.id];
+                            return next;
+                          })
+                        }
+                      >
+                        <X size={14} />
+                      </button>
+                    </div>
+
+                    {mcpDiscovery.tools.length === 0 ? (
+                      <p className="panel-subtitle">
+                        Connected to MCP server, but zero tools were advertised
+                        by tools/list.
+                      </p>
+                    ) : (
+                      <div className="mcp-tools-list">
+                        {mcpDiscovery.tools.map((tool) => {
+                          const toolKey = `${connector.id}:${tool.name}`;
+                          const argValue =
+                            mcpArgDrafts[toolKey] ?? buildSampleMcpArgs(tool);
+                          const isInvoking = invokingMcpKey === toolKey;
+                          const callResult = mcpCallResults[toolKey];
+
+                          return (
+                            <div key={tool.name} className="mcp-tool-card">
+                              <div className="mcp-tool-head">
+                                <div style={{ display: 'flex', alignItems: 'center', gap: 7, flexWrap: 'wrap' }}>
+                                  <Wrench size={13} />
+                                  <code className="mcp-tool-name">
+                                    {tool.name}
+                                  </code>
+                                </div>
+                                <button
+                                  id={`btn-run-mcp-${connector.id}-${tool.name}`}
+                                  type="button"
+                                  className="btn btn-sm btn-primary"
+                                  disabled={isInvoking}
+                                  onClick={() =>
+                                    void handleInvokeMcpTool(connector, tool)
+                                  }
+                                >
+                                  {isInvoking ? (
+                                    <span className="spinner" />
+                                  ) : (
+                                    <Play size={12} />
+                                  )}
+                                  Run MCP Tool Live
+                                </button>
+                              </div>
+
+                              <p className="mcp-tool-desc">
+                                {tool.description}
+                              </p>
+
+                              <label className="field">
+                                <span className="field-label">
+                                  Tool Arguments (JSON)
+                                </span>
+                                <textarea
+                                  id={`mcp-args-${connector.id}-${tool.name}`}
+                                  className="textarea mono"
+                                  rows={3}
+                                  style={{
+                                    minHeight: 68,
+                                    fontSize: '0.73rem',
+                                  }}
+                                  value={argValue}
+                                  disabled={isInvoking}
+                                  onChange={(e) =>
+                                    setMcpArgDrafts((prev) => ({
+                                      ...prev,
+                                      [toolKey]: e.target.value,
+                                    }))
+                                  }
+                                />
+                              </label>
+
+                              {callResult && (
+                                <div className="mcp-output-block">
+                                  <div className="spec-row-head">
+                                    <span
+                                      className={`tag mono ${
+                                        callResult.ok
+                                          ? 'tag-ready'
+                                          : 'tag-signal'
+                                      }`}
+                                    >
+                                      {callResult.ok ? 'OK' : 'ERROR'} ·{' '}
+                                      {callResult.latencyMs}ms
+                                    </span>
+                                    <span
+                                      className="mono"
+                                      style={{
+                                        fontSize: '0.68rem',
+                                        color: 'var(--ink-muted)',
+                                      }}
+                                    >
+                                      Structured JSON Tool Output
+                                    </span>
+                                  </div>
+                                  <pre className="mcp-output-pre">
+                                    {callResult.error
+                                      ? callResult.error
+                                      : typeof callResult.output === 'string'
+                                        ? callResult.output
+                                        : JSON.stringify(
+                                            callResult.output,
+                                            null,
+                                            2
+                                          )}
+                                  </pre>
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                )}
 
                 {/* Inline Configuration Drawer */}
                 {isEditing && editDraft && (

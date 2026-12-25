@@ -1,0 +1,17 @@
+.git
+.gitignore
+node_modules
+**/node_modules
+dist
+**/dist
+build
+coverage
+.env
+.env.*
+!.env.example
+server/data
+server/uploads
+desktop
+*.log
+.DS_Store
+README.md

@@ -460,6 +460,15 @@ export function StudioRail({
                 {formatProviderLabel(activeProvider)}
               </span>
             </div>
+            <div
+              className="rail-status-row rail-status-security"
+              title="Secrets encrypted at rest with AES-256-GCM and authenticated via cryptographically signed HttpOnly sessions."
+            >
+              <span className="rail-status-key">
+                <Lock size={11} strokeWidth={2} />
+                AES-256-GCM · Signed Session
+              </span>
+            </div>
           </div>
         </div>
       </aside>

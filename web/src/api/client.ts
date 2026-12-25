@@ -1,31 +1,45 @@
 import type {
   ActiveOperator,
+  AgentArchetype,
+  AgentArchetypeTemplate,
+  AgentChatMessage,
+  AgentKnowledgeDoc,
   AgentLifecycleStage,
+  AgentMemoryItem,
   AgentRun,
   AgentSpec,
   AuditLogEntry,
   AuditVerificationResult,
+  AuthSessionState,
+  AuthUser,
   ClarificationQuestion,
   CreateConnectorPayload,
+  CreateUserPayload,
   DemoPresetInfo,
+  DesktopWorkerJob,
   EnterpriseConnector,
   ExportBundle,
   GovernancePolicy,
   LiveSandboxState,
+  McpDiscoveryResult,
+  McpToolCallResult,
   MediaAsset,
   MediaKind,
   ObservedStep,
   PendingApprovalItem,
   PlatformType,
+  ProductionReadinessReport,
   ProviderSettings,
   RecordingSession,
   RecordingSessionSummary,
+  SchedulerStatus,
   SecurityGovernanceConfig,
   StepMarker,
   TranscriptSegment,
   UpdateConnectorPayload,
   UpdateSettingsPayload,
   UserRole,
+  WebhookConfigInfo,
   WorkflowAnalysis,
 } from '@cloner/shared';
 
@@ -89,6 +103,7 @@ async function apiRequest<T>(
   options?: RequestInit
 ): Promise<T> {
   const response = await fetch(`${API_BASE}${path}`, {
+    credentials: 'same-origin',
     ...options,
     headers: {
       ...(options?.body instanceof FormData
@@ -469,4 +484,169 @@ export const api = {
       provider: string;
       message: string;
     }>('/settings/test-provider', { method: 'POST' }),
+
+  // =========================================================================
+  // Echoform v3: Real Auth, Users, Production Readiness, Universal Agents,
+  // Knowledge/RAG, Memory, Chat, Live MCP Discovery, Webhooks, Cron & Workers
+  // =========================================================================
+  getAuthMe: () => apiRequest<AuthSessionState>('/auth/me'),
+
+  login: (payload: { email: string; password: string }) =>
+    apiRequest<AuthSessionState>('/auth/login', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  demoSwitchUser: (role: UserRole) =>
+    apiRequest<AuthSessionState>('/auth/demo-switch', {
+      method: 'POST',
+      body: JSON.stringify({ role }),
+    }),
+
+  logout: () => apiRequest<{ ok: boolean }>('/auth/logout', { method: 'POST' }),
+
+  listUsers: () => apiRequest<AuthUser[]>('/admin/users'),
+
+  createUser: (payload: CreateUserPayload) =>
+    apiRequest<AuthUser>('/admin/users', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  getReadinessReport: () =>
+    apiRequest<ProductionReadinessReport>('/admin/readiness'),
+
+  // Universal Agent Archetypes & Direct Creation
+  listAgentTemplates: () =>
+    apiRequest<AgentArchetypeTemplate[]>('/agents/templates/catalog'),
+
+  createAgentFromTemplate: (payload: {
+    archetype: AgentArchetype;
+    name?: string;
+    description?: string;
+    targetPlatform?: PlatformType;
+    delegateAgentId?: string;
+  }) =>
+    apiRequest<AgentSpec>('/agents/create-universal', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  // Agent Knowledge Base (RAG)
+  listKnowledgeDocs: (agentId: string) =>
+    apiRequest<AgentKnowledgeDoc[]>(`/agents/${agentId}/knowledge`),
+
+  addKnowledgeDoc: (
+    agentId: string,
+    payload: {
+      title: string;
+      sourceType: AgentKnowledgeDoc['sourceType'];
+      content: string;
+    }
+  ) =>
+    apiRequest<AgentKnowledgeDoc>(`/agents/${agentId}/knowledge`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  deleteKnowledgeDoc: (agentId: string, docId: string) =>
+    apiRequest<void>(`/agents/${agentId}/knowledge/${docId}`, {
+      method: 'DELETE',
+    }),
+
+  // Agent Long-Term Memory
+  listAgentMemories: (agentId: string) =>
+    apiRequest<AgentMemoryItem[]>(`/agents/${agentId}/memory`),
+
+  upsertAgentMemory: (
+    agentId: string,
+    payload: {
+      key: string;
+      value: string;
+      kind: AgentMemoryItem['kind'];
+    }
+  ) =>
+    apiRequest<AgentMemoryItem>(`/agents/${agentId}/memory`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  deleteAgentMemory: (agentId: string, memoryId: string) =>
+    apiRequest<void>(`/agents/${agentId}/memory/${memoryId}`, {
+      method: 'DELETE',
+    }),
+
+  // Interactive Conversational Agent Chat (RAG + Memory + Tool Triggering)
+  listChatMessages: (agentId: string) =>
+    apiRequest<AgentChatMessage[]>(`/agents/${agentId}/chat`),
+
+  sendChatMessage: (
+    agentId: string,
+    payload: { message: string; allowRunTrigger?: boolean }
+  ) =>
+    apiRequest<{
+      userMessage: AgentChatMessage;
+      assistantMessage: AgentChatMessage;
+      triggeredRun?: AgentRun;
+    }>(`/agents/${agentId}/chat`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  clearChatHistory: (agentId: string) =>
+    apiRequest<void>(`/agents/${agentId}/chat`, { method: 'DELETE' }),
+
+  // Real MCP JSON-RPC Discovery & Live Tool Test
+  discoverMcpTools: (connectorId: string) =>
+    apiRequest<McpDiscoveryResult>(`/admin/connectors/${connectorId}/mcp-discover`, {
+      method: 'POST',
+    }),
+
+  invokeMcpTool: (
+    connectorId: string,
+    payload: { toolName: string; args: Record<string, unknown> }
+  ) =>
+    apiRequest<McpToolCallResult>(`/admin/connectors/${connectorId}/mcp-call`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  // Real Webhooks & Cron Scheduler
+  getWebhookConfig: (agentId: string) =>
+    apiRequest<WebhookConfigInfo>(`/agents/${agentId}/webhook`),
+
+  configureWebhook: (
+    agentId: string,
+    payload: { enabled?: boolean; rotateSecret?: boolean }
+  ) =>
+    apiRequest<WebhookConfigInfo & { plainSecret?: string }>(
+      `/agents/${agentId}/webhook`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    ),
+
+  fireTestWebhook: (
+    agentId: string,
+    payload: { mode?: 'dry_run' | 'live'; body: Record<string, unknown> }
+  ) =>
+    apiRequest<{ run: AgentRun; verifiedSignature: string }>(
+      `/agents/${agentId}/webhook/test`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    ),
+
+  getSchedulerStatus: () =>
+    apiRequest<SchedulerStatus>('/admin/scheduler'),
+
+  fireScheduledAgentNow: (agentId: string) =>
+    apiRequest<AgentRun>(`/agents/${agentId}/trigger-now`, {
+      method: 'POST',
+    }),
+
+  // Desktop / VDI Worker Queue
+  listWorkerJobs: () => apiRequest<DesktopWorkerJob[]>('/worker/jobs'),
 };

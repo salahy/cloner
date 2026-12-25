@@ -5,6 +5,7 @@ import type {
 } from '@cloner/shared';
 import type { ClonerDatabase } from '../db/database.js';
 import { appendAudit } from './auditService.js';
+import { hashPassword } from './cryptoService.js';
 
 export const DEFAULT_ALLOWED_EMAIL_DOMAINS = [
   'meridianbank.internal',
@@ -328,11 +329,11 @@ export function ensureEnterpriseSeeded(db: ClonerDatabase): void {
       vendor: 'Meridian Internal MCP',
       category: 'mcp_custom',
       description:
-        'Model Context Protocol server providing deterministic SWIFT MT103/MT950 message parsing and policy rule evaluation.',
-      capabilities: ['llm.reason', 'http.request'],
+        'Live Model Context Protocol JSON-RPC 2.0 server providing executable SWIFT MT103 parsing, live FX conversion, and OFAC/EU/UN sanctions screening tools.',
+      capabilities: ['mcp.call', 'llm.reason', 'http.request'],
       riskTier: 'READ_ONLY',
       authType: 'mcp_bearer',
-      endpointUrl: 'https://mcp-swift.meridianbank.internal/v1/tools',
+      endpointUrl: '/api/mcp/demo',
       vaultSecretPath: 'vault://secret/meridian/mcp-swift-parser',
       allowedDomains: ['meridianbank.internal'],
       rateLimitPerHour: 500,
@@ -340,10 +341,12 @@ export function ensureEnterpriseSeeded(db: ClonerDatabase): void {
       status: 'connected',
       secretValue: 'vault-managed:mcp-swift-parser',
       lastTestedAt: ts,
-      lastTestMessage: 'MCP JSON-RPC server healthy (4 SWIFT parsing tools registered).',
+      lastTestMessage:
+        'Live Echoform MCP JSON-RPC 2.0 Server healthy (3 executable tools: swift_parse_mt103, fx_convert_currency, sanctions_screen_entity).',
       config: {
         protocol: 'MCP JSON-RPC 2.0',
-        standards: 'SWIFT MT103 / MT950 / ISO 20022',
+        standards: 'SWIFT MT103 / FX / OFAC Sanctions',
+        transport: 'Streamable HTTP + In-Process Demo',
       },
     });
   }
@@ -423,7 +426,53 @@ export function ensureEnterpriseSeeded(db: ClonerDatabase): void {
     resetLiveSandbox(db);
   }
 
-  // 5. Seed initial genesis audit entry if audit log is empty
+  // 5. Seed 4 Enterprise Demo Users (scrypt password hashed) if empty
+  if (db.countUsers() === 0) {
+    const demoUsers = [
+      {
+        id: 'usr_maya_chen',
+        email: 'maya.chen@meridianbank.internal',
+        name: 'Maya Chen',
+        role: 'maker' as const,
+        title: 'Senior Wire Operations Analyst',
+        department: 'Global Treasury & Settlements',
+      },
+      {
+        id: 'usr_david_alvarez',
+        email: 'david.alvarez@meridianbank.internal',
+        name: 'David Alvarez',
+        role: 'checker' as const,
+        title: 'VP, Treasury Operations Control',
+        department: 'Operations Risk & Dual Control',
+      },
+      {
+        id: 'usr_nadia_khoury',
+        email: 'nadia.khoury@meridianbank.internal',
+        name: 'Nadia Khoury',
+        role: 'admin' as const,
+        title: 'Enterprise Automation & InfoSec Lead',
+        department: 'Platform Security & Connectors',
+      },
+      {
+        id: 'usr_robert_patel',
+        email: 'robert.patel@meridianbank.internal',
+        name: 'Robert Patel',
+        role: 'auditor' as const,
+        title: 'Internal Audit & Compliance Officer',
+        department: 'Enterprise Risk & Audit',
+      },
+    ];
+
+    for (const user of demoUsers) {
+      db.createUser({
+        ...user,
+        passwordHash: hashPassword('EchoformDemo2026!'),
+        active: true,
+      });
+    }
+  }
+
+  // 6. Seed initial genesis audit entry if audit log is empty
   if (db.countAuditLogs() === 0) {
     appendAudit(db, {
       actorId: 'sys_echoform',
@@ -434,12 +483,13 @@ export function ensureEnterpriseSeeded(db: ClonerDatabase): void {
       resourceType: 'security',
       resourceId: 'meridianbank.internal',
       summary:
-        'Echoform Control Plane Initialized — 7 enterprise connectors, 5 governance policies, Vault/SSO posture, and live Meridian Bank sandbox provisioned.',
+        'Echoform Control Plane Initialized — 7 enterprise connectors (including Live MCP JSON-RPC Server), 5 governance policies, 4 RBAC users, AES-256-GCM encryption, and live Meridian Bank sandbox provisioned.',
       outcome: 'success',
       metadata: {
         tenant: 'meridianbank.internal',
         connectorsSeeded: 7,
         policiesSeeded: 5,
+        usersSeeded: 4,
         sandboxScenario: 'meridian_bank_wire_ops',
       },
     });

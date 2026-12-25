@@ -7,7 +7,17 @@ import { appendAudit } from '../services/auditService.js';
 import { analyzeRecordingSession } from '../services/workflowAnalyzer.js';
 import { synthesizeAgentFromSession } from '../services/agentSynthesizer.js';
 import { decideRunApproval, HttpError, startAgentRun } from '../services/agentRunner.js';
+import { generateWebhookSecret, signWebhookPayload } from '../services/cryptoService.js';
 import { exportAgentSpec } from '../services/exporter.js';
+import { addKnowledgeDocument, chatWithAgent } from '../services/knowledgeService.js';
+import {
+  fireScheduledAgentNow,
+  verifyAndTriggerWebhook,
+} from '../services/triggerEngine.js';
+import {
+  AGENT_ARCHETYPE_CATALOG,
+  createUniversalAgent,
+} from '../services/universalAgentCatalog.js';
 
 function paramStr(val: string | string[] | undefined): string {
   return Array.isArray(val) ? (val[0] ?? '') : (val ?? '');
@@ -16,6 +26,23 @@ function paramStr(val: string | string[] | undefined): string {
 const synthesizeSchema = z.object({
   customName: z.string().trim().max(120).optional(),
   customNotes: z.string().max(4000).optional(),
+});
+
+const createUniversalAgentSchema = z.object({
+  archetype: z.enum([
+    'workflow_ops',
+    'autonomous_react',
+    'conversational_rag',
+    'browser_web',
+    'desktop_rpa',
+    'data_analyst',
+    'mcp_specialist',
+    'multi_agent_supervisor',
+  ]),
+  name: z.string().trim().min(2).max(120).optional(),
+  description: z.string().trim().max(2000).optional(),
+  targetPlatform: z.enum(['desktop', 'mobile', 'web', 'cross-platform']).optional(),
+  delegateAgentId: z.string().trim().max(120).optional(),
 });
 
 const promoteAgentSchema = z.object({
@@ -34,6 +61,33 @@ const approveRunSchema = z.object({
   approverName: z.string().trim().max(120).optional(),
 });
 
+const addKnowledgeSchema = z.object({
+  title: z.string().trim().min(2).max(180),
+  sourceType: z.enum(['sop', 'policy', 'csv', 'markdown', 'notes']).default('sop'),
+  content: z.string().trim().min(5).max(200_000),
+});
+
+const upsertMemorySchema = z.object({
+  key: z.string().trim().min(1).max(120),
+  value: z.string().trim().min(1).max(4000),
+  kind: z.enum(['fact', 'preference', 'episodic', 'rule']).default('fact'),
+});
+
+const chatMessageSchema = z.object({
+  message: z.string().trim().min(1).max(8000),
+  allowRunTrigger: z.boolean().optional(),
+});
+
+const configureWebhookSchema = z.object({
+  enabled: z.boolean().optional(),
+  rotateSecret: z.boolean().optional(),
+});
+
+const testWebhookSchema = z.object({
+  mode: z.enum(['dry_run', 'live']).optional(),
+  body: z.record(z.unknown()).default({}),
+});
+
 const VALID_EXPORT_FORMATS = new Set<ExportBundle['format']>([
   'json',
   'node_script',
@@ -45,10 +99,36 @@ const VALID_EXPORT_FORMATS = new Set<ExportBundle['format']>([
 export function createAgentsRouter(db: ClonerDatabase): Router {
   const router = Router();
 
-  // GET /api/agents/approvals/pending (registered BEFORE /:agentId)
+  // ==================== STATIC ROUTES (registered BEFORE /:agentId) ====================
+
+  // GET /api/agents/approvals/pending
   router.get('/approvals/pending', (_req, res, next) => {
     try {
       res.json(db.listPendingApprovals());
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // GET /api/agents/templates/catalog
+  router.get('/templates/catalog', (_req, res) => {
+    res.json(AGENT_ARCHETYPE_CATALOG);
+  });
+
+  // POST /api/agents/create-universal
+  router.post('/create-universal', (req, res, next) => {
+    try {
+      const parsed = createUniversalAgentSchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        res.status(400).json({
+          error: parsed.error.issues[0]?.message ?? 'Invalid universal agent payload',
+        });
+        return;
+      }
+
+      const actor = extractActorContext(req);
+      const created = createUniversalAgent(db, parsed.data, actor);
+      res.status(201).json(created);
     } catch (err) {
       next(err);
     }
@@ -122,6 +202,8 @@ export function createAgentsRouter(db: ClonerDatabase): Router {
       next(err);
     }
   });
+
+  // ==================== AGENT CRUD & LIFECYCLE ====================
 
   // GET /api/agents
   router.get('/', (_req, res, next) => {
@@ -263,6 +345,8 @@ export function createAgentsRouter(db: ClonerDatabase): Router {
     }
   });
 
+  // ==================== EXECUTION, APPROVALS & EXPORT ====================
+
   // POST /api/agents/:agentId/runs
   router.post('/:agentId/runs', async (req, res, next) => {
     try {
@@ -350,6 +434,331 @@ export function createAgentsRouter(db: ClonerDatabase): Router {
       }
       const bundle = exportAgentSpec(agent, rawFormat as ExportBundle['format']);
       res.json(bundle);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // ==================== KNOWLEDGE BASE (RAG) ====================
+
+  // GET /api/agents/:agentId/knowledge
+  router.get('/:agentId/knowledge', (req, res, next) => {
+    try {
+      const agentId = paramStr(req.params.agentId);
+      if (!db.getAgent(agentId)) {
+        res.status(404).json({ error: 'Agent not found' });
+        return;
+      }
+      res.json(db.listKnowledgeDocs(agentId));
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // POST /api/agents/:agentId/knowledge
+  router.post('/:agentId/knowledge', (req, res, next) => {
+    try {
+      const agentId = paramStr(req.params.agentId);
+      if (!db.getAgent(agentId)) {
+        res.status(404).json({ error: 'Agent not found' });
+        return;
+      }
+      const parsed = addKnowledgeSchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        res.status(400).json({
+          error: parsed.error.issues[0]?.message ?? 'Invalid knowledge document payload',
+        });
+        return;
+      }
+      const actor = extractActorContext(req);
+      const doc = addKnowledgeDocument(db, agentId, parsed.data, actor);
+      res.status(201).json(doc);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // DELETE /api/agents/:agentId/knowledge/:docId
+  router.delete('/:agentId/knowledge/:docId', (req, res, next) => {
+    try {
+      const agentId = paramStr(req.params.agentId);
+      const docId = paramStr(req.params.docId);
+      if (!db.deleteKnowledgeDoc(agentId, docId)) {
+        res.status(404).json({ error: 'Knowledge document not found' });
+        return;
+      }
+      res.status(204).end();
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // ==================== LONG-TERM MEMORY ====================
+
+  // GET /api/agents/:agentId/memory
+  router.get('/:agentId/memory', (req, res, next) => {
+    try {
+      const agentId = paramStr(req.params.agentId);
+      if (!db.getAgent(agentId)) {
+        res.status(404).json({ error: 'Agent not found' });
+        return;
+      }
+      res.json(db.listAgentMemories(agentId));
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // POST /api/agents/:agentId/memory
+  router.post('/:agentId/memory', (req, res, next) => {
+    try {
+      const agentId = paramStr(req.params.agentId);
+      const agent = db.getAgent(agentId);
+      if (!agent) {
+        res.status(404).json({ error: 'Agent not found' });
+        return;
+      }
+      const parsed = upsertMemorySchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        res.status(400).json({
+          error: parsed.error.issues[0]?.message ?? 'Invalid memory payload',
+        });
+        return;
+      }
+      const actor = extractActorContext(req);
+      const item = db.upsertAgentMemory({
+        agentId,
+        key: parsed.data.key,
+        value: parsed.data.value,
+        kind: parsed.data.kind,
+        updatedBy: actor.name,
+      });
+
+      appendAudit(db, {
+        actorId: actor.id,
+        actorName: actor.name,
+        actorRole: actor.role,
+        appSource: 'workforce',
+        action: 'memory.upserted',
+        resourceType: 'agent',
+        resourceId: agentId,
+        summary: `Updated long-term memory "${item.key}" (${item.kind}) on "${agent.name}".`,
+        outcome: 'success',
+        metadata: { key: item.key, kind: item.kind },
+      });
+
+      res.status(201).json(item);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // DELETE /api/agents/:agentId/memory/:memoryId
+  router.delete('/:agentId/memory/:memoryId', (req, res, next) => {
+    try {
+      const agentId = paramStr(req.params.agentId);
+      const memoryId = paramStr(req.params.memoryId);
+      if (!db.deleteAgentMemory(agentId, memoryId)) {
+        res.status(404).json({ error: 'Memory item not found' });
+        return;
+      }
+      res.status(204).end();
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // ==================== CONVERSATIONAL AGENT CHAT ====================
+
+  // GET /api/agents/:agentId/chat
+  router.get('/:agentId/chat', (req, res, next) => {
+    try {
+      const agentId = paramStr(req.params.agentId);
+      if (!db.getAgent(agentId)) {
+        res.status(404).json({ error: 'Agent not found' });
+        return;
+      }
+      res.json(db.listChatMessages(agentId));
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // POST /api/agents/:agentId/chat
+  router.post('/:agentId/chat', async (req, res, next) => {
+    try {
+      const agentId = paramStr(req.params.agentId);
+      const agent = db.getAgent(agentId);
+      if (!agent) {
+        res.status(404).json({ error: 'Agent not found' });
+        return;
+      }
+      const parsed = chatMessageSchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        res.status(400).json({
+          error: parsed.error.issues[0]?.message ?? 'Message text is required',
+        });
+        return;
+      }
+
+      const actor = extractActorContext(req);
+      const settings = db.getInternalSettings();
+      const result = await chatWithAgent(
+        db,
+        agent,
+        parsed.data.message,
+        parsed.data.allowRunTrigger ?? true,
+        actor,
+        (inputs) => startAgentRun(db, agent, { mode: 'dry_run', inputs }, settings, actor)
+      );
+
+      res.json(result);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // DELETE /api/agents/:agentId/chat
+  router.delete('/:agentId/chat', (req, res, next) => {
+    try {
+      const agentId = paramStr(req.params.agentId);
+      if (!db.getAgent(agentId)) {
+        res.status(404).json({ error: 'Agent not found' });
+        return;
+      }
+      db.clearChatHistory(agentId);
+      res.status(204).end();
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // ==================== SIGNED WEBHOOKS & MANUAL CRON TRIGGER ====================
+
+  // GET /api/agents/:agentId/webhook
+  router.get('/:agentId/webhook', (req, res, next) => {
+    try {
+      const agentId = paramStr(req.params.agentId);
+      if (!db.getAgent(agentId)) {
+        res.status(404).json({ error: 'Agent not found' });
+        return;
+      }
+      res.json(db.getWebhookConfig(agentId));
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // POST /api/agents/:agentId/webhook
+  router.post('/:agentId/webhook', (req, res, next) => {
+    try {
+      const agentId = paramStr(req.params.agentId);
+      const agent = db.getAgent(agentId);
+      if (!agent) {
+        res.status(404).json({ error: 'Agent not found' });
+        return;
+      }
+      const parsed = configureWebhookSchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        res.status(400).json({
+          error: parsed.error.issues[0]?.message ?? 'Invalid webhook configuration payload',
+        });
+        return;
+      }
+
+      const current = db.getWebhookConfig(agentId);
+      const shouldGenerateSecret =
+        parsed.data.rotateSecret === true ||
+        (parsed.data.enabled === true && !current.hasSecret);
+
+      const plainSecret = shouldGenerateSecret ? generateWebhookSecret() : undefined;
+      const updated = db.upsertWebhookConfig(agentId, {
+        enabled: parsed.data.enabled,
+        plainSecret,
+      });
+
+      const actor = extractActorContext(req);
+      appendAudit(db, {
+        actorId: actor.id,
+        actorName: actor.name,
+        actorRole: actor.role,
+        appSource: 'workforce',
+        action: 'webhook.configured',
+        resourceType: 'agent',
+        resourceId: agentId,
+        summary: `Configured HMAC-SHA256 webhook for "${agent.name}" (enabled=${updated.enabled}${
+          plainSecret ? ', rotated AES-256-GCM signing secret' : ''
+        }).`,
+        outcome: 'success',
+        metadata: { enabled: updated.enabled, rotatedSecret: Boolean(plainSecret) },
+      });
+
+      res.json(plainSecret ? { ...updated, plainSecret } : updated);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // POST /api/agents/:agentId/webhook/test
+  router.post('/:agentId/webhook/test', async (req, res, next) => {
+    try {
+      const agentId = paramStr(req.params.agentId);
+      const agent = db.getAgent(agentId);
+      if (!agent) {
+        res.status(404).json({ error: 'Agent not found' });
+        return;
+      }
+
+      const parsed = testWebhookSchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        res.status(400).json({
+          error: parsed.error.issues[0]?.message ?? 'Invalid webhook test payload',
+        });
+        return;
+      }
+
+      const config = db.getWebhookConfig(agentId);
+      const secret = db.getWebhookSecretDecrypted(agentId);
+      if (!config.enabled || !secret) {
+        res.status(400).json({
+          error: 'Enable this agent webhook and generate an HMAC signing secret before sending a test event.',
+        });
+        return;
+      }
+
+      const payloadObj: Record<string, unknown> = {
+        mode: parsed.data.mode ?? 'dry_run',
+        inputs: parsed.data.body ?? {},
+      };
+      const rawJson = JSON.stringify(payloadObj);
+      const signature = signWebhookPayload(secret, rawJson);
+
+      try {
+        const result = await verifyAndTriggerWebhook(db, agentId, rawJson, payloadObj, signature);
+        res.json(result);
+      } catch (err) {
+        if (err instanceof HttpError) {
+          res.status(err.status).json({ error: err.message });
+          return;
+        }
+        throw err;
+      }
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // POST /api/agents/:agentId/trigger-now
+  router.post('/:agentId/trigger-now', async (req, res, next) => {
+    try {
+      const agent = db.getAgent(paramStr(req.params.agentId));
+      if (!agent) {
+        res.status(404).json({ error: 'Agent not found' });
+        return;
+      }
+      const actor = extractActorContext(req);
+      const run = await fireScheduledAgentNow(db, agent, actor);
+      res.status(201).json(run);
     } catch (err) {
       next(err);
     }

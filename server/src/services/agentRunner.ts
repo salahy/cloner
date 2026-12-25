@@ -1,7 +1,9 @@
 import crypto from 'node:crypto';
+import vm from 'node:vm';
 import nodemailer from 'nodemailer';
 import type {
   AgentBlueprintStep,
+  AgentMemoryItem,
   AgentRun,
   AgentSpec,
   EnterpriseConnector,
@@ -11,10 +13,15 @@ import type {
   UserRole,
 } from '@cloner/shared';
 import { ClonerDatabase, createId, type InternalSettings } from '../db/database.js';
+import { dispatchDemoMcpJsonRpc } from '../routes/mcpDemo.js';
 import { DEFAULT_ACTOR, type ActorContext } from './actorContext.js';
 import { findBestConnectorForCapability } from './agentSynthesizer.js';
 import { callStructuredAI, getEffectiveProvider } from './aiProviders.js';
 import { appendAudit } from './auditService.js';
+import { runRealBrowserStep } from './browserRunner.js';
+import { searchKnowledge } from './knowledgeService.js';
+import { callMcpTool } from './mcpClient.js';
+import { assertSafeOutboundUrl, isSafeOutboundUrl } from './securityMiddleware.js';
 
 export class HttpError extends Error {
   public readonly status: number;
@@ -24,6 +31,11 @@ export class HttpError extends Error {
     this.name = 'HttpError';
     this.status = status;
   }
+}
+
+export interface RunExecutionOptions {
+  delegationDepth?: number;
+  parentRunId?: string;
 }
 
 interface ExecutionContext {
@@ -192,28 +204,7 @@ function extractEmailsFromField(raw: unknown): string[] {
 }
 
 function isSafeExternalHttpUrl(rawUrl: string): boolean {
-  try {
-    const parsed = new URL(rawUrl);
-    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
-    const host = parsed.hostname.toLowerCase();
-    if (
-      host === 'localhost' ||
-      host === '127.0.0.1' ||
-      host === '::1' ||
-      host === '0.0.0.0' ||
-      host.endsWith('.local') ||
-      host.endsWith('.internal') ||
-      host.startsWith('169.254.') ||
-      host.startsWith('10.') ||
-      host.startsWith('192.168.') ||
-      /^172\.(1[6-9]|2\d|3[01])\./.test(host)
-    ) {
-      return false;
-    }
-    return true;
-  } catch {
-    return false;
-  }
+  return isSafeOutboundUrl(rawUrl, { allowLocalhostForDemo: false });
 }
 
 function enrichEmailBody(
@@ -565,11 +556,15 @@ function evaluateObservedVariance(
 async function executeStepCapability(
   db: ClonerDatabase,
   agent: AgentSpec,
+  runId: string,
   step: AgentBlueprintStep,
   resolvedParams: Record<string, unknown>,
   mode: 'dry_run' | 'live',
   ctx: ExecutionContext,
-  settings: InternalSettings
+  settings: InternalSettings,
+  actor: ActorContext,
+  connector?: EnterpriseConnector,
+  options: RunExecutionOptions = {}
 ): Promise<{ outputSummary: string; artifacts: RunArtifact[]; contextPatch?: Record<string, unknown> }> {
   const mcPolicy = db.getPolicy('pol_maker_checker_wire');
   const policyThreshold = mcPolicy?.thresholdAmount ?? 25_000;
@@ -755,23 +750,36 @@ async function executeStepCapability(
         };
       }
 
+      // Non-CoreBank thick-client desktop app -> enqueue a real DesktopWorkerJob in SQLite!
       const script = buildDesktopAutomationScript(step, resolvedParams);
+      const workerJob = db.createWorkerJob({
+        agentId: agent.id,
+        runId,
+        stepId: step.id,
+        platform: agent.targetPlatform,
+        targetApp: appName,
+        actionScript: script,
+      });
+
       return {
-        outputSummary: `Prepared and verified native desktop automation payload for ${appName} (${String(
+        outputSummary: `Enqueued Desktop/VDI Worker Job ${workerJob.id} for ${appName} (${String(
           resolvedParams.targetElement ?? step.title
-        )}).`,
+        )}) — status: ${workerJob.status}.`,
         artifacts: [
+          {
+            label: `Desktop Worker Job (${workerJob.id})`,
+            type: 'json',
+            content: JSON.stringify({ mode, workerJob, params: resolvedParams }, null, 2),
+          },
           {
             label: `Desktop RPA Payload — ${appName}`,
             type: 'script',
             content: script,
           },
-          {
-            label: 'Structured Desktop Action Snapshot',
-            type: 'json',
-            content: JSON.stringify({ mode, ...resolvedParams }, null, 2),
-          },
         ],
+        contextPatch: {
+          worker_job_id: workerJob.id,
+        },
       };
     }
 
@@ -860,9 +868,101 @@ async function executeStepCapability(
     }
 
     case 'browser.automate': {
+      const appName = String(resolvedParams.appName ?? 'Compliance & Sanctions Portal');
+      const rawUrl = typeof resolvedParams.url === 'string' ? resolvedParams.url.trim() : '';
+      const isComplianceSandbox =
+        !rawUrl ||
+        rawUrl.startsWith('sandbox://') ||
+        rawUrl.includes('.internal') ||
+        rawUrl.includes('.local') ||
+        appName.toLowerCase().includes('compliance') ||
+        appName.toLowerCase().includes('sanctions');
+
+      if (!isComplianceSandbox) {
+        const externalAllowlist =
+          connector &&
+          connector.category !== 'compliance_portal' &&
+          connector.authType !== 'local_sandbox' &&
+          connector.allowedDomains.length > 0
+            ? connector.allowedDomains
+            : undefined;
+
+        // Always enforce SSRF Guard even in dry_run!
+        const validatedUrl = assertSafeOutboundUrl(rawUrl, {
+          allowLocalhostForDemo: false,
+          allowedDomains: externalAllowlist,
+        });
+        const script = buildBrowserAutomationScript(step, resolvedParams, null);
+
+        if (mode === 'live') {
+          const extracted = await runRealBrowserStep({
+            url: validatedUrl.toString(),
+            action: String(resolvedParams.action ?? 'extract_dom'),
+            allowedDomains: externalAllowlist,
+            uploadsDir: db.uploadsDir,
+          });
+          const artifacts: RunArtifact[] = [
+            {
+              label: `Headless Browser Extraction (${extracted.engine})`,
+              type: 'json',
+              content: JSON.stringify(extracted, null, 2),
+            },
+            {
+              label: `Playwright Execution Script — ${appName}`,
+              type: 'script',
+              content: script,
+            },
+          ];
+          if (extracted.screenshotUrl) {
+            artifacts.push({
+              label: `Captured Page Screenshot (${validatedUrl.hostname})`,
+              type: 'screenshot',
+              content: extracted.screenshotUrl,
+            });
+          }
+
+          return {
+            outputSummary: `Headless Browser (${extracted.engine}) visited ${extracted.finalUrl}: "${extracted.title}" (${extracted.links.length} link(s), ${extracted.textSummary.length} chars, ${extracted.latencyMs}ms).`,
+            artifacts,
+            contextPatch: {
+              browser_extract: extracted,
+              browser_title: extracted.title,
+            },
+          };
+        }
+
+        const dryPayload = {
+          mode: 'dry_run',
+          engine: 'ssrf-validated-dry-run',
+          url: validatedUrl.toString(),
+          hostname: validatedUrl.hostname,
+          title: `Validated Target (${validatedUrl.hostname})`,
+          links: [],
+          textSummary: `Dry-run validated external browser target ${validatedUrl.toString()} via SSRF Guard.`,
+        };
+
+        return {
+          outputSummary: `Dry-Run Browser Automation verified external target ${validatedUrl.toString()} via SSRF Guard.`,
+          artifacts: [
+            {
+              label: `Dry-Run Browser Plan (${validatedUrl.hostname})`,
+              type: 'json',
+              content: JSON.stringify(dryPayload, null, 2),
+            },
+            {
+              label: `Playwright Script — ${appName}`,
+              type: 'script',
+              content: script,
+            },
+          ],
+          contextPatch: {
+            browser_extract: dryPayload,
+          },
+        };
+      }
+
       const wireRef = extractWireRefCandidate(resolvedParams, ctx) ?? 'WR-88412';
       const wire = db.getWire(wireRef);
-      const appName = String(resolvedParams.appName ?? 'Compliance & Sanctions Portal');
       const script = buildBrowserAutomationScript(step, resolvedParams, wire);
 
       const counterparty =
@@ -1179,6 +1279,384 @@ async function executeStepCapability(
       };
     }
 
+    case 'mcp.call': {
+      const connectors = db.listConnectors();
+      const requestedConnId =
+        typeof resolvedParams.connectorId === 'string' && resolvedParams.connectorId.trim()
+          ? resolvedParams.connectorId.trim()
+          : undefined;
+      const mcpConnector =
+        (requestedConnId ? connectors.find((c) => c.id === requestedConnId) : undefined) ??
+        (connector && (connector.category === 'mcp_custom' || connector.capabilities.includes('mcp.call'))
+          ? connector
+          : undefined) ??
+        connectors.find((c) => c.id === 'conn_mcp_swift') ??
+        connectors.find((c) => c.capabilities.includes('mcp.call') || c.category === 'mcp_custom');
+
+      if (!mcpConnector) {
+        throw new Error('No MCP Server connector is configured in Admin Portal.');
+      }
+
+      const toolName = String(resolvedParams.toolName ?? 'swift_parse_mt103').trim();
+      const rawArgs =
+        resolvedParams.args && typeof resolvedParams.args === 'object'
+          ? (resolvedParams.args as Record<string, unknown>)
+          : {};
+
+      const decryptedSecret = db.getConnectorDecryptedSecret(mcpConnector.id);
+      const mcpResult = await callMcpTool(
+        mcpConnector,
+        toolName,
+        rawArgs,
+        (rpcReq) => dispatchDemoMcpJsonRpc(db, rpcReq),
+        decryptedSecret
+      );
+
+      if (!mcpResult.ok) {
+        throw new Error(mcpResult.error ?? `MCP tool "${toolName}" execution failed.`);
+      }
+
+      const patch: Record<string, unknown> = {
+        mcp_last_output: mcpResult.output,
+        [`mcp_${toolName}`]: mcpResult.output,
+      };
+      if (mcpResult.output && typeof mcpResult.output === 'object') {
+        const outObj = mcpResult.output as Record<string, unknown>;
+        if (typeof outObj.wireRef === 'string') {
+          patch.wire_ref = outObj.wireRef;
+          patch.reference_id = outObj.wireRef;
+        }
+        if (typeof outObj.counterparty === 'string') {
+          patch.counterparty_name = outObj.counterparty;
+        }
+        if (typeof outObj.varianceAmount === 'number') {
+          patch.variance_amount = outObj.varianceAmount;
+        }
+      }
+
+      return {
+        outputSummary: `MCP Tool "${toolName}" succeeded on ${mcpConnector.name} in ${mcpResult.latencyMs}ms.`,
+        artifacts: [
+          {
+            label: `MCP Tool Output (${toolName})`,
+            type: 'json',
+            content: JSON.stringify(
+              {
+                connectorId: mcpConnector.id,
+                connectorName: mcpConnector.name,
+                endpointUrl: mcpConnector.endpointUrl,
+                toolName,
+                args: rawArgs,
+                latencyMs: mcpResult.latencyMs,
+                output: mcpResult.output,
+              },
+              null,
+              2
+            ),
+          },
+        ],
+        contextPatch: patch,
+      };
+    }
+
+    case 'knowledge.search': {
+      const query = String(
+        resolvedParams.query ??
+          ctx.inputs.query ??
+          ctx.inputs.goal ??
+          ctx.inputs.objective ??
+          ctx.inputs.reference_id ??
+          step.title
+      ).trim();
+      const topK = Math.max(1, Math.min(10, Math.round(parseNumeric(resolvedParams.topK, 3))));
+      const citations = searchKnowledge(db, agent.id, query, topK);
+
+      return {
+        outputSummary:
+          citations.length > 0
+            ? `RAG Knowledge Search returned ${citations.length} cited match(es) for "${query.slice(
+                0,
+                80
+              )}" (top source: "${citations[0].docTitle}", score ${citations[0].score}).`
+            : `RAG Knowledge Search found 0 indexed matches for "${query.slice(0, 80)}".`,
+        artifacts: [
+          {
+            label: `Knowledge Base RAG Citations (${citations.length})`,
+            type: 'json',
+            content: JSON.stringify(
+              {
+                query,
+                topK,
+                matchCount: citations.length,
+                citations,
+              },
+              null,
+              2
+            ),
+          },
+        ],
+        contextPatch: {
+          knowledge_citations: citations,
+          knowledge_top_excerpt: citations[0]?.excerpt ?? '',
+        },
+      };
+    }
+
+    case 'memory.ops': {
+      const op = String(resolvedParams.operation ?? 'read_all').trim().toLowerCase();
+      const memKey = typeof resolvedParams.key === 'string' ? resolvedParams.key.trim() : '';
+      const memVal = typeof resolvedParams.value === 'string' ? resolvedParams.value.trim() : '';
+      const rawKind = String(resolvedParams.kind ?? 'episodic');
+      const memKind: AgentMemoryItem['kind'] =
+        rawKind === 'fact' || rawKind === 'preference' || rawKind === 'rule' || rawKind === 'episodic'
+          ? rawKind
+          : 'episodic';
+
+      let writtenItem: AgentMemoryItem | undefined;
+      if (op === 'write' && memKey && memVal) {
+        if (mode === 'live' || resolvedParams.persistInDryRun === true) {
+          writtenItem = db.upsertAgentMemory({
+            agentId: agent.id,
+            key: memKey,
+            value: memVal,
+            kind: memKind,
+            updatedBy: `${agent.name} (${actor.name})`,
+          });
+        }
+      }
+
+      const memories = db.listAgentMemories(agent.id);
+      const summary = writtenItem
+        ? `Persisted Long-Term Memory "${writtenItem.key}" (${writtenItem.kind}); ${memories.length} total memory item(s) active.`
+        : op === 'write' && memKey
+          ? `Dry-run validated Long-Term Memory write "${memKey}" (${memKind}); ${memories.length} existing memory item(s) loaded.`
+          : `Loaded ${memories.length} persistent Long-Term Memory item(s) for ${agent.name}.`;
+
+      return {
+        outputSummary: summary,
+        artifacts: [
+          {
+            label: `Agent Long-Term Memory (${memories.length} item${memories.length === 1 ? '' : 's'})`,
+            type: 'json',
+            content: JSON.stringify(
+              {
+                mode,
+                operation: op,
+                writtenItem: writtenItem ?? null,
+                memories,
+              },
+              null,
+              2
+            ),
+          },
+        ],
+        contextPatch: {
+          memories,
+          memory_count: memories.length,
+        },
+      };
+    }
+
+    case 'code.transform': {
+      const userCode =
+        typeof resolvedParams.code === 'string' && resolvedParams.code.trim().length > 0
+          ? resolvedParams.code
+          : `return { inputs: input, contextKeys: Object.keys(context), computedAt: new Date().toISOString() };`;
+
+      // Zero-host-reference VM isolation: parse inputs inside VM realm with codeGeneration disabled
+      const vmContext = vm.createContext(Object.create(null), {
+        codeGeneration: { strings: false, wasm: false },
+      });
+      const inputJson = JSON.stringify(ctx.inputs ?? {});
+      const contextJson = JSON.stringify(ctx.stepOutputs ?? {});
+      const paramsJson = JSON.stringify(resolvedParams.data ?? {});
+      const wrappedSource = `"use strict";
+const input = JSON.parse(${JSON.stringify(inputJson)});
+const context = JSON.parse(${JSON.stringify(contextJson)});
+const params = JSON.parse(${JSON.stringify(paramsJson)});
+const __transformResult = (function() {
+${userCode}
+})();
+JSON.stringify(__transformResult === undefined ? null : __transformResult);`;
+
+      const script = new vm.Script(wrappedSource, {
+        filename: `echoform-sandbox-${step.id}.js`,
+      });
+      const serialized = script.runInContext(vmContext, { timeout: 500 });
+      const parsedOutput: unknown =
+        typeof serialized === 'string' ? JSON.parse(serialized) : null;
+
+      const artifacts: RunArtifact[] = [
+        {
+          label: 'Sandboxed Transform Output (node:vm)',
+          type: 'json',
+          content: JSON.stringify(parsedOutput, null, 2),
+        },
+      ];
+
+      if (
+        Array.isArray(parsedOutput) &&
+        parsedOutput.length > 0 &&
+        parsedOutput.every((item) => item && typeof item === 'object' && !Array.isArray(item))
+      ) {
+        const cols = Object.keys(parsedOutput[0] as Record<string, unknown>);
+        const header = `| ${cols.join(' | ')} |`;
+        const sep = `| ${cols.map(() => '---').join(' | ')} |`;
+        const rows = (parsedOutput as Array<Record<string, unknown>>).map(
+          (r) => `| ${cols.map((c) => String(r[c] ?? '')).join(' | ')} |`
+        );
+        artifacts.push({
+          label: 'Computed Table Artifact',
+          type: 'table',
+          content: [header, sep, ...rows].join('\n'),
+        });
+      }
+
+      return {
+        outputSummary: `Executed sandboxed JavaScript transform (node:vm, 500ms cap, isolated globals) cleanly.`,
+        artifacts,
+        contextPatch: {
+          transform_output: parsedOutput,
+        },
+      };
+    }
+
+    case 'agent.delegate': {
+      const currentDepth = options.delegationDepth ?? 0;
+      if (currentDepth >= 2) {
+        throw new Error(
+          `Multi-agent delegation depth limit exceeded (depth=${currentDepth}, max=2) — cycle protection blocked recursive delegation.`
+        );
+      }
+
+      const requestedTargetId =
+        typeof resolvedParams.targetAgentId === 'string'
+          ? resolvedParams.targetAgentId.trim()
+          : '';
+      if (requestedTargetId && requestedTargetId === agent.id) {
+        throw new Error(
+          `Cycle protection blocked self-delegation on agent "${agent.name}" (${agent.id}).`
+        );
+      }
+
+      let targetAgent: AgentSpec | null = requestedTargetId
+        ? db.getAgent(requestedTargetId)
+        : null;
+
+      if (!targetAgent) {
+        const candidates = db
+          .listAgents()
+          .filter((a) => a.id !== agent.id && a.status === 'active');
+        const preferredOrder = [
+          'mcp_specialist',
+          'workflow_ops',
+          'data_analyst',
+          'conversational_rag',
+          'autonomous_react',
+        ];
+        targetAgent =
+          preferredOrder
+            .map((arch) => candidates.find((c) => c.archetype === arch))
+            .find(Boolean) ??
+          candidates[0] ??
+          null;
+      }
+
+      if (!targetAgent) {
+        throw new Error(
+          'No eligible specialist child agent found for delegation. Create a worker agent (e.g., MCP Specialist or Workflow Ops) first.'
+        );
+      }
+
+      const explicitChildInputs =
+        resolvedParams.childInputs && typeof resolvedParams.childInputs === 'object'
+          ? (resolvedParams.childInputs as Record<string, unknown>)
+          : {};
+      const childInputs: Record<string, unknown> = {
+        ...explicitChildInputs,
+        ...(ctx.inputs.reference_id && !explicitChildInputs.reference_id
+          ? { reference_id: ctx.inputs.reference_id }
+          : {}),
+        ...(ctx.inputs.counterparty_name && !explicitChildInputs.counterparty_name
+          ? { counterparty_name: ctx.inputs.counterparty_name }
+          : {}),
+        ...(resolvedParams.taskPrompt
+          ? { delegated_task: String(resolvedParams.taskPrompt) }
+          : {}),
+      };
+
+      const childRun = await startAgentRun(
+        db,
+        targetAgent,
+        { mode, inputs: childInputs },
+        settings,
+        actor,
+        {
+          delegationDepth: currentDepth + 1,
+          parentRunId: runId,
+        }
+      );
+
+      appendAudit(db, {
+        actorId: actor.id,
+        actorName: actor.name,
+        actorRole: actor.role,
+        appSource: 'runtime',
+        action: 'agent.delegated',
+        resourceType: 'run',
+        resourceId: childRun.id,
+        summary: `Supervisor "${agent.name}" delegated sub-task to "${targetAgent.name}" (child run ${childRun.id}, depth ${currentDepth + 1}, status=${childRun.status}).`,
+        outcome: childRun.status === 'failed' ? 'warning' : 'success',
+        metadata: {
+          parentAgentId: agent.id,
+          parentRunId: runId,
+          childAgentId: targetAgent.id,
+          childAgentName: targetAgent.name,
+          childRunId: childRun.id,
+          delegationDepth: currentDepth + 1,
+          childStatus: childRun.status,
+        },
+      });
+
+      const delegationReport = {
+        parentAgentId: agent.id,
+        parentRunId: runId,
+        delegationDepth: currentDepth + 1,
+        childAgentId: targetAgent.id,
+        childAgentName: targetAgent.name,
+        childArchetype: targetAgent.archetype ?? 'workflow_ops',
+        childRunId: childRun.id,
+        childStatus: childRun.status,
+        childSummary: childRun.summary,
+        childSteps: childRun.steps.map((s) => ({
+          order: s.order,
+          title: s.title,
+          capability: s.capability,
+          status: s.status,
+          outputSummary: s.outputSummary,
+        })),
+      };
+
+      return {
+        outputSummary: `Delegated to "${targetAgent.name}" (run ${childRun.id}, depth ${
+          currentDepth + 1
+        }) → ${childRun.status.toUpperCase()}: ${childRun.summary ?? 'Executed child steps.'}`,
+        artifacts: [
+          {
+            label: `Delegated Child Run (${targetAgent.name})`,
+            type: 'json',
+            content: JSON.stringify(delegationReport, null, 2),
+          },
+        ],
+        contextPatch: {
+          delegated_run_id: childRun.id,
+          delegated_agent_id: targetAgent.id,
+          delegated_agent_name: targetAgent.name,
+          delegated_status: childRun.status,
+        },
+      };
+    }
+
     case 'notify.user':
     case 'schedule.cron':
     default: {
@@ -1210,7 +1688,8 @@ async function advanceRunExecution(
   startIndex: number,
   skipApprovalAtStartIndex: boolean,
   settings: InternalSettings,
-  actor: ActorContext
+  actor: ActorContext,
+  options: RunExecutionOptions = {}
 ): Promise<AgentRun> {
   const ctx = buildEffectiveContext(agent, run.inputs, run.steps);
   const connectors = db.listConnectors();
@@ -1428,11 +1907,15 @@ async function advanceRunExecution(
       const outcome = await executeStepCapability(
         db,
         agent,
+        run.id,
         bpStep,
         resolvedParams,
         run.mode,
         ctx,
-        settings
+        settings,
+        actor,
+        connector,
+        options
       );
       const finishedMs = Date.now();
       stepLog.status = 'completed';
@@ -1521,7 +2004,8 @@ export async function startAgentRun(
   agent: AgentSpec,
   payload: { mode: 'dry_run' | 'live'; inputs: Record<string, unknown> },
   settings: InternalSettings,
-  actor: ActorContext = DEFAULT_ACTOR
+  actor: ActorContext = DEFAULT_ACTOR,
+  options: RunExecutionOptions = {}
 ): Promise<AgentRun> {
   const startedAt = new Date().toISOString();
   const connectors = db.listConnectors();
@@ -1568,10 +2052,12 @@ export async function startAgentRun(
       agentId: agent.id,
       agentEnvironment: agent.environment,
       mode: payload.mode,
+      delegationDepth: options.delegationDepth ?? 0,
+      parentRunId: options.parentRunId,
     },
   });
 
-  return advanceRunExecution(db, agent, run, 0, false, settings, actor);
+  return advanceRunExecution(db, agent, run, 0, false, settings, actor, options);
 }
 
 export async function decideRunApproval(

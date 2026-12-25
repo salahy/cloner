@@ -1,0 +1,45 @@
+services:
+  echoform:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: echoform-control-plane:3.0
+    container_name: echoform-control-plane
+    restart: unless-stopped
+    init: true
+    ports:
+      - "${PORT:-4100}:4100"
+    environment:
+      NODE_ENV: "${NODE_ENV:-production}"
+      PORT: "4100"
+      HOST: "0.0.0.0"
+      ECHOFORM_AUTH_MODE: "${ECHOFORM_AUTH_MODE:-enforced}"
+      ECHOFORM_MASTER_KEY: "${ECHOFORM_MASTER_KEY:-}"
+      ECHOFORM_SESSION_SECRET: "${ECHOFORM_SESSION_SECRET:-}"
+      CLONER_DB_PATH: "/app/server/data/cloner.sqlite"
+      CLONER_UPLOADS_DIR: "/app/server/uploads"
+      GEMINI_API_KEY: "${GEMINI_API_KEY:-}"
+      OPENAI_API_KEY: "${OPENAI_API_KEY:-}"
+      ANTHROPIC_API_KEY: "${ANTHROPIC_API_KEY:-}"
+      SMTP_HOST: "${SMTP_HOST:-}"
+      SMTP_PORT: "${SMTP_PORT:-587}"
+      SMTP_USER: "${SMTP_USER:-}"
+      SMTP_PASS: "${SMTP_PASS:-}"
+      SMTP_FROM: "${SMTP_FROM:-}"
+    volumes:
+      - echoform_data:/app/server/data
+      - echoform_uploads:/app/server/uploads
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:4100/api/ready"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+volumes:
+  echoform_data:
+    driver: local
+  echoform_uploads:
+    driver: local

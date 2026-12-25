@@ -2,8 +2,20 @@ import { Router } from 'express';
 import { z } from 'zod';
 import type { EnterpriseConnector } from '@cloner/shared';
 import type { ClonerDatabase } from '../db/database.js';
+import { dispatchDemoMcpJsonRpc } from './mcpDemo.js';
 import { extractActorContext } from '../services/actorContext.js';
 import { appendAudit, verifyAuditChain } from '../services/auditService.js';
+import { hashPassword } from '../services/cryptoService.js';
+import {
+  callMcpTool,
+  discoverMcpTools,
+  isLocalDemoMcpEndpoint,
+} from '../services/mcpClient.js';
+import { isSafeOutboundUrl } from '../services/securityMiddleware.js';
+import {
+  buildProductionReadinessReport,
+  getSchedulerStatus,
+} from '../services/triggerEngine.js';
 
 function paramStr(val: string | string[] | undefined): string {
   return Array.isArray(val) ? (val[0] ?? '') : (val ?? '');
@@ -21,6 +33,11 @@ const capabilityEnum = z.enum([
   'llm.reason',
   'notify.user',
   'schedule.cron',
+  'mcp.call',
+  'agent.delegate',
+  'knowledge.search',
+  'memory.ops',
+  'code.transform',
 ]);
 
 const categoryEnum = z.enum([
@@ -75,6 +92,11 @@ const updateConnectorSchema = z.object({
   config: z.record(z.string()).optional(),
 });
 
+const mcpCallSchema = z.object({
+  toolName: z.string().trim().min(1).max(120),
+  args: z.record(z.unknown()).default({}),
+});
+
 const updatePolicySchema = z.object({
   enabled: z.boolean().optional(),
   enforcement: z.enum(['block', 'require_approval', 'redact', 'audit_only']).optional(),
@@ -100,25 +122,22 @@ const updateSecuritySchema = z.object({
   siemEndpoint: z.string().trim().max(400).optional(),
 });
 
+const createUserSchema = z.object({
+  email: z.string().trim().email().max(200),
+  name: z.string().trim().min(2).max(120),
+  password: z.string().min(8).max(200),
+  role: z.enum(['maker', 'checker', 'admin', 'auditor']),
+  title: z.string().trim().max(160).optional(),
+  department: z.string().trim().max(160).optional(),
+});
+
 function isPublicHttpProbeUrl(rawUrl: string): boolean {
+  if (!isSafeOutboundUrl(rawUrl, { allowLocalhostForDemo: false })) {
+    return false;
+  }
   try {
     const parsed = new URL(rawUrl);
-    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
-    const host = parsed.hostname.toLowerCase();
-    if (
-      host === 'localhost' ||
-      host === '127.0.0.1' ||
-      host === '::1' ||
-      host.endsWith('.internal') ||
-      host.endsWith('.local') ||
-      host.endsWith('.example') ||
-      host.startsWith('10.') ||
-      host.startsWith('192.168.') ||
-      host.startsWith('169.254.') ||
-      /^172\.(1[6-9]|2\d|3[01])\./.test(host)
-    ) {
-      return false;
-    }
+    if (parsed.hostname.toLowerCase().endsWith('.example')) return false;
     return true;
   } catch {
     return false;
@@ -270,6 +289,17 @@ export function createAdminRouter(db: ClonerDatabase): Router {
         ok = true;
         status = 'sandbox_live';
         message = `Live Meridian Bank Sandbox verified: ${sandbox.mails.length} mail(s), ${sandbox.wires.length} Nostro wire(s), ${sandbox.reconEntries.length} recon row(s), ${sandbox.complianceCases.length} compliance case(s).`;
+      } else if (isLocalDemoMcpEndpoint(connector.endpointUrl)) {
+        const discovery = await discoverMcpTools(
+          connector,
+          (rpcReq) => dispatchDemoMcpJsonRpc(db, rpcReq),
+          db.getConnectorDecryptedSecret(connector.id)
+        );
+        ok = true;
+        status = 'connected';
+        message = `Live MCP JSON-RPC 2.0 server "${discovery.serverName}" responded (${discovery.tools.length} tools: ${discovery.tools
+          .map((t) => t.name)
+          .join(', ')}).`;
       } else {
         let parsedUrl: URL | null = null;
         try {
@@ -281,7 +311,7 @@ export function createAdminRouter(db: ClonerDatabase): Router {
         if (!parsedUrl) {
           ok = false;
           status = 'degraded';
-          message = `Invalid endpoint URL "${connector.endpointUrl}". Expected valid https:// or sandbox:// URI.`;
+          message = `Invalid endpoint URL "${connector.endpointUrl}". Expected valid https://, sandbox://, or /api/mcp/demo URI.`;
         } else if (!connector.vaultSecretPath.trim() && !connector.hasSecretConfigured) {
           ok = false;
           status = 'degraded';
@@ -336,6 +366,123 @@ export function createAdminRouter(db: ClonerDatabase): Router {
         message,
         connector: updated,
       });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // ==================== REAL MCP JSON-RPC 2.0 DISCOVERY & TOOL CALL ====================
+
+  // POST /api/admin/connectors/:id/mcp-discover
+  router.post('/connectors/:id/mcp-discover', async (req, res, next) => {
+    try {
+      const id = paramStr(req.params.id);
+      const connector = db.getConnector(id);
+      if (!connector) {
+        res.status(404).json({ error: 'Connector not found' });
+        return;
+      }
+      if (!connector.enabled) {
+        res.status(403).json({ error: `Connector "${connector.name}" is disabled.` });
+        return;
+      }
+
+      const secret = db.getConnectorDecryptedSecret(connector.id);
+      let discovery;
+      try {
+        discovery = await discoverMcpTools(
+          connector,
+          (rpcReq) => dispatchDemoMcpJsonRpc(db, rpcReq),
+          secret
+        );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        res.status(400).json({ error: msg });
+        return;
+      }
+
+      db.updateConnector(id, {
+        status: 'connected',
+        lastTestedAt: discovery.discoveredAt,
+        lastTestMessage: `MCP ${discovery.protocolVersion}: discovered ${discovery.tools.length} tool(s) in ${discovery.latencyMs}ms.`,
+      });
+
+      const actor = extractActorContext(req);
+      appendAudit(db, {
+        actorId: actor.id,
+        actorName: actor.name,
+        actorRole: actor.role,
+        appSource: 'admin',
+        action: 'mcp.discovered',
+        resourceType: 'connector',
+        resourceId: id,
+        summary: `Discovered ${discovery.tools.length} MCP tool(s) from "${connector.name}" (${discovery.serverName}).`,
+        outcome: 'success',
+        metadata: {
+          endpointUrl: connector.endpointUrl,
+          protocolVersion: discovery.protocolVersion,
+          tools: discovery.tools.map((t) => t.name),
+          latencyMs: discovery.latencyMs,
+        },
+      });
+
+      res.json(discovery);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // POST /api/admin/connectors/:id/mcp-call
+  router.post('/connectors/:id/mcp-call', async (req, res, next) => {
+    try {
+      const id = paramStr(req.params.id);
+      const connector = db.getConnector(id);
+      if (!connector) {
+        res.status(404).json({ error: 'Connector not found' });
+        return;
+      }
+      if (!connector.enabled) {
+        res.status(403).json({ error: `Connector "${connector.name}" is disabled.` });
+        return;
+      }
+
+      const parsed = mcpCallSchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        res.status(400).json({
+          error: parsed.error.issues[0]?.message ?? 'toolName and args are required',
+        });
+        return;
+      }
+
+      const secret = db.getConnectorDecryptedSecret(connector.id);
+      const result = await callMcpTool(
+        connector,
+        parsed.data.toolName,
+        parsed.data.args,
+        (rpcReq) => dispatchDemoMcpJsonRpc(db, rpcReq),
+        secret
+      );
+
+      const actor = extractActorContext(req);
+      appendAudit(db, {
+        actorId: actor.id,
+        actorName: actor.name,
+        actorRole: actor.role,
+        appSource: 'admin',
+        action: 'mcp.tool_called',
+        resourceType: 'connector',
+        resourceId: id,
+        summary: `Invoked MCP tool "${parsed.data.toolName}" on "${connector.name}" (${result.ok ? 'OK' : 'ERROR'}, ${result.latencyMs}ms).`,
+        outcome: result.ok ? 'success' : 'warning',
+        metadata: {
+          toolName: parsed.data.toolName,
+          ok: result.ok,
+          latencyMs: result.latencyMs,
+          error: result.error,
+        },
+      });
+
+      res.json(result);
     } catch (err) {
       next(err);
     }
@@ -426,6 +573,97 @@ export function createAdminRouter(db: ClonerDatabase): Router {
       });
 
       res.json(updated);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // ==================== ENTERPRISE RBAC USERS (Admin RBAC Enforced!) ====================
+
+  router.get('/users', (_req, res, next) => {
+    try {
+      res.json(db.listUsers());
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.post('/users', (req, res, next) => {
+    try {
+      const actor = extractActorContext(req);
+      if (actor.role !== 'admin') {
+        const msg = `Admin RBAC Enforcement: ${actor.name} (${actor.role}) is not authorized to create enterprise users. Sign in as an Admin.`;
+        appendAudit(db, {
+          actorId: actor.id,
+          actorName: actor.name,
+          actorRole: actor.role,
+          appSource: 'admin',
+          action: 'user.create_blocked',
+          resourceType: 'security',
+          resourceId: 'users',
+          summary: msg,
+          outcome: 'blocked',
+          metadata: { attemptedRole: actor.role },
+        });
+        res.status(403).json({ error: msg });
+        return;
+      }
+
+      const parsed = createUserSchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        res.status(400).json({
+          error: parsed.error.issues[0]?.message ?? 'Invalid user payload (password min 8 chars)',
+        });
+        return;
+      }
+
+      if (db.getUserByEmail(parsed.data.email)) {
+        res.status(409).json({ error: `A user with email "${parsed.data.email}" already exists.` });
+        return;
+      }
+
+      const created = db.createUser({
+        email: parsed.data.email,
+        name: parsed.data.name,
+        passwordHash: hashPassword(parsed.data.password),
+        role: parsed.data.role,
+        title: parsed.data.title ?? '',
+        department: parsed.data.department ?? '',
+        active: true,
+      });
+
+      appendAudit(db, {
+        actorId: actor.id,
+        actorName: actor.name,
+        actorRole: actor.role,
+        appSource: 'admin',
+        action: 'user.created',
+        resourceType: 'security',
+        resourceId: created.id,
+        summary: `Admin ${actor.name} provisioned enterprise user ${created.name} (${created.email}, role=${created.role}).`,
+        outcome: 'success',
+        metadata: { email: created.email, role: created.role, department: created.department },
+      });
+
+      res.status(201).json(created);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // ==================== SCHEDULER & PRODUCTION READINESS ====================
+
+  router.get('/scheduler', (_req, res, next) => {
+    try {
+      res.json(getSchedulerStatus(db));
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.get('/readiness', (_req, res, next) => {
+    try {
+      res.json(buildProductionReadinessReport(db));
     } catch (err) {
       next(err);
     }

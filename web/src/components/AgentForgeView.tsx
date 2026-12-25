@@ -5,6 +5,7 @@ import {
   ArrowLeft,
   ArrowUpRight,
   Bell,
+  BookOpen,
   Bot,
   Check,
   CheckCircle2,
@@ -12,6 +13,7 @@ import {
   Code2,
   Copy,
   Cpu,
+  Database,
   Download,
   Edit3,
   FileCode2,
@@ -20,8 +22,11 @@ import {
   Globe,
   Layers,
   Mail,
+  MessageSquare,
   Monitor,
+  Network,
   Play,
+  Plug,
   RefreshCw,
   Rocket,
   Save,
@@ -31,6 +36,7 @@ import {
   Table2,
   Terminal,
   UserCheck,
+  Webhook,
   Wrench,
   XCircle,
 } from 'lucide-react';
@@ -51,6 +57,19 @@ import type {
 } from '@cloner/shared';
 import { api } from '../api/client';
 import { VisualBlueprintGraph } from './VisualBlueprintGraph';
+import { AgentChatPanel } from './AgentChatPanel';
+import { AgentKnowledgeMemoryPanel } from './AgentKnowledgeMemoryPanel';
+import { AgentTriggersPanel } from './AgentTriggersPanel';
+import { formatArchetypeLabel } from '../utils/archetypeLabels';
+
+export type DossierTab =
+  | 'overview'
+  | 'chat'
+  | 'knowledge'
+  | 'triggers'
+  | 'console'
+  | 'prompt'
+  | 'export';
 
 export interface AgentForgeViewProps {
   agent: AgentSpec;
@@ -67,8 +86,6 @@ export interface AgentForgeViewProps {
   onToast: (message: string, isError?: boolean) => void;
 }
 
-type DossierTab = 'overview' | 'prompt' | 'console' | 'export';
-
 const CAPABILITY_META: Record<
   AgentCapability,
   { label: string; tagClass: string }
@@ -84,6 +101,11 @@ const CAPABILITY_META: Record<
   'llm.reason': { label: 'AI Reasoning', tagClass: 'tag-ready' },
   'notify.user': { label: 'Notify User', tagClass: 'tag-amber' },
   'schedule.cron': { label: 'Schedule Cron', tagClass: '' },
+  'mcp.call': { label: 'MCP Tool', tagClass: 'tag-slate' },
+  'agent.delegate': { label: 'Sub-Agent', tagClass: 'tag-amber' },
+  'knowledge.search': { label: 'RAG Search', tagClass: 'tag-ready' },
+  'memory.ops': { label: 'Memory', tagClass: 'tag-ready' },
+  'code.transform': { label: 'Code / Data', tagClass: 'tag-slate' },
 };
 
 const EXPORT_FORMATS: Array<{
@@ -149,6 +171,16 @@ function CapabilityIcon({ capability }: { capability: AgentCapability }) {
       return <Bell size={12} />;
     case 'schedule.cron':
       return <Clock size={12} />;
+    case 'mcp.call':
+      return <Plug size={12} />;
+    case 'agent.delegate':
+      return <Network size={12} />;
+    case 'knowledge.search':
+      return <BookOpen size={12} />;
+    case 'memory.ops':
+      return <Database size={12} />;
+    case 'code.transform':
+      return <Code2 size={12} />;
   }
 }
 
@@ -221,6 +253,125 @@ function formatRunDuration(run: AgentRun): string {
   return `${totalMs}ms`;
 }
 
+function parseTableArtifact(
+  content: string
+): { columns: string[]; rows: string[][] } | null {
+  const trimmed = content.trim();
+  if (!trimmed) return null;
+
+  // 1. JSON array of objects OR { columns/headers, rows }
+  if (trimmed.startsWith('[') || trimmed.startsWith('{')) {
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        if (typeof parsed[0] === 'object' && parsed[0] !== null && !Array.isArray(parsed[0])) {
+          const colSet = new Set<string>();
+          for (const item of parsed) {
+            if (item && typeof item === 'object' && !Array.isArray(item)) {
+              for (const k of Object.keys(item as Record<string, unknown>)) {
+                colSet.add(k);
+              }
+            }
+          }
+          const columns = Array.from(colSet);
+          const rows = parsed.map((item) => {
+            const rec = (item ?? {}) as Record<string, unknown>;
+            return columns.map((col) => {
+              const val = rec[col];
+              if (val === undefined || val === null) return '';
+              return typeof val === 'object' ? JSON.stringify(val) : String(val);
+            });
+          });
+          if (columns.length > 0) return { columns, rows };
+        }
+      } else if (parsed && typeof parsed === 'object') {
+        const obj = parsed as Record<string, unknown>;
+        const colsRaw = Array.isArray(obj.columns)
+          ? obj.columns
+          : Array.isArray(obj.headers)
+            ? obj.headers
+            : null;
+        const rowsRaw = Array.isArray(obj.rows) ? obj.rows : null;
+        if (colsRaw && rowsRaw) {
+          const columns = colsRaw.map((c) => String(c));
+          const rows = rowsRaw.map((r) => {
+            if (Array.isArray(r)) {
+              return columns.map((_, idx) =>
+                r[idx] === undefined || r[idx] === null ? '' : String(r[idx])
+              );
+            }
+            if (r && typeof r === 'object') {
+              const rec = r as Record<string, unknown>;
+              return columns.map((col) =>
+                rec[col] === undefined || rec[col] === null
+                  ? ''
+                  : String(rec[col])
+              );
+            }
+            return [String(r)];
+          });
+          if (columns.length > 0) return { columns, rows };
+        }
+      }
+    } catch {
+      // fall through to markdown / CSV parsers
+    }
+  }
+
+  // 2. Markdown pipe table
+  const lines = trimmed
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  if (lines.length >= 2 && lines[0].includes('|') && lines[1].includes('|')) {
+    const splitPipe = (line: string) =>
+      line
+        .replace(/^\|/, '')
+        .replace(/\|$/, '')
+        .split('|')
+        .map((cell) => cell.trim());
+    const columns = splitPipe(lines[0]);
+    const isSeparator = /^[\s|:-]+$/.test(lines[1]);
+    const dataLines = isSeparator ? lines.slice(2) : lines.slice(1);
+    if (columns.length > 1 && dataLines.length > 0) {
+      return {
+        columns,
+        rows: dataLines.map((l) => {
+          const cells = splitPipe(l);
+          return columns.map((_, idx) => cells[idx] ?? '');
+        }),
+      };
+    }
+  }
+
+  // 3. Simple CSV
+  if (lines.length >= 2 && lines[0].includes(',')) {
+    const columns = lines[0].split(',').map((c) => c.trim().replace(/^"|"$/g, ''));
+    if (columns.length > 1) {
+      const rows = lines.slice(1).map((line) => {
+        const cells = line.split(',').map((c) => c.trim().replace(/^"|"$/g, ''));
+        return columns.map((_, idx) => cells[idx] ?? '');
+      });
+      return { columns, rows };
+    }
+  }
+
+  return null;
+}
+
+function normalizeScreenshotSrc(content: string): string {
+  const trimmed = content.trim();
+  if (
+    trimmed.startsWith('data:image/') ||
+    trimmed.startsWith('http://') ||
+    trimmed.startsWith('https://') ||
+    trimmed.startsWith('/')
+  ) {
+    return trimmed;
+  }
+  return `data:image/png;base64,${trimmed}`;
+}
+
 function ArtifactViewer({
   artifact,
   onCopy,
@@ -228,6 +379,11 @@ function ArtifactViewer({
   artifact: RunArtifact;
   onCopy: (text: string, label: string) => void;
 }) {
+  const parsedTable = useMemo(
+    () => (artifact.type === 'table' ? parseTableArtifact(artifact.content) : null),
+    [artifact.type, artifact.content]
+  );
+
   return (
     <div className="artifact-card">
       <div className="artifact-card-head">
@@ -246,7 +402,40 @@ function ArtifactViewer({
           Copy
         </button>
       </div>
-      <pre className="artifact-card-body">{artifact.content}</pre>
+      {artifact.type === 'screenshot' ? (
+        <div className="artifact-screenshot-wrap">
+          <img
+            src={normalizeScreenshotSrc(artifact.content)}
+            alt={artifact.label}
+            className="artifact-screenshot-img"
+          />
+        </div>
+      ) : parsedTable ? (
+        <div className="artifact-table-wrap">
+          <table className="live-table">
+            <thead>
+              <tr>
+                {parsedTable.columns.map((col, idx) => (
+                  <th key={`${col}-${idx}`}>{col}</th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {parsedTable.rows.map((row, rIdx) => (
+                <tr key={rIdx}>
+                  {row.map((cell, cIdx) => (
+                    <td key={cIdx} className="mono">
+                      {cell}
+                    </td>
+                  ))}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      ) : (
+        <pre className="artifact-card-body">{artifact.content}</pre>
+      )}
     </div>
   );
 }
@@ -637,6 +826,17 @@ export function AgentForgeView({
     el?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
   }
 
+  function handleExternalRunTriggered(run: AgentRun) {
+    setRuns((prev) => [run, ...prev.filter((r) => r.id !== run.id)]);
+    setSelectedRunId(run.id);
+    void onRunMutated?.();
+  }
+
+  function handleOpenRunInConsole(runId: string) {
+    setSelectedRunId(runId);
+    setActiveTab('console');
+  }
+
   return (
     <div className="forge-stage">
       {/* Executive Agent Dossier Header */}
@@ -654,6 +854,9 @@ export function AgentForgeView({
               <div className="dossier-name-row">
                 <h1 className="dossier-name">{agent.name}</h1>
                 <span className="dossier-codename">{agent.codename}</span>
+                <span className="tag tag-slate">
+                  {formatArchetypeLabel(agent.archetype)}
+                </span>
                 <span className="tag">v{agent.version}</span>
                 <span
                   className={`tag mono ${
@@ -768,18 +971,40 @@ export function AgentForgeView({
             onClick={() => setActiveTab('overview')}
           >
             <Layers size={14} />
-            Overview & Blueprint
+            Overview &amp; Blueprint
           </button>
           <button
-            id="agent-tab-prompt"
+            id="agent-tab-chat"
             type="button"
             role="tab"
-            aria-selected={activeTab === 'prompt'}
-            className={`dossier-tab ${activeTab === 'prompt' ? 'is-active' : ''}`}
-            onClick={() => setActiveTab('prompt')}
+            aria-selected={activeTab === 'chat'}
+            className={`dossier-tab ${activeTab === 'chat' ? 'is-active' : ''}`}
+            onClick={() => setActiveTab('chat')}
           >
-            <FileText size={14} />
-            System Prompt & Specs
+            <MessageSquare size={14} />
+            Chat &amp; Copilot
+          </button>
+          <button
+            id="agent-tab-knowledge"
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'knowledge'}
+            className={`dossier-tab ${activeTab === 'knowledge' ? 'is-active' : ''}`}
+            onClick={() => setActiveTab('knowledge')}
+          >
+            <BookOpen size={14} />
+            Knowledge &amp; Memory
+          </button>
+          <button
+            id="agent-tab-triggers"
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'triggers'}
+            className={`dossier-tab ${activeTab === 'triggers' ? 'is-active' : ''}`}
+            onClick={() => setActiveTab('triggers')}
+          >
+            <Webhook size={14} />
+            Triggers &amp; Webhooks
           </button>
           <button
             id="agent-tab-console"
@@ -790,12 +1015,23 @@ export function AgentForgeView({
             onClick={() => setActiveTab('console')}
           >
             <Terminal size={14} />
-            Run & Test Console
+            Run &amp; Test Console
             {runs.some((r) => r.status === 'awaiting_approval') && (
               <span className="tag tag-amber" style={{ marginLeft: 4 }}>
                 Approval Pending
               </span>
             )}
+          </button>
+          <button
+            id="agent-tab-prompt"
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'prompt'}
+            className={`dossier-tab ${activeTab === 'prompt' ? 'is-active' : ''}`}
+            onClick={() => setActiveTab('prompt')}
+          >
+            <FileText size={14} />
+            System Prompt &amp; Specs
           </button>
           <button
             id="agent-tab-export"
@@ -806,10 +1042,37 @@ export function AgentForgeView({
             onClick={() => setActiveTab('export')}
           >
             <FileCode2 size={14} />
-            Export & Deploy (5)
+            Export &amp; Deploy (5)
           </button>
         </div>
       </section>
+
+      {/* TAB: CHAT & COPILOT */}
+      {activeTab === 'chat' && (
+        <AgentChatPanel
+          agent={agent}
+          onRunTriggered={handleExternalRunTriggered}
+          onOpenRunConsole={handleOpenRunInConsole}
+          onToast={onToast}
+        />
+      )}
+
+      {/* TAB: KNOWLEDGE & MEMORY */}
+      {activeTab === 'knowledge' && (
+        <AgentKnowledgeMemoryPanel agent={agent} onToast={onToast} />
+      )}
+
+      {/* TAB: TRIGGERS & WEBHOOKS */}
+      {activeTab === 'triggers' && (
+        <AgentTriggersPanel
+          key={agent.id}
+          agent={agent}
+          onAgentUpdated={onAgentUpdated}
+          onRunTriggered={handleExternalRunTriggered}
+          onOpenRunConsole={handleOpenRunInConsole}
+          onToast={onToast}
+        />
+      )}
 
       {/* TAB 1: OVERVIEW & BLUEPRINT */}
       {activeTab === 'overview' && (
@@ -2062,7 +2325,10 @@ export function AgentForgeView({
                                 open={
                                   step.status === 'awaiting_approval' ||
                                   step.artifacts.some(
-                                    (a) => a.type === 'email_preview'
+                                    (a) =>
+                                      a.type === 'email_preview' ||
+                                      a.type === 'screenshot' ||
+                                      a.type === 'table'
                                   )
                                 }
                               >

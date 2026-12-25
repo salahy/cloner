@@ -9,16 +9,20 @@ import {
   Plus,
   Search,
   ShieldAlert,
+  Sparkles,
   Trash2,
   X,
 } from 'lucide-react';
 import type { AgentSpec, ExportBundle } from '@cloner/shared';
 import { api } from '../api/client';
+import { formatArchetypeLabel } from '../utils/archetypeLabels';
+import { UniversalAgentCreatorModal } from './UniversalAgentCreatorModal';
 
 export interface AgentsRosterProps {
   agents: AgentSpec[];
   loading: boolean;
   onInspectAgent: (agent: AgentSpec) => void;
+  onAgentCreated: (agent: AgentSpec) => void;
   onDeleteAgent: (agentId: string) => Promise<void>;
   onNewCapture: () => void;
   onToast: (message: string, isError?: boolean) => void;
@@ -59,6 +63,7 @@ export function AgentsRoster({
   agents,
   loading,
   onInspectAgent,
+  onAgentCreated,
   onDeleteAgent,
   onNewCapture,
   onToast,
@@ -69,6 +74,7 @@ export function AgentsRoster({
   );
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [showCreatorModal, setShowCreatorModal] = useState(false);
 
   // Quick export modal state
   const [exportAgent, setExportAgent] = useState<AgentSpec | null>(null);
@@ -90,7 +96,8 @@ export function AgentsRoster({
         a.codename.toLowerCase().includes(q) ||
         a.tagline.toLowerCase().includes(q) ||
         a.description.toLowerCase().includes(q) ||
-        a.targetPlatform.toLowerCase().includes(q)
+        a.targetPlatform.toLowerCase().includes(q) ||
+        formatArchetypeLabel(a.archetype).toLowerCase().includes(q)
       );
     });
   }, [agents, query, statusFilter]);
@@ -169,13 +176,22 @@ export function AgentsRoster({
         </div>
         <div className="stage-actions">
           <button
-            id="btn-roster-new-capture"
+            id="btn-create-universal-agent"
             type="button"
             className="btn btn-primary"
+            onClick={() => setShowCreatorModal(true)}
+          >
+            <Sparkles size={15} />
+            + New Universal AI Agent
+          </button>
+          <button
+            id="btn-roster-new-capture"
+            type="button"
+            className="btn"
             onClick={onNewCapture}
           >
             <Plus size={15} />
-            Capture New Workflow
+            Clone New Workflow
           </button>
         </div>
       </div>
@@ -187,7 +203,7 @@ export function AgentsRoster({
             id="agents-search-input"
             type="search"
             className="input"
-            placeholder="Search agents by name, codename, or platform…"
+            placeholder="Search agents by name, codename, archetype, or platform…"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
           />
@@ -227,17 +243,27 @@ export function AgentsRoster({
             </h3>
             <p>
               {agents.length === 0
-                ? 'Record a workflow in Echoform Capture, complete the redacted handoff, and forge your first executable AI agent in Echoform Workforce.'
+                ? 'Create any of the 8 Universal AI Agent archetypes directly or record a workflow in Echoform Capture.'
                 : 'Clear your search query or select a different status filter.'}
             </p>
-            <button
-              type="button"
-              className="btn btn-primary"
-              onClick={onNewCapture}
-            >
-              <Plus size={15} />
-              Launch Echoform Capture
-            </button>
+            <div className="stage-actions">
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={() => setShowCreatorModal(true)}
+              >
+                <Sparkles size={15} />
+                + New Universal AI Agent
+              </button>
+              <button
+                type="button"
+                className="btn"
+                onClick={onNewCapture}
+              >
+                <Plus size={15} />
+                Launch Echoform Capture
+              </button>
+            </div>
           </div>
         </div>
       ) : (
@@ -287,7 +313,10 @@ export function AgentsRoster({
                   </div>
 
                   <div className="card-stats">
-                    <span className="tag tag-slate">{agent.targetPlatform}</span>
+                    <span className="tag tag-slate">
+                      {formatArchetypeLabel(agent.archetype)}
+                    </span>
+                    <span className="tag">{agent.targetPlatform}</span>
                     <span className="tag">{agent.blueprint.length} steps</span>
                     <span className="tag">{agent.tools.length} tools</span>
                     {approvalCount > 0 && (
@@ -442,6 +471,18 @@ export function AgentsRoster({
           </div>
         </div>
       )}
+
+      {/* Universal 8-Archetype AI Agent Creator Modal */}
+      <UniversalAgentCreatorModal
+        open={showCreatorModal}
+        agents={agents}
+        onClose={() => setShowCreatorModal(false)}
+        onAgentCreated={(created) => {
+          setShowCreatorModal(false);
+          onAgentCreated(created);
+        }}
+        onToast={onToast}
+      />
     </div>
   );
 }

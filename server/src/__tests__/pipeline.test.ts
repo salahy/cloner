@@ -4,24 +4,39 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { Server } from 'node:http';
+import { DatabaseSync } from 'node:sqlite';
 import { createApp } from '../app.js';
-import type { ClonerDatabase } from '../db/database.js';
+import { ClonerDatabase } from '../db/database.js';
+import { decryptSecret, signWebhookPayload } from '../services/cryptoService.js';
+import { matchesCronExpression } from '../services/triggerEngine.js';
 import type {
+  AgentArchetypeTemplate,
+  AgentChatMessage,
+  AgentKnowledgeDoc,
+  AgentMemoryItem,
   AgentRun,
   AgentSpec,
   AuditLogEntry,
   AuditVerificationResult,
+  AuthSessionState,
+  AuthUser,
   ClarificationQuestion,
   DemoPresetInfo,
+  DesktopWorkerJob,
   EnterpriseConnector,
   ExportBundle,
   GovernancePolicy,
   LiveSandboxState,
+  McpDiscoveryResult,
+  McpToolCallResult,
   PendingApprovalItem,
+  ProductionReadinessReport,
   ProviderSettings,
   RecordingSession,
   RecordingSessionSummary,
+  SchedulerStatus,
   SecurityGovernanceConfig,
+  WebhookConfigInfo,
   WorkflowAnalysis,
 } from '@cloner/shared';
 
@@ -613,4 +628,743 @@ describe('Echoform Full Enterprise & Multi-Platform Pipeline Integration Tests',
     const listAfter = await api<RecordingSessionSummary[]>('/api/sessions');
     expect(listAfter.data.some((s) => s.id === sid)).toBe(false);
   });
+
+  // =========================================================================
+  // Echoform v3: Production Security, Auth, Universal Agents, MCP, RAG,
+  // Sandboxed code.transform, Multi-Agent Delegation, HMAC Webhooks & Probes
+  // =========================================================================
+
+  it('encrypts API keys, connector secrets, and webhook secrets at rest with AES-256-GCM (zero plaintext in raw SQLite)', () => {
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'echoform-enc-test-'));
+    const sqliteFile = path.join(tempDir, 'encrypted.sqlite');
+    const uploadsDir = path.join(tempDir, 'uploads');
+
+    const fileDb = new ClonerDatabase({ dbPath: sqliteFile, uploadsDir });
+    const plainGemini = 'AIzaSyTestPlaintextSecretKey1234567890';
+    const plainConnSecret = 'sk-connector-super-secret-value-987654';
+    const plainWebhookSecret = 'whsec_plain_secret_should_never_appear_raw_abc123';
+
+    try {
+      fileDb.updateSettings({
+        geminiApiKey: plainGemini,
+        smtpPass: 'smtp-secret-pass-555',
+      });
+
+      const conn = fileDb.createConnector({
+        name: 'Encrypted Vault Test Connector',
+        vendor: 'TestCorp',
+        category: 'mcp_custom',
+        description: 'Verifies AES-256-GCM encryption at rest',
+        capabilities: ['mcp.call'],
+        riskTier: 'READ_ONLY',
+        authType: 'mcp_bearer',
+        endpointUrl: '/api/mcp/demo',
+        vaultSecretPath: 'vault://secret/test/enc',
+        secretValue: plainConnSecret,
+      });
+
+      const agent = fileDb.saveAgent({
+        id: 'agt_enc_test',
+        sessionId: 'universal',
+        name: 'Encryption Audit Agent',
+        codename: 'encryption-audit-agent',
+        tagline: 'Test agent',
+        description: 'Test agent',
+        archetype: 'mcp_specialist',
+        avatarColor: '#1D6F52',
+        avatarInitials: 'EA',
+        version: 1,
+        status: 'active',
+        environment: 'draft',
+        targetPlatform: 'cross-platform',
+        persona: { role: 'Tester', tone: 'Concise', communicationStyle: 'Direct' },
+        systemPrompt: 'Test prompt',
+        trigger: { type: 'webhook', description: 'Webhook', enabled: true },
+        inputs: [],
+        tools: [],
+        blueprint: [],
+        guardrails: [],
+        edgeCaseRules: [],
+        successCriteria: [],
+        providerUsed: 'local',
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      });
+
+      fileDb.upsertWebhookConfig(agent.id, {
+        enabled: true,
+        plainSecret: plainWebhookSecret,
+      });
+
+      // Verify transparent decryption through ClonerDatabase APIs
+      expect(fileDb.getInternalSettings().geminiApiKey).toBe(plainGemini);
+      expect(fileDb.getInternalSettings().smtpPass).toBe('smtp-secret-pass-555');
+      expect(fileDb.getConnectorDecryptedSecret(conn.id)).toBe(plainConnSecret);
+      expect(fileDb.getWebhookSecretDecrypted(agent.id)).toBe(plainWebhookSecret);
+      // Verify legacy plaintext decryption compatibility
+      expect(decryptSecret('legacy-unencrypted-token')).toBe('legacy-unencrypted-token');
+
+      fileDb.close();
+
+      // Open raw SQLite directly and verify enc:v1: ciphertext and ZERO plaintext leaks!
+      const rawDb = new DatabaseSync(sqliteFile);
+      const settingsRow = rawDb
+        .prepare('SELECT gemini_api_key, smtp_pass FROM settings WHERE id = 1')
+        .get() as Record<string, string>;
+      const connRow = rawDb
+        .prepare('SELECT secret_value FROM connectors WHERE id = ?')
+        .get(conn.id) as Record<string, string>;
+      const hookRow = rawDb
+        .prepare('SELECT secret_encrypted FROM agent_webhooks WHERE agent_id = ?')
+        .get(agent.id) as Record<string, string>;
+      rawDb.close();
+
+      expect(settingsRow.gemini_api_key).toMatch(/^enc:v1:[0-9a-f]{24}:[0-9a-f]{32}:[0-9a-f]+$/);
+      expect(settingsRow.smtp_pass).toMatch(/^enc:v1:/);
+      expect(connRow.secret_value).toMatch(/^enc:v1:/);
+      expect(hookRow.secret_encrypted).toMatch(/^enc:v1:/);
+
+      expect(settingsRow.gemini_api_key).not.toContain(plainGemini);
+      expect(connRow.secret_value).not.toContain(plainConnSecret);
+      expect(hookRow.secret_encrypted).not.toContain(plainWebhookSecret);
+
+      const rawFileString = fs.readFileSync(sqliteFile).toString('utf8');
+      expect(rawFileString).not.toContain(plainGemini);
+      expect(rawFileString).not.toContain(plainConnSecret);
+      expect(rawFileString).not.toContain(plainWebhookSecret);
+    } finally {
+      try {
+        fileDb.close();
+      } catch {
+        // already closed
+      }
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('enforces scrypt login, signed HttpOnly cookies (taking precedence over spoofed headers), Admin RBAC user creation, and enforced auth mode', async () => {
+    // 1. Verify strict HTTP security headers are returned on responses
+    const healthRaw = await fetch(`${baseUrl}/api/health`);
+    expect(healthRaw.headers.get('x-content-type-options')).toBe('nosniff');
+    expect(healthRaw.headers.get('x-frame-options')).toBe('SAMEORIGIN');
+    expect(healthRaw.headers.get('referrer-policy')).toBe('strict-origin-when-cross-origin');
+    expect(healthRaw.headers.get('x-powered-by')).toBeNull();
+
+    // 2. Reject invalid password with 401
+    const badLogin = await api<{ error: string }>('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({
+        email: 'nadia.khoury@meridianbank.internal',
+        password: 'WrongPassword!',
+      }),
+    });
+    expect(badLogin.status).toBe(401);
+
+    // 3. Valid scrypt login as Admin Nadia Khoury sets signed HttpOnly cookie
+    const loginRes = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        email: 'nadia.khoury@meridianbank.internal',
+        password: 'EchoformDemo2026!',
+      }),
+    });
+    expect(loginRes.status).toBe(200);
+    const setCookie = loginRes.headers.get('set-cookie') ?? '';
+    expect(setCookie).toContain('echoform_session=');
+    expect(setCookie).toContain('HttpOnly');
+    expect(setCookie).toContain('SameSite=Lax');
+
+    const adminCookiePair = setCookie.split(';')[0];
+    const loginBody = (await loginRes.json()) as AuthSessionState;
+    expect(loginBody.authenticated).toBe(true);
+    expect(loginBody.encryptionAtRest).toBe(true);
+    expect(loginBody.user.role).toBe('admin');
+
+    // 4. Signed cookie ALWAYS takes precedence over spoofed X-Echoform-Actor-* headers!
+    const meWithSpoofedHeaders = await api<AuthSessionState>('/api/auth/me', {
+      headers: {
+        Cookie: adminCookiePair,
+        ...MAKER_HEADERS,
+      },
+    });
+    expect(meWithSpoofedHeaders.status).toBe(200);
+    expect(meWithSpoofedHeaders.data.authenticated).toBe(true);
+    expect(meWithSpoofedHeaders.data.user.email).toBe('nadia.khoury@meridianbank.internal');
+    expect(meWithSpoofedHeaders.data.user.role).toBe('admin');
+
+    // 5. Admin RBAC on POST /api/admin/users: Maker blocked (403), Admin cookie succeeds (201)
+    const makerCreateUserBlocked = await api<{ error: string }>('/api/admin/users', {
+      method: 'POST',
+      headers: MAKER_HEADERS,
+      body: JSON.stringify({
+        email: 'unauthorized.user@meridianbank.internal',
+        name: 'Unauthorized User',
+        password: 'Password1234!',
+        role: 'checker',
+      }),
+    });
+    expect(makerCreateUserBlocked.status).toBe(403);
+
+    const adminCreatedUser = await api<AuthUser>('/api/admin/users', {
+      method: 'POST',
+      headers: { Cookie: adminCookiePair },
+      body: JSON.stringify({
+        email: 'elena.rostova@meridianbank.internal',
+        name: 'Elena Rostova',
+        password: 'NewUserSecure2026!',
+        role: 'checker',
+        title: 'Senior Operations Checker',
+        department: 'Treasury Control',
+      }),
+    });
+    expect(adminCreatedUser.status).toBe(201);
+    expect(adminCreatedUser.data.email).toBe('elena.rostova@meridianbank.internal');
+    expect(JSON.stringify(adminCreatedUser.data)).not.toContain('NewUserSecure2026!');
+
+    // Login with the newly provisioned user's scrypt password
+    const newUserLogin = await api<AuthSessionState>('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({
+        email: 'elena.rostova@meridianbank.internal',
+        password: 'NewUserSecure2026!',
+      }),
+    });
+    expect(newUserLogin.status).toBe(200);
+    expect(newUserLogin.data.authenticated).toBe(true);
+    expect(newUserLogin.data.user.role).toBe('checker');
+
+    // 6. Demo switch works in demo_hybrid mode and sets signed cookie
+    const switched = await fetch(`${baseUrl}/api/auth/demo-switch`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ role: 'checker' }),
+    });
+    expect(switched.status).toBe(200);
+    expect(switched.headers.get('set-cookie')).toContain('echoform_session=');
+
+    // 7. Enforced auth mode ignores untrusted headers (401) and blocks demo-switch (403), while valid cookie passes
+    const prevAuthMode = process.env.ECHOFORM_AUTH_MODE;
+    process.env.ECHOFORM_AUTH_MODE = 'enforced';
+    try {
+      const blockedNoCookie = await api<{ error: string }>('/api/admin/users', {
+        headers: ADMIN_HEADERS,
+      });
+      expect(blockedNoCookie.status).toBe(401);
+
+      const demoSwitchBlocked = await api<{ error: string }>('/api/auth/demo-switch', {
+        method: 'POST',
+        body: JSON.stringify({ role: 'admin' }),
+      });
+      expect(demoSwitchBlocked.status).toBe(403);
+
+      const allowedWithCookie = await api<AuthUser[]>('/api/admin/users', {
+        headers: { Cookie: adminCookiePair },
+      });
+      expect(allowedWithCookie.status).toBe(200);
+      expect(allowedWithCookie.data.length).toBeGreaterThanOrEqual(5);
+    } finally {
+      if (prevAuthMode === undefined) {
+        delete process.env.ECHOFORM_AUTH_MODE;
+      } else {
+        process.env.ECHOFORM_AUTH_MODE = prevAuthMode;
+      }
+    }
+
+    // 8. Logout clears session cookie
+    const logoutRes = await fetch(`${baseUrl}/api/auth/logout`, {
+      method: 'POST',
+      headers: { Cookie: adminCookiePair },
+    });
+    expect(logoutRes.status).toBe(200);
+    expect(logoutRes.headers.get('set-cookie')).toContain('Max-Age=0');
+  });
+
+  it('speaks real JSON-RPC 2.0 MCP discovery (tools/list) and live tool invocation (swift_parse_mt103, fx_convert_currency, sanctions_screen_entity)', async () => {
+    // 1. Direct JSON-RPC 2.0 HTTP endpoint at POST /api/mcp/demo
+    const rawList = await api<{
+      jsonrpc: string;
+      result: { tools: Array<{ name: string }> };
+    }>('/api/mcp/demo', {
+      method: 'POST',
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
+    });
+    expect(rawList.status).toBe(200);
+    expect(rawList.data.jsonrpc).toBe('2.0');
+    expect(rawList.data.result.tools.map((t) => t.name)).toEqual([
+      'swift_parse_mt103',
+      'fx_convert_currency',
+      'sanctions_screen_entity',
+    ]);
+
+    // 2. Admin Connector MCP Discovery via real MCP client
+    const discovered = await api<McpDiscoveryResult>(
+      '/api/admin/connectors/conn_mcp_swift/mcp-discover',
+      { method: 'POST', headers: ADMIN_HEADERS }
+    );
+    expect(discovered.status).toBe(200);
+    expect(discovered.data.protocolVersion).toBe('2024-11-05');
+    expect(discovered.data.tools.length).toBe(3);
+
+    // 3. Real MCP tool call: swift_parse_mt103
+    const swiftRes = await api<McpToolCallResult>(
+      '/api/admin/connectors/conn_mcp_swift/mcp-call',
+      {
+        method: 'POST',
+        headers: ADMIN_HEADERS,
+        body: JSON.stringify({
+          toolName: 'swift_parse_mt103',
+          args: { wireRef: 'WR-88412' },
+        }),
+      }
+    );
+    expect(swiftRes.status).toBe(200);
+    expect(swiftRes.data.ok).toBe(true);
+    const swiftOut = swiftRes.data.output as Record<string, unknown>;
+    expect(swiftOut.wireRef).toBe('WR-88412');
+    expect(swiftOut.counterparty).toBe('Apex Industrial GmbH');
+    expect(swiftOut.cutoffRisk).toBe('HIGH');
+
+    // 4. Real MCP tool call: fx_convert_currency
+    const fxRes = await api<McpToolCallResult>(
+      '/api/admin/connectors/conn_mcp_swift/mcp-call',
+      {
+        method: 'POST',
+        headers: ADMIN_HEADERS,
+        body: JSON.stringify({
+          toolName: 'fx_convert_currency',
+          args: { amount: 100000, fromCurrency: 'USD', toCurrency: 'EUR' },
+        }),
+      }
+    );
+    expect(fxRes.status).toBe(200);
+    expect(fxRes.data.ok).toBe(true);
+    const fxOut = fxRes.data.output as Record<string, unknown>;
+    expect(fxOut.fromCurrency).toBe('USD');
+    expect(fxOut.toCurrency).toBe('EUR');
+    expect(Number(fxOut.netConvertedAmount)).toBeGreaterThan(80000);
+
+    // 5. Real MCP tool call: sanctions_screen_entity (CLEAR vs REVIEW_REQUIRED)
+    const clearScreen = await api<McpToolCallResult>(
+      '/api/admin/connectors/conn_mcp_swift/mcp-call',
+      {
+        method: 'POST',
+        headers: ADMIN_HEADERS,
+        body: JSON.stringify({
+          toolName: 'sanctions_screen_entity',
+          args: { entityName: 'Apex Industrial GmbH' },
+        }),
+      }
+    );
+    expect((clearScreen.data.output as Record<string, unknown>).status).toBe('CLEAR');
+
+    const flaggedScreen = await api<McpToolCallResult>(
+      '/api/admin/connectors/conn_mcp_swift/mcp-call',
+      {
+        method: 'POST',
+        headers: ADMIN_HEADERS,
+        body: JSON.stringify({
+          toolName: 'sanctions_screen_entity',
+          args: { entityName: 'Sanctioned Shell-Offshore Holding Ltd' },
+        }),
+      }
+    );
+    expect((flaggedScreen.data.output as Record<string, unknown>).status).toBe('REVIEW_REQUIRED');
+  });
+
+  it('supports all 8 Universal Agent archetypes, BM25 RAG Knowledge Base, Long-Term Memory, Conversational Chat, Desktop Worker Queue, and SSRF Guard', async () => {
+    // 1. All 8 Universal Archetypes exposed in catalog
+    const catalog = await api<AgentArchetypeTemplate[]>('/api/agents/templates/catalog');
+    expect(catalog.status).toBe(200);
+    expect(catalog.data.length).toBe(8);
+    expect(catalog.data.map((t) => t.archetype)).toEqual(
+      expect.arrayContaining([
+        'workflow_ops',
+        'autonomous_react',
+        'conversational_rag',
+        'browser_web',
+        'desktop_rpa',
+        'data_analyst',
+        'mcp_specialist',
+        'multi_agent_supervisor',
+      ])
+    );
+
+    // 2. Create Conversational RAG Policy Copilot directly (no recording needed!)
+    const ragAgent = await api<AgentSpec>('/api/agents/create-universal', {
+      method: 'POST',
+      headers: MAKER_HEADERS,
+      body: JSON.stringify({
+        archetype: 'conversational_rag',
+        name: 'Treasury Policy RAG Copilot',
+      }),
+    });
+    expect(ragAgent.status).toBe(201);
+    expect(ragAgent.data.archetype).toBe('conversational_rag');
+
+    // Starter knowledge docs & memories seeded automatically
+    const docs = await api<AgentKnowledgeDoc[]>(`/api/agents/${ragAgent.data.id}/knowledge`);
+    expect(docs.status).toBe(200);
+    expect(docs.data.length).toBeGreaterThanOrEqual(2);
+
+    // Index a custom knowledge document
+    const addedDoc = await api<AgentKnowledgeDoc>(`/api/agents/${ragAgent.data.id}/knowledge`, {
+      method: 'POST',
+      headers: MAKER_HEADERS,
+      body: JSON.stringify({
+        title: 'Frankfurt EUR Nostro Escalation Addendum',
+        sourceType: 'policy',
+        content:
+          'All EUR Nostro settlement breaks exceeding EUR 15,000 must be copied to frankfurt-nostro@meridianbank.internal before 15:00 CET.',
+      }),
+    });
+    expect(addedDoc.status).toBe(201);
+
+    // Chat query retrieves real BM25 citations
+    const chat1 = await api<{
+      userMessage: AgentChatMessage;
+      assistantMessage: AgentChatMessage;
+    }>(`/api/agents/${ragAgent.data.id}/chat`, {
+      method: 'POST',
+      headers: MAKER_HEADERS,
+      body: JSON.stringify({
+        message: 'What is the Fedwire cutoff window and dual-control threshold for wire variances?',
+        allowRunTrigger: false,
+      }),
+    });
+    expect(chat1.status).toBe(200);
+    expect(chat1.data.assistantMessage.citations?.length).toBeGreaterThanOrEqual(1);
+    expect(chat1.data.assistantMessage.content).toContain('16:30 EST');
+
+    // Chat "remember that..." auto-saves persistent Long-Term Memory
+    const chat2 = await api<{
+      userMessage: AgentChatMessage;
+      assistantMessage: AgentChatMessage;
+    }>(`/api/agents/${ragAgent.data.id}/chat`, {
+      method: 'POST',
+      headers: MAKER_HEADERS,
+      body: JSON.stringify({
+        message: 'Remember that Frankfurt EUR wires over $15,000 always require desk head CC.',
+        allowRunTrigger: false,
+      }),
+    });
+    expect(chat2.status).toBe(200);
+    expect(chat2.data.assistantMessage.memoryUpdates?.length).toBeGreaterThanOrEqual(1);
+
+    const memories = await api<AgentMemoryItem[]>(`/api/agents/${ragAgent.data.id}/memory`);
+    expect(memories.data.some((m) => m.value.includes('Frankfurt EUR wires'))).toBe(true);
+
+    // Chat with allowRunTrigger=true executes a real AgentRun
+    const chat3 = await api<{
+      assistantMessage: AgentChatMessage;
+      triggeredRun?: AgentRun;
+    }>(`/api/agents/${ragAgent.data.id}/chat`, {
+      method: 'POST',
+      headers: MAKER_HEADERS,
+      body: JSON.stringify({
+        message: 'Please run a policy check on wire WR-88412 right now',
+        allowRunTrigger: true,
+      }),
+    });
+    expect(chat3.status).toBe(200);
+    expect(chat3.data.triggeredRun?.id).toBeDefined();
+    expect(chat3.data.assistantMessage.triggeredRunId).toBe(chat3.data.triggeredRun?.id);
+
+    // 3. Desktop RPA agent queues a real DesktopWorkerJob -> claim -> complete!
+    const rpaAgent = await api<AgentSpec>('/api/agents/create-universal', {
+      method: 'POST',
+      headers: MAKER_HEADERS,
+      body: JSON.stringify({
+        archetype: 'desktop_rpa',
+        name: 'SAP Terminal VDI Worker',
+      }),
+    });
+    expect(rpaAgent.status).toBe(201);
+    let rpaRun = (
+      await api<AgentRun>(`/api/agents/${rpaAgent.data.id}/runs`, {
+        method: 'POST',
+        headers: MAKER_HEADERS,
+        body: JSON.stringify({
+          mode: 'dry_run',
+          inputs: { target_app: 'SAP GUI Terminal', reference_id: 'DOC-2026-9910' },
+        }),
+      })
+    ).data;
+    while (rpaRun.status === 'awaiting_approval') {
+      rpaRun = (
+        await api<AgentRun>(`/api/agents/${rpaAgent.data.id}/runs/${rpaRun.id}/approve`, {
+          method: 'POST',
+          headers: CHECKER_HEADERS,
+          body: JSON.stringify({ approved: true }),
+        })
+      ).data;
+    }
+    expect(rpaRun.status).toBe('completed');
+
+    const jobs = await api<DesktopWorkerJob[]>('/api/worker/jobs');
+    expect(jobs.status).toBe(200);
+    const queuedJob = jobs.data.find((j) => j.runId === rpaRun.id);
+    expect(queuedJob).toBeDefined();
+    expect(queuedJob?.status).toBe('queued');
+
+    const claimed = await api<DesktopWorkerJob>(`/api/worker/jobs/${queuedJob!.id}/claim`, {
+      method: 'POST',
+      body: JSON.stringify({ workerId: 'vdi-electron-worker-01' }),
+    });
+    expect(claimed.status).toBe(200);
+    expect(claimed.data.status).toBe('claimed');
+
+    const finishedJob = await api<DesktopWorkerJob>(`/api/worker/jobs/${queuedJob!.id}/result`, {
+      method: 'POST',
+      body: JSON.stringify({ status: 'completed', output: 'SAP batch posted cleanly.' }),
+    });
+    expect(finishedJob.status).toBe(200);
+    expect(finishedJob.data.status).toBe('completed');
+
+    // 4. SSRF Guard blocks AWS metadata IP (169.254.169.254) and file:// in browser_web agent
+    const browserAgent = await api<AgentSpec>('/api/agents/create-universal', {
+      method: 'POST',
+      headers: MAKER_HEADERS,
+      body: JSON.stringify({ archetype: 'browser_web', name: 'SSRF Guarded Browser Agent' }),
+    });
+    const ssrfMetadataRun = await api<AgentRun>(`/api/agents/${browserAgent.data.id}/runs`, {
+      method: 'POST',
+      headers: MAKER_HEADERS,
+      body: JSON.stringify({
+        mode: 'dry_run',
+        inputs: { target_url: 'http://169.254.169.254/latest/meta-data/' },
+      }),
+    });
+    expect(ssrfMetadataRun.data.status).toBe('failed');
+    expect(ssrfMetadataRun.data.summary).toContain('SSRF Guard');
+
+    const ssrfFileRun = await api<AgentRun>(`/api/agents/${browserAgent.data.id}/runs`, {
+      method: 'POST',
+      headers: MAKER_HEADERS,
+      body: JSON.stringify({
+        mode: 'dry_run',
+        inputs: { target_url: 'file:///etc/passwd' },
+      }),
+    });
+    expect(ssrfFileRun.data.status).toBe('failed');
+    expect(ssrfFileRun.data.summary).toContain('SSRF Guard');
+  });
+
+  it('executes sandboxed node:vm code.transform (blocking host process access) and multi-agent agent.delegate with real nested MCP child run', async () => {
+    // 1. Data Analyst agent runs spreadsheet.ops + sandboxed node:vm code.transform
+    const analyst = await api<AgentSpec>('/api/agents/create-universal', {
+      method: 'POST',
+      headers: MAKER_HEADERS,
+      body: JSON.stringify({ archetype: 'data_analyst', name: 'Treasury CSV VM Analyst' }),
+    });
+    expect(analyst.status).toBe(201);
+
+    const analystRunStart = await api<AgentRun>(`/api/agents/${analyst.data.id}/runs`, {
+      method: 'POST',
+      headers: MAKER_HEADERS,
+      body: JSON.stringify({
+        mode: 'dry_run',
+        inputs: {
+          csv_data:
+            'ReferenceID,LedgerAmount,StatementAmount\nWR-88412,482500,440000\nWR-88415,18200,18050\nWR-88409,125000,125000',
+          recipient_email: 'treasury-ops@meridianbank.internal',
+        },
+      }),
+    });
+    expect(analystRunStart.status).toBe(201);
+    const vmStep = analystRunStart.data.steps.find((s) => s.capability === 'code.transform');
+    expect(vmStep?.status).toBe('completed');
+    const vmArtifact = vmStep?.artifacts?.[0];
+    expect(vmArtifact?.type).toBe('json');
+    const vmParsed = JSON.parse(vmArtifact!.content) as Record<string, unknown>;
+    expect(vmParsed.rowsAnalyzed).toBe(3);
+    expect(vmParsed.flaggedCount).toBe(2);
+    expect(vmParsed.totalAbsoluteVarianceUSD).toBe(42650);
+    expect(vmParsed.computedInSandbox).toBe(true);
+
+    // Verify node:vm sandbox blocks access to Node's process global
+    const patchedUnsafeCode = await api<AgentSpec>(`/api/agents/${analyst.data.id}`, {
+      method: 'PATCH',
+      body: JSON.stringify({
+        blueprint: [
+          {
+            ...analyst.data.blueprint[1],
+            order: 1,
+            actionParams: { code: 'return process.env;' },
+          },
+        ],
+      }),
+    });
+    expect(patchedUnsafeCode.status).toBe(200);
+    const escapeAttemptRun = await api<AgentRun>(`/api/agents/${analyst.data.id}/runs`, {
+      method: 'POST',
+      headers: MAKER_HEADERS,
+      body: JSON.stringify({ mode: 'dry_run', inputs: {} }),
+    });
+    expect(escapeAttemptRun.data.status).toBe('failed');
+    expect(escapeAttemptRun.data.summary).toContain('process is not defined');
+
+    // 2. MCP Specialist runs live MCP tools end-to-end
+    const mcpAgent = await api<AgentSpec>('/api/agents/create-universal', {
+      method: 'POST',
+      headers: MAKER_HEADERS,
+      body: JSON.stringify({ archetype: 'mcp_specialist', name: 'Live SWIFT MCP Worker' }),
+    });
+    expect(mcpAgent.status).toBe(201);
+
+    // 3. Multi-Agent Supervisor delegates to Live SWIFT MCP Worker!
+    const supervisor = await api<AgentSpec>('/api/agents/create-universal', {
+      method: 'POST',
+      headers: MAKER_HEADERS,
+      body: JSON.stringify({
+        archetype: 'multi_agent_supervisor',
+        name: 'Treasury Multi-Agent Supervisor',
+        delegateAgentId: mcpAgent.data.id,
+      }),
+    });
+    expect(supervisor.status).toBe(201);
+
+    const supRun = await api<AgentRun>(`/api/agents/${supervisor.data.id}/runs`, {
+      method: 'POST',
+      headers: MAKER_HEADERS,
+      body: JSON.stringify({
+        mode: 'dry_run',
+        inputs: {
+          objective: 'Parse WR-88412 SWIFT wire, convert FX to EUR, and screen counterparty',
+          reference_id: 'WR-88412',
+        },
+      }),
+    });
+    expect(supRun.status).toBe(201);
+    expect(supRun.data.status).toBe('completed');
+
+    const delegateStep = supRun.data.steps.find((s) => s.capability === 'agent.delegate');
+    expect(delegateStep?.status).toBe('completed');
+    const delegationPayload = JSON.parse(delegateStep!.artifacts![0].content) as Record<
+      string,
+      unknown
+    >;
+    expect(delegationPayload.childAgentId).toBe(mcpAgent.data.id);
+    expect(delegationPayload.childStatus).toBe('completed');
+    expect(delegationPayload.delegationDepth).toBe(1);
+    expect(Array.isArray(delegationPayload.childSteps)).toBe(true);
+  });
+
+  it('verifies HMAC-SHA256 signed webhooks (rejecting tampered signatures with 401), cron matcher, readiness report, and /api/ready probe', async () => {
+    // 1. Create a lightweight agent and configure signed webhook
+    const hookAgent = await api<AgentSpec>('/api/agents/create-universal', {
+      method: 'POST',
+      headers: MAKER_HEADERS,
+      body: JSON.stringify({ archetype: 'mcp_specialist', name: 'Webhook Driven MCP Agent' }),
+    });
+    expect(hookAgent.status).toBe(201);
+
+    const configured = await api<WebhookConfigInfo & { plainSecret?: string }>(
+      `/api/agents/${hookAgent.data.id}/webhook`,
+      {
+        method: 'POST',
+        headers: ADMIN_HEADERS,
+        body: JSON.stringify({ enabled: true, rotateSecret: true }),
+      }
+    );
+    expect(configured.status).toBe(200);
+    expect(configured.data.enabled).toBe(true);
+    expect(configured.data.hasSecret).toBe(true);
+    expect(configured.data.plainSecret).toMatch(/^whsec_[0-9a-f]{48}$/);
+
+    // 2. Tampered signature MUST be rejected with 401!
+    const rawPayload = JSON.stringify({
+      mode: 'dry_run',
+      inputs: { reference_id: 'WR-88412', target_currency: 'GBP' },
+    });
+    const tamperedRes = await api<{ error: string }>(`/api/webhooks/${hookAgent.data.id}`, {
+      method: 'POST',
+      headers: {
+        'X-Echoform-Signature': 'sha256=0000000000000000000000000000000000000000000000000000000000000000',
+      },
+      body: rawPayload,
+    });
+    expect(tamperedRes.status).toBe(401);
+
+    // 3. Valid HMAC-SHA256 signature fires real AgentRun and increments triggerCount!
+    const validSig = signWebhookPayload(configured.data.plainSecret!, rawPayload);
+    const validRes = await api<{ ok: boolean; run: AgentRun; verifiedSignature: string }>(
+      `/api/webhooks/${hookAgent.data.id}`,
+      {
+        method: 'POST',
+        headers: { 'X-Echoform-Signature': validSig },
+        body: rawPayload,
+      }
+    );
+    expect(validRes.status).toBe(201);
+    expect(validRes.data.ok).toBe(true);
+    expect(validRes.data.run.status).toBe('completed');
+    expect(validRes.data.verifiedSignature).toBe(validSig);
+
+    // 4. Built-in verified test endpoint computes real HMAC and increments triggerCount to 2
+    const testFire = await api<{ run: AgentRun; verifiedSignature: string }>(
+      `/api/agents/${hookAgent.data.id}/webhook/test`,
+      {
+        method: 'POST',
+        headers: ADMIN_HEADERS,
+        body: JSON.stringify({ mode: 'dry_run', body: { reference_id: 'WR-88412' } }),
+      }
+    );
+    expect(testFire.status).toBe(200);
+    expect(testFire.data.run.status).toBe('completed');
+    expect(testFire.data.verifiedSignature).toMatch(/^sha256=[0-9a-f]{64}$/);
+
+    const hookInfo = await api<WebhookConfigInfo>(`/api/agents/${hookAgent.data.id}/webhook`);
+    expect(hookInfo.data.triggerCount).toBe(2);
+    expect(hookInfo.data.lastTriggeredAt).toBeDefined();
+
+    // 5. Cron matcher & scheduler endpoints
+    const weekdayNineAm = new Date(2026, 11, 25, 9, 0, 0); // Friday Dec 25, 2026 09:00 local
+    expect(matchesCronExpression('0 9 * * 1-5', weekdayNineAm)).toBe(true);
+    expect(matchesCronExpression('*/15 * * * *', weekdayNineAm)).toBe(true);
+    expect(matchesCronExpression('30 10 * * 1-5', weekdayNineAm)).toBe(false);
+
+    const triggerNow = await api<AgentRun>(`/api/agents/${hookAgent.data.id}/trigger-now`, {
+      method: 'POST',
+      headers: MAKER_HEADERS,
+    });
+    expect(triggerNow.status).toBe(201);
+
+    const schedStatus = await api<SchedulerStatus>('/api/admin/scheduler');
+    expect(schedStatus.status).toBe(200);
+    expect(Array.isArray(schedStatus.data.scheduledAgents)).toBe(true);
+
+    // 6. Kubernetes / Docker health probes (/api/live & /api/ready) + Production Readiness Report
+    const liveProbe = await api<{ ok: boolean; status: string }>('/api/live');
+    expect(liveProbe.status).toBe(200);
+    expect(liveProbe.data.ok).toBe(true);
+
+    const readyProbe = await api<{
+      ok: boolean;
+      status: string;
+      db: string;
+      encryptionAtRest: boolean;
+      encryptionAlgorithm: string;
+    }>('/api/ready');
+    expect(readyProbe.status).toBe(200);
+    expect(readyProbe.data.ok).toBe(true);
+    expect(readyProbe.data.db).toBe('connected');
+    expect(readyProbe.data.encryptionAtRest).toBe(true);
+    expect(readyProbe.data.encryptionAlgorithm).toBe('AES-256-GCM');
+
+    const readiness = await api<ProductionReadinessReport>('/api/admin/readiness');
+    expect(readiness.status).toBe(200);
+    expect(readiness.data.encryptionAlgorithm).toBe('AES-256-GCM');
+    expect(readiness.data.scorePercent).toBeGreaterThanOrEqual(75);
+    expect(readiness.data.checks.find((c) => c.id === 'aes_encryption')?.status).toBe('pass');
+    expect(readiness.data.checks.find((c) => c.id === 'audit_chain')?.status).toBe('pass');
+    expect(readiness.data.checks.find((c) => c.id === 'docker_kit')?.status).toBe('pass');
+
+    // Final cryptographic audit chain integrity verification across all v3 tests
+    const finalAudit = await api<AuditVerificationResult>('/api/admin/audit/verify');
+    expect(finalAudit.status).toBe(200);
+    expect(finalAudit.data.valid).toBe(true);
+    expect(finalAudit.data.totalEntries).toBeGreaterThanOrEqual(20);
+  });
 });
+

@@ -1396,17 +1396,1012 @@
   background: var(--bg-surface);
 }
 
+/* ==========================================================================
+   8. Echoform v3 — Universal AI Agent Creator Modal (8 Archetypes)
+   ========================================================================== */
+.archetype-modal {
+  max-width: 1060px;
+}
+
+.archetype-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.archetype-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 14px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface-subtle);
+  text-align: left;
+  transition:
+    border-color var(--duration-fast) var(--ease-snappy),
+    background var(--duration-fast) var(--ease-snappy),
+    box-shadow var(--duration-fast) var(--ease-snappy);
+}
+
+.archetype-card:hover {
+  border-color: var(--border-strong);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-xs);
+}
+
+.archetype-card.is-selected {
+  border-color: var(--ink-primary);
+  background: var(--bg-surface);
+  box-shadow: inset 0 0 0 1px var(--ink-primary), var(--shadow-sm);
+}
+
+.archetype-card-top {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.archetype-card-icon {
+  width: 34px;
+  height: 34px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-tray);
+  border: 1px solid var(--border-default);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--ink-primary);
+  flex-shrink: 0;
+}
+
+.archetype-card.is-selected .archetype-card-icon {
+  background: var(--bg-ink-surface);
+  border-color: var(--bg-ink-surface);
+  color: var(--ink-on-dark);
+}
+
+.archetype-card-badges {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.archetype-card-head {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.archetype-card-title {
+  font-size: var(--text-sm);
+  font-weight: 700;
+  color: var(--ink-primary);
+  line-height: 1.25;
+}
+
+.archetype-card-sub {
+  font-family: var(--font-mono);
+  font-size: 0.66rem;
+  font-weight: 600;
+  color: var(--accent-slate);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.archetype-card-desc {
+  font-size: var(--text-xs);
+  color: var(--ink-secondary);
+  line-height: 1.45;
+}
+
+.archetype-highlights {
+  margin: 0;
+  padding-left: 15px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 0.7rem;
+  color: var(--ink-muted);
+  line-height: 1.4;
+}
+
+.archetype-cap-row {
+  margin-top: auto;
+  padding-top: 6px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.archetype-cap-row .tag {
+  font-size: 0.64rem;
+  padding: 2px 6px;
+}
+
+.archetype-config-bar {
+  background: var(--bg-surface-subtle);
+  border: 1px solid var(--border-default);
+  border-left: 3px solid var(--ink-primary);
+  border-radius: var(--radius-md);
+  padding: 16px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.archetype-config-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.archetype-form-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.archetype-form-full {
+  grid-column: 1 / -1;
+}
+
+.archetype-config-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border-subtle);
+  flex-wrap: wrap;
+}
+
+/* ==========================================================================
+   9. Echoform v3 — Agent Chat & Copilot (RAG Citations + Memory + Run Cards)
+   ========================================================================== */
+.chat-shell {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.chat-messages {
+  padding: 20px;
+  min-height: 360px;
+  max-height: 540px;
+  overflow-y: auto;
+  background: var(--bg-canvas);
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.chat-empty-card {
+  margin: auto;
+  max-width: 520px;
+  text-align: center;
+  padding: 28px 24px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+}
+
+.chat-empty-icon {
+  width: 44px;
+  height: 44px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-tray);
+  border: 1px solid var(--border-default);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--ink-primary);
+}
+
+.chat-empty-card h3 {
+  font-family: var(--font-serif);
+  font-size: 1.4rem;
+  font-weight: 400;
+  color: var(--ink-primary);
+}
+
+.chat-empty-card p {
+  font-size: var(--text-xs);
+  color: var(--ink-secondary);
+  line-height: 1.55;
+}
+
+.chat-bubble-user {
+  align-self: flex-end;
+  max-width: min(76%, 640px);
+  background: var(--bg-ink-surface);
+  color: var(--ink-on-dark);
+  border: 1px solid var(--border-ink);
+  border-radius: var(--radius-md);
+  padding: 12px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  box-shadow: var(--shadow-xs);
+}
+
+.chat-bubble-assistant {
+  align-self: flex-start;
+  max-width: min(86%, 760px);
+  background: var(--bg-surface);
+  color: var(--ink-primary);
+  border: 1px solid var(--border-default);
+  border-left: 3px solid var(--accent-slate);
+  border-radius: var(--radius-md);
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  box-shadow: var(--shadow-xs);
+}
+
+.chat-bubble-assistant.is-pending {
+  opacity: 0.84;
+}
+
+.chat-bubble-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 0.7rem;
+}
+
+.chat-bubble-author {
+  font-weight: 700;
+  letter-spacing: 0.01em;
+}
+
+.chat-bubble-time {
+  opacity: 0.68;
+  font-size: 0.66rem;
+}
+
+.chat-bubble-body {
+  font-size: var(--text-sm);
+  line-height: 1.58;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.chat-citations-block {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.chat-meta-kicker {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-family: var(--font-mono);
+  font-size: 0.65rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--ink-muted);
+}
+
+.chat-citations-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.chat-citation-item {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.chat-citation-chip {
+  align-self: flex-start;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--accent-slate-border);
+  background: var(--accent-slate-soft);
+  color: var(--accent-slate);
+  font-size: 0.72rem;
+  font-weight: 600;
+  transition: background var(--duration-fast) var(--ease-snappy);
+}
+
+.chat-citation-chip:hover,
+.chat-citation-chip.is-open {
+  background: var(--bg-surface);
+  border-color: var(--accent-slate);
+}
+
+.chat-citation-score {
+  font-family: var(--font-mono);
+  font-size: 0.66rem;
+  padding: 1px 5px;
+  border-radius: var(--radius-xs);
+  background: rgba(44, 74, 110, 0.12);
+}
+
+.chat-citation-excerpt {
+  padding: 10px 12px;
+  border-radius: var(--radius-xs);
+  background: var(--bg-surface-subtle);
+  border: 1px solid var(--border-subtle);
+  border-left: 2.5px solid var(--accent-slate);
+  font-size: var(--text-xs);
+  color: var(--ink-secondary);
+  line-height: 1.5;
+}
+
+.chat-citation-excerpt-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 4px;
+  color: var(--ink-primary);
+  font-size: 0.72rem;
+}
+
+.chat-memory-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.chat-run-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-tray);
+  border: 1px solid var(--border-default);
+  flex-wrap: wrap;
+}
+
+.chat-run-card-info {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.chat-composer {
+  padding: 14px 20px 18px;
+  background: var(--bg-surface);
+  border-top: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.chat-starter-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.chat-starter-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-family: var(--font-mono);
+  font-size: 0.66rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--ink-muted);
+}
+
+.chat-composer-controls {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.chat-trigger-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: var(--text-xs);
+  font-weight: 600;
+  color: var(--ink-secondary);
+  cursor: pointer;
+}
+
+.chat-composer-row {
+  display: flex;
+  align-items: flex-end;
+  gap: 10px;
+}
+
+.chat-textarea {
+  flex: 1;
+  min-height: 52px;
+}
+
+/* ==========================================================================
+   10. Echoform v3 — Knowledge Base (RAG) & Long-Term Agent Memory
+   ========================================================================== */
+.km-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 20px;
+  align-items: start;
+}
+
+.km-form-box {
+  padding: 14px 16px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface-subtle);
+  border: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.km-form-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr);
+  gap: 10px;
+}
+
+.kb-upload-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.doc-card {
+  padding: 13px 15px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface-subtle);
+  border: 1px solid var(--border-subtle);
+  border-left: 3px solid var(--accent-slate);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.doc-card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.doc-card-title-group {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.doc-card-title {
+  font-size: var(--text-sm);
+  font-weight: 700;
+  color: var(--ink-primary);
+}
+
+.doc-card-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 0.7rem;
+  color: var(--ink-muted);
+}
+
+.doc-card-preview summary {
+  cursor: pointer;
+  font-size: var(--text-xs);
+  font-weight: 600;
+  color: var(--ink-secondary);
+}
+
+.doc-card-pre {
+  margin: 8px 0 0;
+  padding: 10px 12px;
+  border-radius: var(--radius-xs);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  font-size: 0.72rem;
+  line-height: 1.5;
+  color: var(--ink-primary);
+  max-height: 200px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.memory-row {
+  padding: 13px 15px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface-subtle);
+  border: 1px solid var(--border-subtle);
+  border-left: 3px solid var(--accent-ready);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.memory-row-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.memory-row-title-line {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+
+.memory-key {
+  font-size: 0.76rem;
+  font-weight: 700;
+  color: var(--ink-primary);
+  background: var(--bg-tray);
+  padding: 2px 7px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border-subtle);
+}
+
+.memory-value {
+  font-size: var(--text-xs);
+  color: var(--ink-secondary);
+  line-height: 1.52;
+  white-space: pre-wrap;
+}
+
+.memory-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 0.68rem;
+  color: var(--ink-muted);
+}
+
+/* ==========================================================================
+   11. Echoform v3 — Autonomous Cron Scheduler & Signed HMAC Webhooks
+   ========================================================================== */
+.trigger-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 0.92fr) minmax(0, 1.08fr);
+  gap: 20px;
+  align-items: start;
+}
+
+.trigger-action-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 14px 16px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-tray);
+  border: 1px solid var(--border-default);
+  flex-wrap: wrap;
+}
+
+.webhook-secret-box {
+  padding: 12px 14px;
+  border-radius: var(--radius-sm);
+  background: var(--accent-amber-soft);
+  border: 1px solid var(--accent-amber-border);
+  border-left: 3px solid var(--accent-amber);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.webhook-secret-value {
+  display: block;
+  padding: 8px 10px;
+  border-radius: var(--radius-xs);
+  background: var(--bg-surface);
+  border: 1px solid var(--accent-amber-border);
+  font-size: 0.76rem;
+  font-weight: 700;
+  color: var(--ink-primary);
+  word-break: break-all;
+}
+
+.curl-box {
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-ink);
+  background: var(--bg-ink-surface);
+  color: var(--ink-on-dark);
+  overflow: hidden;
+}
+
+.curl-box-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px;
+  background: var(--bg-ink-elevated);
+  border-bottom: 1px solid var(--border-ink);
+  font-family: var(--font-mono);
+  font-size: 0.7rem;
+  color: var(--ink-on-dark-muted);
+}
+
+.curl-box-pre {
+  margin: 0;
+  padding: 12px 14px;
+  font-size: 0.72rem;
+  line-height: 1.55;
+  color: #f0eee6;
+  overflow-x: auto;
+  white-space: pre;
+}
+
+.webhook-result-box {
+  padding: 12px 14px;
+  border-radius: var(--radius-sm);
+  background: var(--accent-ready-soft);
+  border: 1px solid var(--accent-ready-border);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.webhook-result-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+/* ==========================================================================
+   12. Echoform v3 — Live MCP Tool Explorer (Connectors Hub)
+   ========================================================================== */
+.mcp-explorer {
+  padding: 16px 20px;
+  background: var(--bg-canvas);
+  border-top: 1px solid var(--border-default);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.mcp-explorer-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.mcp-explorer-meta {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+  margin-top: 3px;
+  font-size: var(--text-sm);
+  color: var(--ink-primary);
+}
+
+.mcp-tools-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.mcp-tool-card {
+  padding: 13px 14px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-default);
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.mcp-tool-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.mcp-tool-name {
+  font-size: 0.78rem;
+  font-weight: 700;
+  color: var(--ink-primary);
+  background: var(--bg-tray);
+  padding: 2px 7px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border-subtle);
+}
+
+.mcp-tool-desc {
+  font-size: var(--text-xs);
+  color: var(--ink-secondary);
+  line-height: 1.48;
+}
+
+.mcp-output-block {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.mcp-output-pre {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: var(--radius-xs);
+  background: var(--bg-ink-surface);
+  border: 1px solid var(--border-ink);
+  color: #f0eee6;
+  font-size: 0.72rem;
+  line-height: 1.52;
+  max-height: 240px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+/* ==========================================================================
+   13. Echoform v3 — Production Readiness Scorecard & Users Table
+   ========================================================================== */
+.readiness-scorecard {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
+  padding: 20px 22px;
+  box-shadow: var(--shadow-xs);
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.readiness-scorecard-head {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+
+.readiness-score-block {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.readiness-score-row {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.readiness-score-num {
+  font-family: var(--font-mono);
+  font-size: 1.95rem;
+  font-weight: 700;
+  line-height: 1;
+  letter-spacing: -0.03em;
+  color: var(--ink-primary);
+}
+
+.readiness-score-num.is-ready {
+  color: var(--accent-ready);
+}
+
+.readiness-score-num.is-amber {
+  color: var(--accent-amber);
+}
+
+.readiness-score-num.is-signal {
+  color: var(--accent-signal);
+}
+
+.readiness-score-label {
+  font-family: var(--font-serif);
+  font-size: 1.45rem;
+  font-weight: 400;
+  color: var(--ink-primary);
+}
+
+.readiness-meta-pills {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+
+.readiness-meter {
+  width: 100%;
+  height: 9px;
+  border-radius: var(--radius-pill);
+  background: var(--bg-tray);
+  box-shadow: var(--shadow-inset);
+  overflow: hidden;
+}
+
+.readiness-meter-fill {
+  height: 100%;
+  border-radius: var(--radius-pill);
+  background: var(--accent-slate);
+  transition: width 260ms var(--ease-snappy);
+}
+
+.readiness-meter-fill.is-ready {
+  background: var(--accent-ready);
+}
+
+.readiness-meter-fill.is-amber {
+  background: var(--accent-amber);
+}
+
+.readiness-meter-fill.is-signal {
+  background: var(--accent-signal);
+}
+
+.readiness-check-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.readiness-check-row {
+  padding: 11px 13px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface-subtle);
+  border: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.readiness-check-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.readiness-check-title-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.readiness-check-label {
+  font-size: var(--text-xs);
+  font-weight: 700;
+  color: var(--ink-primary);
+}
+
+.readiness-check-detail {
+  font-size: 0.72rem;
+  color: var(--ink-secondary);
+  line-height: 1.45;
+}
+
+.user-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.78rem;
+}
+
+.user-table th {
+  text-align: left;
+  padding: 10px 12px;
+  background: var(--bg-tray);
+  border-bottom: 1px solid var(--border-default);
+  font-family: var(--font-mono);
+  font-size: 0.65rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--ink-secondary);
+  white-space: nowrap;
+}
+
+.user-table td {
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--border-subtle);
+  vertical-align: middle;
+  color: var(--ink-primary);
+}
+
+.user-table tbody tr:last-child td {
+  border-bottom: none;
+}
+
+.user-table tbody tr:hover {
+  background: var(--bg-surface-subtle);
+}
+
+/* ==========================================================================
+   14. Echoform v3 — Screenshot & Table Artifact Previews + Rail Security Row
+   ========================================================================== */
+.artifact-screenshot-wrap {
+  padding: 12px;
+  background: var(--bg-canvas);
+  display: flex;
+  justify-content: center;
+}
+
+.artifact-screenshot-img {
+  max-width: 100%;
+  max-height: 420px;
+  object-fit: contain;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border-default);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-xs);
+}
+
+.artifact-table-wrap {
+  width: 100%;
+  overflow-x: auto;
+  max-height: 300px;
+}
+
+.rail-status-security {
+  padding-top: 5px;
+  border-top: 1px solid var(--border-subtle);
+  font-family: var(--font-mono);
+  font-size: 0.64rem;
+}
+
+.rail-status-security .rail-status-key {
+  color: var(--accent-ready);
+  font-weight: 600;
+}
+
 /* Responsive Breakpoints */
 @media (max-width: 1120px) {
-  .live-systems-grid {
+  .live-systems-grid,
+  .km-grid,
+  .trigger-grid {
     grid-template-columns: 1fr;
+  }
+
+  .archetype-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
   .ent-kpi-strip {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
-  .gov-toggle-cards {
+  .gov-toggle-cards,
+  .readiness-check-grid {
     grid-template-columns: 1fr;
   }
 }
@@ -1416,7 +2411,10 @@
   .intake-grid,
   .gov-form-grid,
   .connector-drawer-grid,
-  .connector-modal-grid {
+  .connector-modal-grid,
+  .archetype-grid,
+  .archetype-form-grid,
+  .km-form-row {
     grid-template-columns: 1fr;
   }
 
@@ -1426,5 +2424,10 @@
 
   .connector-kv-row {
     grid-template-columns: 1fr;
+  }
+
+  .chat-composer-row {
+    flex-direction: column;
+    align-items: stretch;
   }
 }
