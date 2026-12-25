@@ -1,0 +1,1878 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { ChangeEvent, DragEvent } from 'react';
+import type {
+  DemoPresetInfo,
+  PlatformType,
+  ProviderSettings,
+  RecordingSession,
+} from '@cloner/shared';
+import {
+  AlertCircle,
+  ArrowRight,
+  Bookmark,
+  CheckCircle2,
+  FileAudio,
+  Film,
+  Globe,
+  Layers,
+  Mic,
+  MicOff,
+  Monitor,
+  Pause,
+  Play,
+  Plus,
+  ShieldCheck,
+  Smartphone,
+  Sparkles,
+  Square,
+  Trash2,
+  Upload,
+  Video,
+  X,
+} from 'lucide-react';
+import { api } from '../api/client';
+import {
+  getClonerDesktopBridge,
+  useScreenVoiceRecorder,
+} from '../hooks/useScreenVoiceRecorder';
+import type {
+  CapturedKeyframe,
+  CapturedTranscriptLine,
+  DesktopCaptureSource,
+  StopCaptureResult,
+} from '../hooks/useScreenVoiceRecorder';
+import { PracticeWorkspace } from './PracticeWorkspace';
+import type { PracticeActionEvent } from './PracticeWorkspace';
+
+export interface CaptureStudioProps {
+  session: RecordingSession | null;
+  settings: ProviderSettings | null;
+  demoPresets: DemoPresetInfo[];
+  onSessionCreated: (session: RecordingSession) => void;
+  onSessionUpdated: (session: RecordingSession) => void;
+  onProceedToUnderstand: (session: RecordingSession) => void;
+  onToast: (message: string, isError?: boolean) => void;
+}
+
+type CaptureMode = 'live' | 'upload' | 'sandbox';
+
+interface PendingMarker {
+  id: string;
+  timestampMs: number;
+  label: string;
+  appContext: string;
+  note?: string;
+}
+
+const APP_CONTEXT_PRESETS = [
+  'Outlook Desktop',
+  'CoreBank Terminal',
+  'Excel Reconciliation',
+  'Compliance Web Portal',
+  'Chrome Browser',
+  'Mobile Device Mirror',
+];
+
+function formatTimecode(ms: number): string {
+  const safeMs = Math.max(0, ms);
+  const totalTenths = Math.floor(safeMs / 100);
+  const tenths = totalTenths % 10;
+  const totalSecs = Math.floor(totalTenths / 10);
+  const secs = totalSecs % 60;
+  const mins = Math.floor(totalSecs / 60);
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}.${tenths}`;
+}
+
+function formatShortTs(ms: number): string {
+  const totalSecs = Math.max(0, Math.floor(ms / 1000));
+  const mins = Math.floor(totalSecs / 60);
+  const secs = totalSecs % 60;
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
+
+function formatPrivacyMode(
+  mode: ProviderSettings['privacyMode'] | undefined
+): string {
+  switch (mode) {
+    case 'local_only':
+      return 'Local Only';
+    case 'redacted_cloud':
+      return 'Redacted Cloud';
+    case 'standard_cloud':
+      return 'Cloud Multimodal';
+    default:
+      return 'Local Only';
+  }
+}
+
+async function extractKeyframesFromVideoFile(
+  file: File,
+  targetCount = 5
+): Promise<{ keyframes: CapturedKeyframe[]; durationMs: number }> {
+  const objectUrl = URL.createObjectURL(file);
+  const video = document.createElement('video');
+  video.muted = true;
+  video.playsInline = true;
+  video.preload = 'auto';
+  video.src = objectUrl;
+
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const timer = window.setTimeout(() => reject(new Error('Metadata timeout')), 7000);
+      video.onloadedmetadata = () => {
+        window.clearTimeout(timer);
+        resolve();
+      };
+      video.onerror = () => {
+        window.clearTimeout(timer);
+        reject(new Error('Unsupported video codec'));
+      };
+    });
+
+    const durationSec =
+      Number.isFinite(video.duration) && video.duration > 0
+        ? video.duration
+        : 10;
+    const durationMs = Math.round(durationSec * 1000);
+
+    const vw = video.videoWidth || 960;
+    const vh = video.videoHeight || 540;
+    const scale = Math.min(1, 960 / vw);
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(320, Math.round(vw * scale));
+    canvas.height = Math.max(180, Math.round(vh * scale));
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      return { keyframes: [], durationMs };
+    }
+
+    const fractions = [0.08, 0.28, 0.5, 0.72, 0.9].slice(0, targetCount);
+    const frames: CapturedKeyframe[] = [];
+
+    for (let i = 0; i < fractions.length; i += 1) {
+      const seekSec = Math.min(
+        Math.max(0.1, durationSec * fractions[i]),
+        Math.max(0.1, durationSec - 0.15)
+      );
+
+      await new Promise<void>((resolve) => {
+        const timer = window.setTimeout(resolve, 2500);
+        video.onseeked = () => {
+          window.clearTimeout(timer);
+          resolve();
+        };
+        try {
+          video.currentTime = seekSec;
+        } catch {
+          window.clearTimeout(timer);
+          resolve();
+        }
+      });
+
+      ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+      const dataUrl = canvas.toDataURL('image/jpeg', 0.78);
+      const blob = await new Promise<Blob | null>((resolve) => {
+        canvas.toBlob((res) => resolve(res), 'image/jpeg', 0.8);
+      });
+
+      if (blob) {
+        frames.push({
+          id: `upload-kf-${Date.now()}-${i}`,
+          timestampMs: Math.round(seekSec * 1000),
+          label: `Uploaded Frame ${i + 1}`,
+          appContext: file.name,
+          blob,
+          dataUrl,
+        });
+      }
+    }
+
+    return { keyframes: frames, durationMs };
+  } catch {
+    return { keyframes: [], durationMs: 0 };
+  } finally {
+    video.src = '';
+    URL.revokeObjectURL(objectUrl);
+  }
+}
+
+export function CaptureStudio({
+  session,
+  settings,
+  demoPresets,
+  onSessionCreated,
+  onSessionUpdated,
+  onProceedToUnderstand,
+  onToast,
+}: CaptureStudioProps) {
+  const recorder = useScreenVoiceRecorder();
+
+  const [mode, setMode] = useState<CaptureMode>('live');
+  const [platform, setPlatform] = useState<PlatformType>(
+    session?.platform ?? 'cross-platform'
+  );
+  const [activeAppContext, setActiveAppContext] = useState<string>(
+    'Outlook Desktop'
+  );
+  const [manualNote, setManualNote] = useState('');
+  const [autoLogSandboxNarration, setAutoLogSandboxNarration] = useState(true);
+
+  // Electron native desktop source picker
+  const [desktopSources, setDesktopSources] = useState<DesktopCaptureSource[]>(
+    []
+  );
+  const [selectedSourceId, setSelectedSourceId] = useState<string | undefined>(
+    undefined
+  );
+
+  // Pending finalized recording blobs from live/sandbox capture
+  const [pendingScreenBlob, setPendingScreenBlob] = useState<{
+    blob: Blob;
+    mimeType: string;
+  } | null>(null);
+  const [pendingVoiceBlob, setPendingVoiceBlob] = useState<{
+    blob: Blob;
+    mimeType: string;
+  } | null>(null);
+  const [pendingDurationMs, setPendingDurationMs] = useState<number>(0);
+  const [pendingMarkers, setPendingMarkers] = useState<PendingMarker[]>([]);
+
+  // Upload mode state
+  const [uploadedVideoFile, setUploadedVideoFile] = useState<File | null>(null);
+  const [uploadedAudioFile, setUploadedAudioFile] = useState<File | null>(null);
+  const [extractedFrames, setExtractedFrames] = useState<CapturedKeyframe[]>([]);
+  const [isExtractingFrames, setIsExtractingFrames] = useState(false);
+  const [isDraggingOver, setIsDraggingOver] = useState(false);
+
+  // Preview lightbox / active frame
+  const [selectedPreviewFrame, setSelectedPreviewFrame] = useState<{
+    url: string;
+    label: string;
+    timestampMs: number;
+  } | null>(null);
+
+  // Busy states
+  const [isAnalyzing, setIsAnalyzing] = useState(false);
+  const [analyzeStatusText, setAnalyzeStatusText] = useState('');
+  const [loadingDemoId, setLoadingDemoId] = useState<string | null>(null);
+
+  // Track external session transitions without setState inside useEffect
+  const currentSessionId = session?.id ?? null;
+  const [trackedSessionId, setTrackedSessionId] = useState<string | null>(
+    currentSessionId
+  );
+  const [internalCreatedSessionId, setInternalCreatedSessionId] = useState<
+    string | null
+  >(null);
+
+  if (currentSessionId !== trackedSessionId) {
+    setTrackedSessionId(currentSessionId);
+    if (
+      currentSessionId &&
+      currentSessionId === internalCreatedSessionId
+    ) {
+      setInternalCreatedSessionId(null);
+    } else {
+      setPlatform(session?.platform ?? 'cross-platform');
+      setPendingScreenBlob(null);
+      setPendingVoiceBlob(null);
+      setPendingDurationMs(0);
+      setPendingMarkers([]);
+      setUploadedVideoFile(null);
+      setUploadedAudioFile(null);
+      setExtractedFrames([]);
+      setSelectedPreviewFrame(null);
+    }
+  }
+
+  // Refs
+  const liveVideoRef = useRef<HTMLVideoElement | null>(null);
+  const waveformCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const videoInputRef = useRef<HTMLInputElement | null>(null);
+  const audioInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Derive preview object URL for uploaded video and revoke on change/unmount
+  const uploadedVideoUrl = useMemo(
+    () => (uploadedVideoFile ? URL.createObjectURL(uploadedVideoFile) : null),
+    [uploadedVideoFile]
+  );
+
+  useEffect(() => {
+    return () => {
+      if (uploadedVideoUrl) {
+        URL.revokeObjectURL(uploadedVideoUrl);
+      }
+    };
+  }, [uploadedVideoUrl]);
+
+  // Attach live screen MediaStream to preview <video>
+  useEffect(() => {
+    const videoEl = liveVideoRef.current;
+    if (!videoEl) return;
+    if (recorder.screenStream) {
+      videoEl.srcObject = recorder.screenStream;
+      void videoEl.play().catch(() => {});
+    } else {
+      videoEl.srcObject = null;
+    }
+  }, [recorder.screenStream, mode]);
+
+  // Draw live Braun studio audio waveform meter onto <canvas>
+  useEffect(() => {
+    const canvas = waveformCanvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    const width = canvas.width;
+    const height = canvas.height;
+    ctx.clearRect(0, 0, width, height);
+
+    ctx.fillStyle = '#10100E';
+    ctx.fillRect(0, 0, width, height);
+
+    const levels = recorder.audioLevels;
+    const count = levels.length;
+    const gap = 2;
+    const barW = Math.max(2, Math.floor((width - gap * (count + 1)) / count));
+    const offsetX = Math.floor((width - count * (barW + gap)) / 2);
+
+    const isLive = recorder.state === 'recording';
+
+    for (let i = 0; i < count; i += 1) {
+      const level = levels[i] ?? 0.08;
+      const barH = Math.max(3, Math.round(level * (height - 8)));
+      const x = offsetX + i * (barW + gap);
+      const y = Math.floor((height - barH) / 2);
+
+      if (isLive && level > 0.65) {
+        ctx.fillStyle = '#D9381E';
+      } else if (isLive && recorder.micEnabled) {
+        ctx.fillStyle = '#F6F5F1';
+      } else {
+        ctx.fillStyle = '#4C4B46';
+      }
+      ctx.fillRect(x, y, barW, barH);
+    }
+  }, [recorder.audioLevels, recorder.micEnabled, recorder.state]);
+
+  // Load Electron desktop sources if running inside Cloner Desktop App
+  const refreshElectronSources = useCallback(async () => {
+    const bridge = getClonerDesktopBridge();
+    if (!bridge) return;
+    const fetcher =
+      bridge.getDesktopSources ?? bridge.listCaptureSources ?? bridge.getSources;
+    if (!fetcher) return;
+    try {
+      const sources = await fetcher();
+      if (Array.isArray(sources) && sources.length > 0) {
+        setDesktopSources(sources);
+        setSelectedSourceId((prev) => prev ?? sources[0].id);
+      }
+    } catch {
+      // Fall back to standard browser picker
+    }
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    const bridge = getClonerDesktopBridge();
+    const fetcher =
+      bridge?.getDesktopSources ??
+      bridge?.listCaptureSources ??
+      bridge?.getSources;
+    if (!fetcher) return;
+
+    void fetcher()
+      .then((sources) => {
+        if (!cancelled && Array.isArray(sources) && sources.length > 0) {
+          setDesktopSources(sources);
+          setSelectedSourceId((prev) => prev ?? sources[0].id);
+        }
+      })
+      .catch(() => {
+        // Fall back to browser display picker
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Start / Stop Recording handler across modes
+  const handleToggleRecording = async () => {
+    if (recorder.state === 'recording' || recorder.state === 'paused') {
+      const result: StopCaptureResult = await recorder.stop();
+      if (result.screenVideoBlob) {
+        setPendingScreenBlob({
+          blob: result.screenVideoBlob,
+          mimeType: result.screenMimeType,
+        });
+      }
+      if (result.voiceAudioBlob) {
+        setPendingVoiceBlob({
+          blob: result.voiceAudioBlob,
+          mimeType: result.voiceMimeType,
+        });
+      }
+      setPendingDurationMs((prev) => Math.max(prev, result.durationMs));
+      onToast('Recording stopped. Review frames & narration or click Understand.');
+      return;
+    }
+
+    if (mode === 'live') {
+      const started = await recorder.startDesktopCapture({
+        desktopSourceId: selectedSourceId,
+        includeMic: true,
+        keyframeIntervalSec: settings?.captureKeyframeIntervalSec ?? 5,
+        language: settings?.speechLanguage ?? 'en-US',
+        initialAppContext: activeAppContext,
+      });
+      if (started) {
+        onToast('Live desktop & voice recording started.');
+      }
+    } else if (mode === 'sandbox') {
+      const started = await recorder.startVoiceOnlyCapture({
+        language: settings?.speechLanguage ?? 'en-US',
+        allowSilentFallback: true,
+      });
+      if (started) {
+        onToast(
+          'Sandbox recording active — click through Outlook, CoreBank, Excel & Compliance while explaining aloud.'
+        );
+      }
+    } else {
+      const started = await recorder.startVoiceOnlyCapture({
+        language: settings?.speechLanguage ?? 'en-US',
+        allowSilentFallback: false,
+      });
+      if (started) {
+        onToast('Voiceover microphone active — narrate your uploaded recording.');
+      }
+    }
+  };
+
+  // Mark Step / App Switch button on Tape Deck
+  const handleMarkStep = async () => {
+    const ts = recorder.elapsedMs;
+    const label = `${activeAppContext} · Key Step`;
+    setPendingMarkers((prev) => [
+      ...prev,
+      {
+        id: `mk-${Date.now()}`,
+        timestampMs: ts,
+        label,
+        appContext: activeAppContext,
+      },
+    ]);
+    if (recorder.screenEnabled) {
+      await recorder.captureKeyframeNow(label, activeAppContext);
+    }
+    onToast(`Marked step at ${formatShortTs(ts)} (${activeAppContext})`);
+  };
+
+  // Handle PracticeWorkspace sandbox action click
+  const handleSandboxAction = useCallback(
+    (event: PracticeActionEvent) => {
+      setActiveAppContext(event.appName);
+      const ts =
+        recorder.state === 'recording'
+          ? recorder.elapsedMs
+          : pendingMarkers.length * 4500 + 2000;
+
+      if (event.snapshotBlob && event.snapshotDataUrl) {
+        recorder.addExternalKeyframe({
+          timestampMs: ts,
+          label: event.actionLabel,
+          appContext: event.appName,
+          blob: event.snapshotBlob,
+          dataUrl: event.snapshotDataUrl,
+        });
+      }
+
+      setPendingMarkers((prev) => [
+        ...prev,
+        {
+          id: `ops-mk-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+          timestampMs: ts,
+          label: event.actionLabel,
+          appContext: event.appName,
+        },
+      ]);
+
+      setPendingDurationMs((prev) => Math.max(prev, ts + 3000));
+
+      if (autoLogSandboxNarration && (!recorder.micEnabled || recorder.state !== 'recording')) {
+        const line: CapturedTranscriptLine = {
+          id: `ops-narr-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+          startMs: ts,
+          endMs: ts + 3200,
+          text: event.narrationSuggestion,
+          source: 'manual',
+        };
+        recorder.setLiveTranscript((prev) => [...prev, line]);
+      }
+    },
+    [
+      autoLogSandboxNarration,
+      pendingMarkers.length,
+      recorder,
+    ]
+  );
+
+  // Add manual voice/text narration note
+  const handleAddManualNote = () => {
+    const trimmed = manualNote.trim();
+    if (!trimmed) return;
+    const ts =
+      recorder.state === 'recording'
+        ? recorder.elapsedMs
+        : Math.max(
+            pendingDurationMs,
+            (recorder.liveTranscript.length + (session?.transcript.length ?? 0)) *
+              4000
+          );
+
+    const newLine: CapturedTranscriptLine = {
+      id: `manual-${Date.now()}`,
+      startMs: ts,
+      endMs: ts + 3000,
+      text: trimmed,
+      source: 'manual',
+    };
+    recorder.setLiveTranscript((prev) => [...prev, newLine]);
+    setPendingDurationMs((prev) => Math.max(prev, ts + 3500));
+    setManualNote('');
+  };
+
+  // Upload Video file handler
+  const handleVideoFileSelected = async (file: File) => {
+    setUploadedVideoFile(file);
+    setPlatform(
+      file.name.toLowerCase().includes('mobile') ||
+        file.name.toLowerCase().includes('ios') ||
+        file.name.toLowerCase().includes('android')
+        ? 'mobile'
+        : 'desktop'
+    );
+    setIsExtractingFrames(true);
+    const { keyframes, durationMs } = await extractKeyframesFromVideoFile(file, 5);
+    setExtractedFrames(keyframes);
+    if (durationMs > 0) {
+      setPendingDurationMs((prev) => Math.max(prev, durationMs));
+    }
+    setIsExtractingFrames(false);
+    if (keyframes.length > 0) {
+      onToast(`Loaded ${file.name} and extracted ${keyframes.length} keyframes.`);
+    } else {
+      onToast(`Loaded ${file.name}. Add voiceover or narration notes, then analyze.`);
+    }
+  };
+
+  const handleVideoInputChange = (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (file) {
+      void handleVideoFileSelected(file);
+    }
+  };
+
+  const handleAudioInputChange = (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (file) {
+      setUploadedAudioFile(file);
+      onToast(`Attached voice narration audio: ${file.name}`);
+    }
+  };
+
+  const handleDropVideo = (e: DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    setIsDraggingOver(false);
+    const file = e.dataTransfer.files?.[0];
+    if (file && (file.type.startsWith('video/') || /\.(mp4|mov|webm|mkv)$/i.test(file.name))) {
+      void handleVideoFileSelected(file);
+    } else if (file) {
+      onToast('Please drop a video file (.mp4, .webm, or .mov).', true);
+    }
+  };
+
+  // Combined Filmstrip items (persisted session keyframes + live/sandbox + uploaded)
+  const filmstripItems = useMemo(() => {
+    const persisted = (session?.media ?? [])
+      .filter((m) => m.kind === 'keyframe')
+      .map((m) => ({
+        id: m.id,
+        url: m.url,
+        timestampMs: m.timestampMs ?? 0,
+        label: m.label || m.originalName,
+        appContext: session?.platform ?? 'recorded',
+      }));
+
+    const localCaptured = [...recorder.capturedKeyframes, ...extractedFrames].map(
+      (k) => ({
+        id: k.id,
+        url: k.dataUrl,
+        timestampMs: k.timestampMs,
+        label: k.label,
+        appContext: k.appContext || activeAppContext,
+      })
+    );
+
+    return [...persisted, ...localCaptured].sort(
+      (a, b) => a.timestampMs - b.timestampMs
+    );
+  }, [
+    activeAppContext,
+    extractedFrames,
+    recorder.capturedKeyframes,
+    session?.media,
+    session?.platform,
+  ]);
+
+  // Combined narration lines
+  const combinedNarration = useMemo(() => {
+    const saved = (session?.transcript ?? []).map((t) => ({
+      id: t.id,
+      startMs: t.startMs,
+      text: t.text,
+      isLocal: false,
+    }));
+    const local = recorder.liveTranscript.map((t) => ({
+      id: t.id,
+      startMs: t.startMs,
+      text: t.text,
+      isLocal: true,
+    }));
+    return [...saved, ...local].sort((a, b) => a.startMs - b.startMs);
+  }, [recorder.liveTranscript, session?.transcript]);
+
+  const hasCapturedAnything =
+    filmstripItems.length > 0 ||
+    combinedNarration.length > 0 ||
+    Boolean(pendingScreenBlob) ||
+    Boolean(pendingVoiceBlob) ||
+    Boolean(uploadedVideoFile) ||
+    Boolean(uploadedAudioFile) ||
+    (session?.media.length ?? 0) > 0 ||
+    recorder.state === 'recording' ||
+    recorder.state === 'paused';
+
+  // Persist everything & run Stage 2 Multimodal Analysis
+  const handleUnderstandRecording = async () => {
+    if (isAnalyzing) return;
+
+    let screenBlobToUpload = pendingScreenBlob;
+    let voiceBlobToUpload = pendingVoiceBlob;
+    let extraDuration = pendingDurationMs;
+    let localTranscriptToSave = recorder.liveTranscript;
+    let localFramesToUpload = [...recorder.capturedKeyframes, ...extractedFrames];
+
+    // If still recording, stop gracefully first
+    if (recorder.state === 'recording' || recorder.state === 'paused') {
+      const stopRes = await recorder.stop();
+      if (stopRes.screenVideoBlob) {
+        screenBlobToUpload = {
+          blob: stopRes.screenVideoBlob,
+          mimeType: stopRes.screenMimeType,
+        };
+      }
+      if (stopRes.voiceAudioBlob) {
+        voiceBlobToUpload = {
+          blob: stopRes.voiceAudioBlob,
+          mimeType: stopRes.voiceMimeType,
+        };
+      }
+      extraDuration = Math.max(extraDuration, stopRes.durationMs);
+      localTranscriptToSave = stopRes.transcript;
+      localFramesToUpload = [...stopRes.keyframes, ...extractedFrames];
+    }
+
+    const totalMediaEvidence =
+      (session?.media.length ?? 0) +
+      localFramesToUpload.length +
+      (screenBlobToUpload ? 1 : 0) +
+      (voiceBlobToUpload ? 1 : 0) +
+      (uploadedVideoFile ? 1 : 0) +
+      (uploadedAudioFile ? 1 : 0);
+
+    const totalTranscriptEvidence =
+      (session?.transcript.length ?? 0) + localTranscriptToSave.length;
+
+    if (totalMediaEvidence === 0 && totalTranscriptEvidence === 0) {
+      onToast(
+        'Record your screen/voice, interact with the Multi-App Sandbox, upload a video, or load a demo recording first.',
+        true
+      );
+      return;
+    }
+
+    setIsAnalyzing(true);
+    try {
+      let targetSession = session;
+      if (!targetSession) {
+        setAnalyzeStatusText('Creating recording session...');
+        const defaultTitle =
+          mode === 'sandbox'
+            ? 'Bank Wire Discrepancy Reconciliation'
+            : uploadedVideoFile
+            ? uploadedVideoFile.name.replace(/\.[^.]+$/, '')
+            : `${activeAppContext} Workflow Capture`;
+
+        targetSession = await api.createSession({
+          title: defaultTitle,
+          description:
+            mode === 'sandbox'
+              ? 'Multi-platform operations demonstration across Outlook Desktop, CoreBank Ledger, Excel Recon, and Compliance Portal.'
+              : 'Captured screen and spoken workflow demonstration.',
+          platform,
+        });
+        setInternalCreatedSessionId(targetSession.id);
+        onSessionCreated(targetSession);
+      }
+
+      // Upload video file or recorded screen video
+      if (uploadedVideoFile) {
+        setAnalyzeStatusText('Uploading screen recording video...');
+        await api.uploadMedia(
+          targetSession.id,
+          uploadedVideoFile,
+          uploadedVideoFile.name,
+          {
+            kind: 'screen_video',
+            durationMs: extraDuration || undefined,
+            label: uploadedVideoFile.name,
+          }
+        );
+      } else if (screenBlobToUpload) {
+        setAnalyzeStatusText('Uploading captured screen stream...');
+        const ext = screenBlobToUpload.mimeType.includes('mp4') ? 'mp4' : 'webm';
+        await api.uploadMedia(
+          targetSession.id,
+          screenBlobToUpload.blob,
+          `screen-capture.${ext}`,
+          {
+            kind: 'screen_video',
+            durationMs: extraDuration || undefined,
+            label: `${activeAppContext} Screen Capture`,
+          }
+        );
+      }
+
+      // Upload voice audio file or recorded microphone track
+      if (uploadedAudioFile) {
+        setAnalyzeStatusText('Uploading voice narration track...');
+        await api.uploadMedia(
+          targetSession.id,
+          uploadedAudioFile,
+          uploadedAudioFile.name,
+          {
+            kind: 'voice_audio',
+            durationMs: extraDuration || undefined,
+            label: uploadedAudioFile.name,
+          }
+        );
+      } else if (voiceBlobToUpload) {
+        setAnalyzeStatusText('Uploading spoken narration track...');
+        const ext = voiceBlobToUpload.mimeType.includes('mp4') ? 'm4a' : 'webm';
+        await api.uploadMedia(
+          targetSession.id,
+          voiceBlobToUpload.blob,
+          `voice-narration.${ext}`,
+          {
+            kind: 'voice_audio',
+            durationMs: extraDuration || undefined,
+            label: 'Spoken Workflow Narration',
+          }
+        );
+      }
+
+      // Upload local keyframes (cap at 12 representative frames for snappy UX)
+      if (localFramesToUpload.length > 0) {
+        const framesSlice = localFramesToUpload.slice(0, 12);
+        setAnalyzeStatusText(
+          `Uploading ${framesSlice.length} visual keyframes...`
+        );
+        for (let i = 0; i < framesSlice.length; i += 1) {
+          const kf = framesSlice[i];
+          await api.uploadMedia(
+            targetSession.id,
+            kf.blob,
+            `keyframe-${i + 1}.jpg`,
+            {
+              kind: 'keyframe',
+              timestampMs: kf.timestampMs,
+              label: kf.label,
+            }
+          );
+        }
+      }
+
+      // Persist step markers
+      for (const mk of pendingMarkers) {
+        await api.addStepMarker(targetSession.id, {
+          timestampMs: mk.timestampMs,
+          label: mk.label,
+          appContext: mk.appContext,
+          note: mk.note,
+        });
+      }
+
+      // Persist transcript lines
+      if (localTranscriptToSave.length > 0) {
+        setAnalyzeStatusText('Syncing spoken explanation transcript...');
+        await api.addTranscriptSegments(
+          targetSession.id,
+          localTranscriptToSave.map((seg) => ({
+            startMs: seg.startMs,
+            endMs: seg.endMs,
+            text: seg.text,
+            source: seg.source,
+          }))
+        );
+      }
+
+      if (extraDuration > 0 && extraDuration > targetSession.durationMs) {
+        await api.updateSession(targetSession.id, {
+          durationMs: extraDuration,
+          status: 'captured',
+        });
+      }
+
+      // Clear local buffers now that they are persisted
+      recorder.clearCapturedBuffers();
+      setPendingScreenBlob(null);
+      setPendingVoiceBlob(null);
+      setPendingMarkers([]);
+      setUploadedVideoFile(null);
+      setUploadedAudioFile(null);
+      setExtractedFrames([]);
+
+      // Trigger Stage 2 Multimodal Analysis
+      setAnalyzeStatusText('Understanding visual frames & spoken intent...');
+      const { session: analyzedSession } = await api.analyzeSession(
+        targetSession.id
+      );
+
+      onSessionUpdated(analyzedSession);
+      onToast('Workflow understood! Review observed steps and ambiguities.');
+      onProceedToUnderstand(analyzedSession);
+    } catch (err) {
+      onToast(
+        err instanceof Error
+          ? err.message
+          : 'Failed to analyze recording session.',
+        true
+      );
+    } finally {
+      setIsAnalyzing(false);
+      setAnalyzeStatusText('');
+    }
+  };
+
+  // Load real backend Demo Recording Preset
+  const handleLoadDemo = async (
+    preset: DemoPresetInfo,
+    autoAnalyze: boolean
+  ) => {
+    if (loadingDemoId || isAnalyzing) return;
+    setLoadingDemoId(preset.id);
+    try {
+      recorder.clearCapturedBuffers();
+      const created = await api.createDemoSession(preset.id);
+      onSessionCreated(created);
+
+      if (autoAnalyze) {
+        setIsAnalyzing(true);
+        setAnalyzeStatusText(`Analyzing ${preset.title}...`);
+        const { session: analyzed } = await api.analyzeSession(created.id);
+        onSessionUpdated(analyzed);
+        onToast(`Loaded and analyzed "${preset.title}".`);
+        onProceedToUnderstand(analyzed);
+      } else {
+        onToast(
+          `Loaded "${preset.title}" with keyframes & voice transcript. Click Understand Recording & Voice when ready.`
+        );
+      }
+    } catch (err) {
+      onToast(
+        err instanceof Error ? err.message : 'Failed to load demo recording.',
+        true
+      );
+    } finally {
+      setLoadingDemoId(null);
+      setIsAnalyzing(false);
+      setAnalyzeStatusText('');
+    }
+  };
+
+  const isRecordingOrPaused =
+    recorder.state === 'recording' || recorder.state === 'paused';
+
+  const displayTimecodeMs =
+    isRecordingOrPaused || recorder.elapsedMs > 0
+      ? recorder.elapsedMs
+      : Math.max(pendingDurationMs, session?.durationMs ?? 0);
+
+  return (
+    <div className="capture-studio">
+      {/* Top Studio Header & Platform Selector */}
+      <div className="studio-intro-row">
+        <div>
+          <h1 className="studio-heading">Show Cloner how you work.</h1>
+          <p className="studio-lead">
+            Record desktop terminals, email clients, spreadsheets, web portals,
+            or mobile recordings while explaining your decisions aloud. Cloner
+            fuses screen frames with your voice.
+          </p>
+        </div>
+
+        <div
+          className="studio-platform-selector"
+          role="group"
+          aria-label="Target workflow platform"
+        >
+          {(
+            [
+              { id: 'cross-platform', label: 'Multi-App', icon: Layers },
+              { id: 'desktop', label: 'Desktop', icon: Monitor },
+              { id: 'mobile', label: 'Mobile', icon: Smartphone },
+              { id: 'web', label: 'Web', icon: Globe },
+            ] as const
+          ).map((item) => {
+            const Icon = item.icon;
+            return (
+              <button
+                key={item.id}
+                id={`platform-chip-${item.id}`}
+                type="button"
+                className={`platform-chip ${
+                  platform === item.id ? 'is-active' : ''
+                }`}
+                onClick={() => setPlatform(item.id)}
+              >
+                <Icon size={12} strokeWidth={2} />
+                <span>{item.label}</span>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* Loaded Session Banner (e.g., when a Demo Preset or existing Session is loaded) */}
+      {session && (session.media.length > 0 || session.transcript.length > 0) && (
+        <div className="loaded-session-banner">
+          <div className="loaded-session-info">
+            <div className="loaded-session-title">
+              <CheckCircle2 size={16} color="var(--accent-ready)" />
+              <span>Loaded Session: {session.title}</span>
+              <span className="tag tag-ready">Ready to Understand</span>
+            </div>
+            <div className="loaded-session-stats">
+              {session.media.filter((m) => m.kind === 'keyframe').length} keyframes
+              {' · '}
+              {session.transcript.length} narration segments
+              {' · '}
+              {session.markers.length} step markers
+              {session.durationMs > 0
+                ? ` · ${formatShortTs(session.durationMs)}`
+                : ''}
+            </div>
+          </div>
+
+          <div className="loaded-session-actions">
+            {session.analysis && (
+              <button
+                id="btn-view-existing-analysis"
+                type="button"
+                className="btn btn-sm"
+                onClick={() => onProceedToUnderstand(session)}
+              >
+                View Understanding
+                <ArrowRight size={13} />
+              </button>
+            )}
+            <button
+              id="btn-banner-understand"
+              type="button"
+              className="btn btn-sm btn-primary"
+              disabled={isAnalyzing}
+              onClick={() => void handleUnderstandRecording()}
+            >
+              <Sparkles size={13} />
+              {session.analysis ? 'Re-Analyze Session' : 'Understand Now'}
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* 3 Capture Mode Tabs */}
+      <div className="capture-mode-tabs" role="tablist" aria-label="Capture mode">
+        <button
+          id="mode-tab-live"
+          type="button"
+          role="tab"
+          aria-selected={mode === 'live'}
+          className={`capture-mode-tab ${mode === 'live' ? 'is-active' : ''}`}
+          onClick={() => setMode('live')}
+        >
+          <span className="capture-mode-icon">
+            <Monitor size={17} strokeWidth={1.9} />
+          </span>
+          <span>
+            <div className="capture-mode-title">Live Desktop &amp; Voice</div>
+            <div className="capture-mode-desc">
+              Capture any OS screen, desktop terminal, or browser window with
+              live mic narration.
+            </div>
+          </span>
+        </button>
+
+        <button
+          id="mode-tab-upload"
+          type="button"
+          role="tab"
+          aria-selected={mode === 'upload'}
+          className={`capture-mode-tab ${mode === 'upload' ? 'is-active' : ''}`}
+          onClick={() => setMode('upload')}
+        >
+          <span className="capture-mode-icon">
+            <Smartphone size={17} strokeWidth={1.9} />
+          </span>
+          <span>
+            <div className="capture-mode-title">
+              Mobile / File Upload + Voiceover
+            </div>
+            <div className="capture-mode-desc">
+              Drop an iOS, Android, or desktop video and record or attach spoken
+              narration.
+            </div>
+          </span>
+        </button>
+
+        <button
+          id="mode-tab-sandbox"
+          type="button"
+          role="tab"
+          aria-selected={mode === 'sandbox'}
+          className={`capture-mode-tab ${mode === 'sandbox' ? 'is-active' : ''}`}
+          onClick={() => setMode('sandbox')}
+        >
+          <span className="capture-mode-icon">
+            <Layers size={17} strokeWidth={1.9} />
+          </span>
+          <span>
+            <div className="capture-mode-title">Multi-App Ops Sandbox</div>
+            <div className="capture-mode-desc">
+              Try a live simulated Bank Ops workstation (Outlook, CoreBank,
+              Excel, Compliance).
+            </div>
+          </span>
+        </button>
+      </div>
+
+      {/* Tactile Braun Studio Tape Deck */}
+      <section className="studio-tape-deck" aria-label="Studio capture deck">
+        <div className="deck-transport-group">
+          <button
+            id="btn-record-toggle"
+            type="button"
+            className={`deck-rec-btn ${isRecordingOrPaused ? 'is-recording' : ''}`}
+            disabled={recorder.state === 'stopping' || isAnalyzing}
+            onClick={() => void handleToggleRecording()}
+          >
+            {isRecordingOrPaused ? (
+              <>
+                <Square size={13} fill="currentColor" />
+                <span>Stop Recording</span>
+              </>
+            ) : (
+              <>
+                <span className="deck-rec-led" aria-hidden="true" />
+                <span>
+                  {mode === 'live'
+                    ? 'Record Screen & Voice'
+                    : mode === 'sandbox'
+                    ? 'Record Sandbox & Voice'
+                    : 'Record Voiceover'}
+                </span>
+              </>
+            )}
+          </button>
+
+          {isRecordingOrPaused && (
+            <button
+              id="btn-pause-resume"
+              type="button"
+              className="deck-ctrl-btn"
+              onClick={() =>
+                recorder.state === 'paused' ? recorder.resume() : recorder.pause()
+              }
+            >
+              {recorder.state === 'paused' ? (
+                <>
+                  <Play size={13} />
+                  <span>Resume</span>
+                </>
+              ) : (
+                <>
+                  <Pause size={13} />
+                  <span>Pause</span>
+                </>
+              )}
+            </button>
+          )}
+
+          <button
+            id="btn-mark-step"
+            type="button"
+            className="deck-ctrl-btn is-accent"
+            disabled={!isRecordingOrPaused && mode !== 'sandbox'}
+            onClick={() => void handleMarkStep()}
+            title="Stamp a keyframe & app transition marker in the timeline"
+          >
+            <Bookmark size={13} />
+            <span>Mark Step / App Switch</span>
+          </button>
+        </div>
+
+        <div className="deck-telemetry-group">
+          <div
+            className={`deck-timecode ${
+              recorder.state === 'recording' ? 'is-live' : ''
+            }`}
+            aria-label="Recording timecode"
+          >
+            {formatTimecode(displayTimecodeMs)}
+          </div>
+
+          <canvas
+            ref={waveformCanvasRef}
+            width={148}
+            height={34}
+            className="deck-waveform-canvas"
+            aria-label="Live microphone waveform level meter"
+          />
+
+          <div className="deck-status-pills">
+            <span className={`deck-badge ${recorder.micEnabled ? 'is-on' : ''}`}>
+              {recorder.micEnabled ? <Mic size={11} /> : <MicOff size={11} />}
+              {recorder.micEnabled ? 'MIC LIVE' : 'MIC STANDBY'}
+            </span>
+            <span className="deck-badge">
+              <ShieldCheck size={11} />
+              {formatPrivacyMode(settings?.privacyMode)}
+            </span>
+            <span className="deck-badge" title="Active app context tag">
+              {activeAppContext}
+            </span>
+          </div>
+        </div>
+      </section>
+
+      {/* Non-fatal Permission / Recorder Notice */}
+      {recorder.error && (
+        <div className="capture-notice" role="status">
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+            <AlertCircle size={15} />
+            {recorder.error}
+          </span>
+          <button
+            type="button"
+            className="btn btn-ghost btn-sm"
+            onClick={recorder.clearError}
+            aria-label="Dismiss notice"
+          >
+            <X size={14} />
+          </button>
+        </div>
+      )}
+
+      {/* Main Capture Grid: Active Stage + Live Voice Narration */}
+      <div className="capture-main-grid">
+        {/* Left Stage Column */}
+        <div>
+          {mode === 'live' && (
+            <div className="capture-stage-card">
+              <div className="capture-stage-toolbar">
+                <div className="app-context-strip">
+                  <span className="app-context-label">Active App</span>
+                  {APP_CONTEXT_PRESETS.map((appLabel) => (
+                    <button
+                      key={appLabel}
+                      type="button"
+                      className={`app-context-chip ${
+                        activeAppContext === appLabel ? 'is-active' : ''
+                      }`}
+                      onClick={() => setActiveAppContext(appLabel)}
+                    >
+                      {appLabel}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="stage-viewport">
+                {recorder.screenStream ? (
+                  <>
+                    <video
+                      ref={liveVideoRef}
+                      className="stage-live-video"
+                      muted
+                      autoPlay
+                      playsInline
+                    />
+                    <div className="stage-overlay-pill">
+                      <span
+                        className="deck-rec-led"
+                        style={{
+                          background: 'var(--accent-signal)',
+                          animation: 'recPulse 1.1s infinite',
+                        }}
+                      />
+                      <span>
+                        CAPTURING · {activeAppContext} ·{' '}
+                        {recorder.capturedKeyframes.length} frames
+                      </span>
+                    </div>
+                  </>
+                ) : (
+                  <div className="stage-idle-viewfinder">
+                    <div className="viewfinder-frame-icon">
+                      <Video size={24} strokeWidth={1.7} />
+                    </div>
+                    <h2 className="viewfinder-title">
+                      Ready for Screen &amp; Voice Capture
+                    </h2>
+                    <p className="viewfinder-copy">
+                      Share your entire display, a legacy desktop terminal,
+                      Outlook, Excel, or a mirrored mobile device. Explain each
+                      step and business rule aloud as you go.
+                    </p>
+                    <div className="viewfinder-actions">
+                      <button
+                        id="btn-viewfinder-start"
+                        type="button"
+                        className="btn btn-signal"
+                        onClick={() => void handleToggleRecording()}
+                      >
+                        Start Screen &amp; Voice Capture
+                      </button>
+                      <button
+                        id="btn-switch-to-sandbox"
+                        type="button"
+                        className="btn"
+                        style={{
+                          background: 'var(--bg-ink-elevated)',
+                          borderColor: 'var(--border-ink)',
+                          color: 'var(--ink-on-dark)',
+                        }}
+                        onClick={() => setMode('sandbox')}
+                      >
+                        Try Multi-App Ops Sandbox
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* Electron Native Desktop Window Picker */}
+              {desktopSources.length > 0 && (
+                <div className="electron-sources-bar">
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                    }}
+                  >
+                    <span className="field-label">
+                      Desktop Windows &amp; Displays (Native App Capture)
+                    </span>
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm"
+                      onClick={() => void refreshElectronSources()}
+                    >
+                      Refresh Sources
+                    </button>
+                  </div>
+                  <div className="electron-sources-grid">
+                    {desktopSources.map((src) => (
+                      <button
+                        key={src.id}
+                        type="button"
+                        className={`electron-source-card ${
+                          selectedSourceId === src.id ? 'is-selected' : ''
+                        }`}
+                        onClick={() => {
+                          setSelectedSourceId(src.id);
+                          setActiveAppContext(src.name);
+                        }}
+                      >
+                        {src.thumbnail && (
+                          <img
+                            src={src.thumbnail}
+                            alt={src.name}
+                            className="electron-source-thumb"
+                          />
+                        )}
+                        <span
+                          style={{
+                            fontWeight: 600,
+                            overflow: 'hidden',
+                            textOverflow: 'ellipsis',
+                            whiteSpace: 'nowrap',
+                          }}
+                        >
+                          {src.name}
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          {mode === 'upload' && (
+            <div className="panel">
+              <div className="panel-header">
+                <div>
+                  <div className="panel-title">
+                    Upload Desktop or Mobile Screen Recording
+                  </div>
+                  <div className="panel-subtitle">
+                    Supports .mp4, .webm, and .mov from iPhone, Android, macOS,
+                    or Windows. Keyframes extract automatically.
+                  </div>
+                </div>
+                {uploadedVideoFile && (
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    onClick={() => {
+                      setUploadedVideoFile(null);
+                      setExtractedFrames([]);
+                    }}
+                  >
+                    <Trash2 size={13} /> Clear Video
+                  </button>
+                )}
+              </div>
+
+              <div className="upload-studio-grid">
+                {!uploadedVideoFile ? (
+                  <div
+                    className={`upload-dropzone ${
+                      isDraggingOver ? 'is-dragging' : ''
+                    }`}
+                    onDragOver={(e) => {
+                      e.preventDefault();
+                      setIsDraggingOver(true);
+                    }}
+                    onDragLeave={() => setIsDraggingOver(false)}
+                    onDrop={handleDropVideo}
+                    onClick={() => videoInputRef.current?.click()}
+                    role="button"
+                    tabIndex={0}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        videoInputRef.current?.click();
+                      }
+                    }}
+                  >
+                    <Upload size={26} color="var(--ink-secondary)" />
+                    <div style={{ fontWeight: 650, fontSize: '0.95rem' }}>
+                      Drop desktop or mobile screen recording here
+                    </div>
+                    <div
+                      style={{
+                        fontSize: '0.78rem',
+                        color: 'var(--ink-muted)',
+                        maxWidth: 420,
+                      }}
+                    >
+                      Or click to browse .mp4, .webm, .mov files. Cloner will
+                      extract visual frames and pair them with your voiceover.
+                    </div>
+                    <input
+                      ref={videoInputRef}
+                      id="upload-video-input"
+                      type="file"
+                      accept="video/mp4,video/webm,video/quicktime,video/*"
+                      style={{ display: 'none' }}
+                      onChange={handleVideoInputChange}
+                    />
+                  </div>
+                ) : (
+                  <div className="upload-preview-shell">
+                    {uploadedVideoUrl && (
+                      <video
+                        src={uploadedVideoUrl}
+                        controls
+                        className="upload-video-player"
+                      />
+                    )}
+                    <div
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        fontSize: '0.78rem',
+                        color: 'var(--ink-secondary)',
+                      }}
+                    >
+                      <span className="mono">{uploadedVideoFile.name}</span>
+                      <span>
+                        {isExtractingFrames
+                          ? 'Extracting keyframes...'
+                          : `${extractedFrames.length} keyframes extracted`}
+                      </span>
+                    </div>
+                  </div>
+                )}
+
+                {/* Voiceover Recorder + Audio Upload Strip */}
+                <div className="upload-voiceover-bar">
+                  <div>
+                    <div style={{ fontWeight: 650, fontSize: '0.84rem' }}>
+                      Spoken Explanation / Voiceover Track
+                    </div>
+                    <div
+                      style={{ fontSize: '0.73rem', color: 'var(--ink-muted)' }}
+                    >
+                      {uploadedAudioFile
+                        ? `Attached: ${uploadedAudioFile.name}`
+                        : pendingVoiceBlob
+                        ? 'Recorded voiceover track ready'
+                        : 'Record narration aloud while playing the video, or attach an audio memo.'}
+                    </div>
+                  </div>
+                  <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                    <button
+                      id="btn-upload-voiceover-record"
+                      type="button"
+                      className={`btn btn-sm ${
+                        isRecordingOrPaused ? 'btn-signal' : 'btn-primary'
+                      }`}
+                      onClick={() => void handleToggleRecording()}
+                    >
+                      <Mic size={13} />
+                      {isRecordingOrPaused
+                        ? 'Stop Voiceover'
+                        : 'Record Voiceover'}
+                    </button>
+
+                    <button
+                      id="btn-upload-audio-file"
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() => audioInputRef.current?.click()}
+                    >
+                      <FileAudio size={13} />
+                      Upload Audio
+                    </button>
+                    <input
+                      ref={audioInputRef}
+                      id="upload-audio-input"
+                      type="file"
+                      accept="audio/*"
+                      style={{ display: 'none' }}
+                      onChange={handleAudioInputChange}
+                    />
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {mode === 'sandbox' && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 10,
+                  flexWrap: 'wrap',
+                  padding: '8px 12px',
+                  background: 'var(--bg-surface)',
+                  border: '1px solid var(--border-subtle)',
+                  borderRadius: 8,
+                  fontSize: '0.77rem',
+                  color: 'var(--ink-secondary)',
+                }}
+              >
+                <span>
+                  Click actions across all 4 apps below — every action captures
+                  a real keyframe snapshot &amp; timeline marker.
+                </span>
+                <label
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 6,
+                    cursor: 'pointer',
+                    fontWeight: 600,
+                    color: 'var(--ink-primary)',
+                  }}
+                >
+                  <input
+                    id="sandbox-auto-narration-toggle"
+                    type="checkbox"
+                    checked={autoLogSandboxNarration}
+                    onChange={(e) =>
+                      setAutoLogSandboxNarration(e.target.checked)
+                    }
+                  />
+                  Auto-log narration cues when mic is off
+                </label>
+              </div>
+              <PracticeWorkspace
+                isRecording={recorder.state === 'recording'}
+                onActionCaptured={handleSandboxAction}
+              />
+            </div>
+          )}
+        </div>
+
+        {/* Right Column: Live Voice Narration & Manual Notes */}
+        <aside className="panel narration-panel" aria-label="Voice narration">
+          <div className="panel-header">
+            <div>
+              <div className="panel-title">Voice Narration &amp; Intent</div>
+              <div className="panel-subtitle">
+                Live speech-to-text stream + editable spoken notes
+              </div>
+            </div>
+            <span className="tag mono">{combinedNarration.length} lines</span>
+          </div>
+
+          <div className="narration-stream">
+            {combinedNarration.length === 0 && !recorder.interimTranscript ? (
+              <div
+                style={{
+                  padding: '32px 12px',
+                  textAlign: 'center',
+                  color: 'var(--ink-muted)',
+                  fontSize: '0.8rem',
+                  lineHeight: 1.55,
+                }}
+              >
+                Explain <strong>why</strong> you click each step, what thresholds
+                trigger exceptions, and who gets notified. Your spoken words
+                appear here with timestamps — or type notes below.
+              </div>
+            ) : (
+              <>
+                {combinedNarration.map((line) => (
+                  <div key={line.id} className="narration-line">
+                    <span className="narration-ts">
+                      {formatShortTs(line.startMs)}
+                    </span>
+                    <span className="narration-text">{line.text}</span>
+                    {line.isLocal ? (
+                      <button
+                        type="button"
+                        className="narration-remove-btn"
+                        aria-label="Remove narration note"
+                        onClick={() =>
+                          recorder.setLiveTranscript((prev) =>
+                            prev.filter((item) => item.id !== line.id)
+                          )
+                        }
+                      >
+                        <X size={13} />
+                      </button>
+                    ) : (
+                      <span />
+                    )}
+                  </div>
+                ))}
+
+                {recorder.interimTranscript && (
+                  <div className="narration-line is-interim">
+                    <span className="narration-ts">LIVE</span>
+                    <span>{recorder.interimTranscript}</span>
+                    <span />
+                  </div>
+                )}
+              </>
+            )}
+          </div>
+
+          <div className="narration-composer">
+            <label className="field-label" htmlFor="manual-narration-input">
+              Add / Clarify Narration Note
+            </label>
+            <div className="narration-composer-row">
+              <input
+                id="manual-narration-input"
+                type="text"
+                className="input"
+                placeholder='e.g. "If discrepancy exceeds $25k, escalate to Treasury Supervisor"'
+                value={manualNote}
+                onChange={(e) => setManualNote(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    handleAddManualNote();
+                  }
+                }}
+              />
+              <button
+                id="btn-add-narration"
+                type="button"
+                className="btn btn-sm"
+                onClick={handleAddManualNote}
+                disabled={!manualNote.trim()}
+              >
+                <Plus size={14} />
+                Add
+              </button>
+            </div>
+          </div>
+        </aside>
+      </div>
+
+      {/* Keyframe Filmstrip */}
+      <section className="panel filmstrip-panel" aria-label="Captured keyframes">
+        <div className="panel-header">
+          <div style={{ display: 'flex', alignItems: 'center', gap: 9 }}>
+            <Film size={16} color="var(--ink-secondary)" />
+            <div>
+              <div className="panel-title">Keyframe Filmstrip</div>
+              <div className="panel-subtitle">
+                Timestamped screen states paired with your spoken workflow
+                explanation
+              </div>
+            </div>
+          </div>
+          <span className="tag mono">{filmstripItems.length} frames</span>
+        </div>
+
+        {filmstripItems.length === 0 ? (
+          <div
+            style={{
+              padding: '22px 20px',
+              fontSize: '0.8rem',
+              color: 'var(--ink-muted)',
+            }}
+          >
+            Keyframes appear automatically while recording, uploading a video,
+            clicking actions in the Multi-App Ops Sandbox, or loading a sample
+            workflow below.
+          </div>
+        ) : (
+          <>
+            <div className="filmstrip-track">
+              {filmstripItems.map((frame) => (
+                <button
+                  key={frame.id}
+                  type="button"
+                  className="filmstrip-item"
+                  onClick={() =>
+                    setSelectedPreviewFrame({
+                      url: frame.url,
+                      label: frame.label,
+                      timestampMs: frame.timestampMs,
+                    })
+                  }
+                >
+                  <div className="filmstrip-thumb-wrap">
+                    <img
+                      src={frame.url}
+                      alt={frame.label}
+                      className="filmstrip-thumb"
+                    />
+                    <span className="filmstrip-ts-badge">
+                      {formatShortTs(frame.timestampMs)}
+                    </span>
+                  </div>
+                  <div className="filmstrip-meta">
+                    <span className="filmstrip-label">{frame.label}</span>
+                    <span className="filmstrip-app">{frame.appContext}</span>
+                  </div>
+                </button>
+              ))}
+            </div>
+
+            {selectedPreviewFrame && (
+              <div
+                style={{
+                  padding: '12px 18px 16px',
+                  borderTop: '1px solid var(--border-subtle)',
+                  background: 'var(--bg-surface-subtle)',
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 16,
+                  flexWrap: 'wrap',
+                }}
+              >
+                <img
+                  src={selectedPreviewFrame.url}
+                  alt={selectedPreviewFrame.label}
+                  style={{
+                    width: 280,
+                    maxWidth: '100%',
+                    borderRadius: 8,
+                    border: '1px solid var(--border-default)',
+                  }}
+                />
+                <div style={{ flex: 1, minWidth: 200 }}>
+                  <div className="mono" style={{ fontSize: '0.72rem', color: 'var(--accent-slate)' }}>
+                    FRAME @ {formatShortTs(selectedPreviewFrame.timestampMs)}
+                  </div>
+                  <div style={{ fontWeight: 650, marginTop: 4 }}>
+                    {selectedPreviewFrame.label}
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    style={{ marginTop: 8, paddingLeft: 0 }}
+                    onClick={() => setSelectedPreviewFrame(null)}
+                  >
+                    Close Frame Preview
+                  </button>
+                </div>
+              </div>
+            )}
+          </>
+        )}
+      </section>
+
+      {/* Primary Stage 1 -> Stage 2 CTA Dock */}
+      <div className="analyze-cta-dock">
+        <div className="analyze-readiness-summary">
+          <div className="analyze-readiness-title">
+            {isAnalyzing
+              ? analyzeStatusText || 'Analyzing visual frames & voice...'
+              : hasCapturedAnything
+              ? 'Ready for Multimodal Understanding'
+              : 'Capture or load a workflow to begin'}
+          </div>
+          <div className="analyze-readiness-metrics">
+            <span>{filmstripItems.length} keyframes</span>
+            <span>·</span>
+            <span>{combinedNarration.length} voice lines</span>
+            <span>·</span>
+            <span>
+              {(session?.markers.length ?? 0) + pendingMarkers.length} markers
+            </span>
+            {(pendingScreenBlob || uploadedVideoFile) && (
+              <>
+                <span>·</span>
+                <span>1 video ready</span>
+              </>
+            )}
+            {(pendingVoiceBlob || uploadedAudioFile) && (
+              <>
+                <span>·</span>
+                <span>1 voice audio ready</span>
+              </>
+            )}
+          </div>
+        </div>
+
+        <button
+          id="btn-understand-recording"
+          type="button"
+          className="btn btn-primary btn-lg"
+          disabled={!hasCapturedAnything || isAnalyzing}
+          onClick={() => void handleUnderstandRecording()}
+        >
+          {isAnalyzing ? (
+            <>
+              <span className="spinner" aria-hidden="true" />
+              <span>Understanding Workflow...</span>
+            </>
+          ) : (
+            <>
+              <Sparkles size={16} />
+              <span>Understand Recording &amp; Voice</span>
+              <ArrowRight size={16} />
+            </>
+          )}
+        </button>
+      </div>
+
+      {/* Quick-Launch Real Ops Demo Recordings Strip */}
+      {demoPresets.length > 0 && (
+        <section
+          className="demo-strip-section"
+          aria-label="Sample multi-platform workflow recordings"
+        >
+          <div className="demo-strip-header">
+            <div className="demo-strip-heading">
+              <Layers size={15} />
+              <span>Quick-Launch Real Ops Demo Recordings</span>
+            </div>
+            <span className="demo-strip-sub">
+              Pre-recorded desktop, multi-app banking, and mobile workflows with
+              visual keyframes &amp; spoken explanation
+            </span>
+          </div>
+
+          <div className="demo-cards-grid">
+            {demoPresets.map((preset) => {
+              const isBusy = loadingDemoId === preset.id;
+              return (
+                <article key={preset.id} className="demo-preset-card">
+                  <div>
+                    <div className="demo-preset-top">
+                      <span className="tag tag-slate">
+                        {preset.platform === 'mobile'
+                          ? 'Mobile'
+                          : preset.platform === 'desktop'
+                          ? 'Desktop'
+                          : 'Cross-Platform'}
+                      </span>
+                      <span
+                        className="mono"
+                        style={{ fontSize: '0.7rem', color: 'var(--ink-muted)' }}
+                      >
+                        {formatShortTs(preset.durationSec * 1000)}
+                      </span>
+                    </div>
+
+                    <h3 className="demo-preset-title">{preset.title}</h3>
+                    <p className="demo-preset-subtitle">{preset.description}</p>
+
+                    <div className="demo-preset-apps">
+                      {preset.apps.map((appName) => (
+                        <span key={appName} className="tag">
+                          {appName}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="demo-preset-footer">
+                    <button
+                      id={`btn-load-demo-${preset.id}`}
+                      type="button"
+                      className="btn btn-sm"
+                      disabled={Boolean(loadingDemoId) || isAnalyzing}
+                      onClick={() => void handleLoadDemo(preset, false)}
+                    >
+                      {isBusy ? 'Loading...' : 'Load Recording'}
+                    </button>
+                    <button
+                      id={`btn-analyze-demo-${preset.id}`}
+                      type="button"
+                      className="btn btn-sm btn-primary"
+                      disabled={Boolean(loadingDemoId) || isAnalyzing}
+                      onClick={() => void handleLoadDemo(preset, true)}
+                    >
+                      Load &amp; Understand
+                      <ArrowRight size={12} />
+                    </button>
+                  </div>
+                </article>
+              );
+            })}
+          </div>
+        </section>
+      )}
+    </div>
+  );
+}

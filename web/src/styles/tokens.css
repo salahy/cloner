@@ -1,0 +1,83 @@
+/* ==========================================================================
+   Cloner Design System — Warm Industrial Studio (Braun / Editorial Paper)
+   ========================================================================== */
+
+:root {
+  /* Surface Palette */
+  --bg-canvas: #f6f5f1;
+  --bg-surface: #ffffff;
+  --bg-surface-subtle: #faf9f6;
+  --bg-tray: #eceae3;
+  --bg-tray-hover: #e3e0d6;
+  --bg-ink-surface: #181816;
+  --bg-ink-elevated: #242421;
+
+  /* Ink Hierarchy */
+  --ink-primary: #171715;
+  --ink-secondary: #4c4b46;
+  --ink-muted: #78766e;
+  --ink-faint: #a19e94;
+  --ink-on-dark: #f6f5f1;
+  --ink-on-dark-muted: #b6b3a8;
+
+  /* Hairline Borders */
+  --border-subtle: #e6e4dc;
+  --border-default: #d9d6cc;
+  --border-strong: #c2beb2;
+  --border-ink: #34342f;
+
+  /* Functional Studio Accents */
+  --accent-signal: #d9381e;       /* Braun / Leica REC Signal Vermilion */
+  --accent-signal-hover: #bf2f18;
+  --accent-signal-soft: #fcebe8;
+  --accent-signal-border: #f2c3bb;
+
+  --accent-ready: #1d6f52;        /* Editorial Forest Sage */
+  --accent-ready-hover: #175a42;
+  --accent-ready-soft: #e6f4ee;
+  --accent-ready-border: #b7dfd0;
+
+  --accent-amber: #b4690e;        /* Maker-Checker / Interview Attention */
+  --accent-amber-soft: #fdf3e4;
+  --accent-amber-border: #edd2a7;
+
+  --accent-slate: #2c4a6e;        /* Multi-platform Enterprise Blue */
+  --accent-slate-soft: #eaf0f7;
+  --accent-slate-border: #c1d2e6;
+
+  /* Typography */
+  --font-sans: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  --font-serif: 'Instrument Serif', Georgia, serif;
+  --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  /* Scale */
+  --text-xs: 0.75rem;
+  --text-sm: 0.84rem;
+  --text-base: 0.9375rem;
+  --text-md: 1.05rem;
+  --text-lg: 1.25rem;
+  --text-xl: 1.65rem;
+  --text-2xl: 2.15rem;
+
+  /* Radii */
+  --radius-xs: 4px;
+  --radius-sm: 8px;
+  --radius-md: 12px;
+  --radius-lg: 16px;
+  --radius-pill: 999px;
+
+  /* Physical Depth (subtle tactile elevation, never glow) */
+  --shadow-xs: 0 1px 2px rgba(23, 23, 21, 0.05);
+  --shadow-sm: 0 2px 6px rgba(23, 23, 21, 0.06), 0 1px 2px rgba(23, 23, 21, 0.04);
+  --shadow-md: 0 8px 24px rgba(23, 23, 21, 0.08), 0 2px 6px rgba(23, 23, 21, 0.04);
+  --shadow-inset: inset 0 1px 2px rgba(23, 23, 21, 0.07);
+
+  /* Layout Dimensions */
+  --rail-width: 236px;
+  --header-height: 68px;
+
+  /* Motion */
+  --ease-snappy: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --duration-fast: 140ms;
+  --duration-med: 240ms;
+}

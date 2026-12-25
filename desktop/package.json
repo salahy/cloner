@@ -1,0 +1,63 @@
+{
+  "name": "cloner-desktop",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Cloner Desktop — Native multi-platform Electron app for recording desktop operations workflows with global shortcuts, active-window detection, and floating mini-mode.",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron .",
+    "dev": "CLONER_DEV=1 electron .",
+    "pack": "electron-builder --dir",
+    "dist": "electron-builder",
+    "dist:mac": "electron-builder --mac",
+    "dist:win": "electron-builder --win",
+    "dist:linux": "electron-builder --linux"
+  },
+  "devDependencies": {
+    "electron": "^35.0.0",
+    "electron-builder": "^25.1.8"
+  },
+  "build": {
+    "appId": "com.cloner.studio",
+    "productName": "Cloner",
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "main.js",
+      "preload.js",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "../server/dist",
+        "to": "server/dist"
+      },
+      {
+        "from": "../web/dist",
+        "to": "web/dist"
+      }
+    ],
+    "mac": {
+      "category": "public.app-category.productivity",
+      "target": [
+        "dmg"
+      ],
+      "extendInfo": {
+        "NSMicrophoneUsageDescription": "Cloner records your voice narration while capturing desktop workflows.",
+        "NSScreenCaptureUsageDescription": "Cloner captures screen and application windows to synthesize executable AI agents."
+      }
+    },
+    "win": {
+      "target": [
+        "nsis"
+      ]
+    },
+    "linux": {
+      "category": "Development",
+      "target": [
+        "AppImage"
+      ]
+    }
+  }
+}

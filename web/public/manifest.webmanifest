@@ -1,0 +1,17 @@
+{
+  "name": "Cloner — AI Workflow & Agent Studio",
+  "short_name": "Cloner",
+  "description": "Record desktop, web, and mobile workflows with voice narration and synthesize executable AI agents.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#F6F5F1",
+  "theme_color": "#D9381E",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

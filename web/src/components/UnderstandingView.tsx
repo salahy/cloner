@@ -1,0 +1,1195 @@
+import { useMemo, useRef, useState } from 'react';
+import type {
+  AppCategory,
+  ObservedStep,
+  RecordingSession,
+  StepActionType,
+} from '@cloner/shared';
+import {
+  AlertTriangle,
+  ArrowDown,
+  ArrowLeft,
+  ArrowRight,
+  ArrowUp,
+  Check,
+  CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
+  Clock,
+  Cpu,
+  Database,
+  Edit3,
+  Eye,
+  FileSpreadsheet,
+  Folder,
+  Globe,
+  Layers,
+  Mail,
+  MessageSquare,
+  Mic,
+  Monitor,
+  Plus,
+  RefreshCw,
+  Save,
+  Smartphone,
+  Sparkles,
+  Trash2,
+  Volume2,
+} from 'lucide-react';
+import { api } from '../api/client';
+
+export interface UnderstandingViewProps {
+  session: RecordingSession;
+  onSessionUpdated: (session: RecordingSession) => void;
+  onProceedToInterview: () => void;
+  onBackToCapture: () => void;
+  onToast: (message: string, isError?: boolean) => void;
+}
+
+const ACTION_TYPES: Array<{ value: StepActionType; label: string }> = [
+  { value: 'open_app', label: 'Open App' },
+  { value: 'navigate', label: 'Navigate' },
+  { value: 'click', label: 'Click / Select' },
+  { value: 'type', label: 'Type / Enter' },
+  { value: 'read_data', label: 'Read / Verify Data' },
+  { value: 'copy_paste', label: 'Copy / Transfer' },
+  { value: 'decision', label: 'Decision / Branch' },
+  { value: 'send_email', label: 'Send Email / Message' },
+  { value: 'upload_download', label: 'Upload / Export File' },
+  { value: 'api_call', label: 'API / System Call' },
+  { value: 'other', label: 'Other Action' },
+];
+
+function formatShortTs(ms: number): string {
+  const totalSec = Math.max(0, Math.floor(ms / 1000));
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
+
+function getCategoryIcon(category: AppCategory) {
+  switch (category) {
+    case 'email':
+      return Mail;
+    case 'spreadsheet':
+      return FileSpreadsheet;
+    case 'desktop_app':
+      return Monitor;
+    case 'mobile_app':
+      return Smartphone;
+    case 'browser':
+      return Globe;
+    case 'chat':
+      return MessageSquare;
+    case 'files':
+      return Folder;
+    case 'crm':
+    case 'api':
+      return Database;
+    default:
+      return Layers;
+  }
+}
+
+function formatCategoryLabel(value: string): string {
+  return value.replace(/_/g, ' ');
+}
+
+export function UnderstandingView({
+  session,
+  onSessionUpdated,
+  onProceedToInterview,
+  onBackToCapture,
+  onToast,
+}: UnderstandingViewProps) {
+  const analysis = session.analysis;
+
+  const videoAsset = useMemo(
+    () =>
+      session.media.find(
+        (m) => m.kind === 'screen_video' || m.kind === 'combined_recording'
+      ) ?? null,
+    [session.media]
+  );
+
+  const voiceAsset = useMemo(
+    () => session.media.find((m) => m.kind === 'voice_audio') ?? null,
+    [session.media]
+  );
+
+  const keyframes = useMemo(
+    () =>
+      session.media
+        .filter((m) => m.kind === 'keyframe')
+        .sort((a, b) => (a.timestampMs ?? 0) - (b.timestampMs ?? 0)),
+    [session.media]
+  );
+
+  const maxTimelineMs = useMemo(() => {
+    const candidates = [
+      session.durationMs,
+      ...keyframes.map((k) => k.timestampMs ?? 0),
+      ...session.transcript.map((t) => t.endMs),
+      ...(analysis?.steps.map((s) => s.timestampMs) ?? []),
+    ];
+    return Math.max(1000, ...candidates);
+  }, [analysis?.steps, keyframes, session.durationMs, session.transcript]);
+
+  const [preferredMediaViewMode, setPreferredMediaViewMode] = useState<
+    'video' | 'keyframes'
+  >(videoAsset ? 'video' : 'keyframes');
+  const [currentTimeMs, setCurrentTimeMs] = useState<number>(0);
+
+  const mediaViewMode: 'video' | 'keyframes' = !videoAsset
+    ? 'keyframes'
+    : keyframes.length === 0
+    ? 'video'
+    : preferredMediaViewMode;
+
+  // Version-keyed draft state so external session/analysis changes reset edits cleanly
+  const analysisVersionKey = `${session.id}:${analysis?.updatedAt ?? 'none'}`;
+  const [draftState, setDraftState] = useState<{
+    key: string;
+    steps: ObservedStep[];
+    editingStepId: string | null;
+    isDirty: boolean;
+  } | null>(null);
+
+  const activeDraft =
+    draftState && draftState.key === analysisVersionKey ? draftState : null;
+  const editableSteps = useMemo(
+    () => activeDraft?.steps ?? analysis?.steps ?? [],
+    [activeDraft?.steps, analysis?.steps]
+  );
+  const editingStepId = activeDraft?.editingStepId ?? null;
+  const isDirty = activeDraft?.isDirty ?? false;
+
+  const [isSaving, setIsSaving] = useState(false);
+  const [isReanalyzing, setIsReanalyzing] = useState(false);
+
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+
+  const setEditingStepId = (stepId: string | null) => {
+    setDraftState({
+      key: analysisVersionKey,
+      steps: editableSteps,
+      editingStepId: stepId,
+      isDirty,
+    });
+  };
+
+  // Determine active keyframe index closest to currentTimeMs
+  const activeKeyframeIndex = useMemo(() => {
+    if (keyframes.length === 0) return -1;
+    let bestIdx = 0;
+    let bestDiff = Math.abs((keyframes[0].timestampMs ?? 0) - currentTimeMs);
+    for (let i = 1; i < keyframes.length; i += 1) {
+      const diff = Math.abs((keyframes[i].timestampMs ?? 0) - currentTimeMs);
+      if (diff < bestDiff) {
+        bestDiff = diff;
+        bestIdx = i;
+      }
+    }
+    return bestIdx;
+  }, [currentTimeMs, keyframes]);
+
+  const activeKeyframe =
+    activeKeyframeIndex >= 0 ? keyframes[activeKeyframeIndex] : null;
+
+  // Determine nearest observed step to currentTimeMs
+  const activeStepId = useMemo(() => {
+    if (editableSteps.length === 0) return null;
+    let best = editableSteps[0];
+    let bestDiff = Math.abs(best.timestampMs - currentTimeMs);
+    for (let i = 1; i < editableSteps.length; i += 1) {
+      const diff = Math.abs(editableSteps[i].timestampMs - currentTimeMs);
+      if (diff < bestDiff) {
+        bestDiff = diff;
+        best = editableSteps[i];
+      }
+    }
+    return best.id;
+  }, [currentTimeMs, editableSteps]);
+
+  const seekToMs = (ms: number) => {
+    const clamped = Math.max(0, Math.min(maxTimelineMs, ms));
+    setCurrentTimeMs(clamped);
+    const sec = clamped / 1000;
+    if (videoRef.current && Number.isFinite(sec)) {
+      try {
+        videoRef.current.currentTime = sec;
+      } catch {
+        // Ignore seek errors before metadata loads
+      }
+    }
+    if (audioRef.current && Number.isFinite(sec)) {
+      try {
+        audioRef.current.currentTime = sec;
+      } catch {
+        // Ignore seek errors
+      }
+    }
+  };
+
+  // Re-run Stage 2 Multimodal Analysis
+  const handleReanalyze = async () => {
+    if (isReanalyzing) return;
+    setIsReanalyzing(true);
+    try {
+      const { session: refreshed } = await api.analyzeSession(session.id);
+      onSessionUpdated(refreshed);
+      setDraftState(null);
+      onToast('Re-analyzed recording frames and spoken explanation.');
+    } catch (err) {
+      onToast(
+        err instanceof Error ? err.message : 'Failed to re-analyze session.',
+        true
+      );
+    } finally {
+      setIsReanalyzing(false);
+    }
+  };
+
+  // Step Editing Helpers
+  const updateStepField = <K extends keyof ObservedStep>(
+    stepId: string,
+    field: K,
+    value: ObservedStep[K]
+  ) => {
+    const nextSteps = editableSteps.map((step) =>
+      step.id === stepId ? { ...step, [field]: value } : step
+    );
+    setDraftState({
+      key: analysisVersionKey,
+      steps: nextSteps,
+      editingStepId,
+      isDirty: true,
+    });
+  };
+
+  const handleAddStep = () => {
+    const nextIndex = editableSteps.length + 1;
+    const lastTs =
+      editableSteps.length > 0
+        ? editableSteps[editableSteps.length - 1].timestampMs + 5000
+        : currentTimeMs;
+    const newStep: ObservedStep = {
+      id: `step-custom-${Date.now()}`,
+      index: nextIndex,
+      timestampMs: lastTs,
+      title: `Step ${nextIndex}: New Workflow Action`,
+      appName: analysis?.detectedApps[0]?.name ?? 'Desktop Application',
+      actionType: 'other',
+      visualObservation: 'Describe what happens on screen during this step.',
+      voiceIntent: 'Explain the business rule or purpose behind this step.',
+      confidence: 1,
+    };
+    setDraftState({
+      key: analysisVersionKey,
+      steps: [...editableSteps, newStep],
+      editingStepId: newStep.id,
+      isDirty: true,
+    });
+  };
+
+  const handleDeleteStep = (stepId: string) => {
+    const nextSteps = editableSteps
+      .filter((s) => s.id !== stepId)
+      .map((s, idx) => ({ ...s, index: idx + 1 }));
+    setDraftState({
+      key: analysisVersionKey,
+      steps: nextSteps,
+      editingStepId: editingStepId === stepId ? null : editingStepId,
+      isDirty: true,
+    });
+  };
+
+  const handleMoveStep = (index: number, direction: -1 | 1) => {
+    const targetIdx = index + direction;
+    if (targetIdx < 0 || targetIdx >= editableSteps.length) return;
+    const copy = [...editableSteps];
+    const [item] = copy.splice(index, 1);
+    copy.splice(targetIdx, 0, item);
+    setDraftState({
+      key: analysisVersionKey,
+      steps: copy.map((s, idx) => ({ ...s, index: idx + 1 })),
+      editingStepId,
+      isDirty: true,
+    });
+  };
+
+  const handleSaveSteps = async (): Promise<boolean> => {
+    if (!analysis || isSaving) return true;
+    setIsSaving(true);
+    try {
+      const normalized = editableSteps.map((s, idx) => ({
+        ...s,
+        index: idx + 1,
+      }));
+      const updatedAnalysis = await api.updateAnalysisSteps(session.id, {
+        steps: normalized,
+      });
+      onSessionUpdated({
+        ...session,
+        analysis: updatedAnalysis,
+      });
+      setDraftState(null);
+      onToast('Saved observed workflow step edits.');
+      return true;
+    } catch (err) {
+      onToast(
+        err instanceof Error ? err.message : 'Could not save step edits.',
+        true
+      );
+      return false;
+    } finally {
+      setIsSaving(false);
+    }
+  };
+
+  const handleProceedClick = async () => {
+    if (isDirty) {
+      const saved = await handleSaveSteps();
+      if (!saved) return;
+    }
+    onProceedToInterview();
+  };
+
+  // Fallback if user navigated here before analysis ran
+  if (!analysis) {
+    return (
+      <div className="panel">
+        <div className="empty-state">
+          <Sparkles size={28} color="var(--ink-muted)" />
+          <h3>This session has not been analyzed yet</h3>
+          <p style={{ maxWidth: 460, fontSize: '0.86rem' }}>
+            Run multimodal understanding to extract observed steps, cross-app
+            transitions, variables, and workflow ambiguities from your screen
+            frames and voice narration.
+          </p>
+          <div style={{ display: 'flex', gap: 10, marginTop: 8 }}>
+            <button
+              id="btn-back-to-capture"
+              type="button"
+              className="btn"
+              onClick={onBackToCapture}
+            >
+              <ArrowLeft size={14} />
+              Back to Capture
+            </button>
+            <button
+              id="btn-run-initial-analysis"
+              type="button"
+              className="btn btn-primary"
+              disabled={isReanalyzing}
+              onClick={() => void handleReanalyze()}
+            >
+              {isReanalyzing ? (
+                <>
+                  <span className="spinner" />
+                  Analyzing...
+                </>
+              ) : (
+                <>
+                  <Sparkles size={14} />
+                  Understand Recording &amp; Voice
+                </>
+              )}
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  const unresolvedAmbiguities = analysis.ambiguities.filter((a) => !a.resolved);
+
+  return (
+    <div className="understanding-view">
+      {/* Left Column: Synced Media & Transcript Review */}
+      <div className="understanding-media-col">
+        <section className="media-stage-box" aria-label="Recorded visual review">
+          <div className="media-stage-header">
+            <span
+              className="mono"
+              style={{ fontSize: '0.72rem', color: 'var(--ink-on-dark-muted)' }}
+            >
+              SYNCED REVIEW · {formatShortTs(currentTimeMs)} /{' '}
+              {formatShortTs(maxTimelineMs)}
+            </span>
+
+            {videoAsset && keyframes.length > 0 && (
+              <div className="media-stage-tabs">
+                <button
+                  type="button"
+                  className={`media-stage-tab ${
+                    mediaViewMode === 'video' ? 'is-active' : ''
+                  }`}
+                  onClick={() => setPreferredMediaViewMode('video')}
+                >
+                  Video
+                </button>
+                <button
+                  type="button"
+                  className={`media-stage-tab ${
+                    mediaViewMode === 'keyframes' ? 'is-active' : ''
+                  }`}
+                  onClick={() => setPreferredMediaViewMode('keyframes')}
+                >
+                  Keyframes ({keyframes.length})
+                </button>
+              </div>
+            )}
+          </div>
+
+          <div className="media-visual-frame">
+            {mediaViewMode === 'video' && videoAsset ? (
+              <video
+                ref={videoRef}
+                src={videoAsset.url}
+                controls
+                onTimeUpdate={(e) => {
+                  const ms = Math.round(e.currentTarget.currentTime * 1000);
+                  setCurrentTimeMs(ms);
+                }}
+              />
+            ) : activeKeyframe ? (
+              <img
+                src={activeKeyframe.url}
+                alt={activeKeyframe.label || 'Captured keyframe'}
+              />
+            ) : (
+              <div
+                style={{
+                  padding: 24,
+                  textAlign: 'center',
+                  color: 'var(--ink-on-dark-muted)',
+                  fontSize: '0.82rem',
+                }}
+              >
+                No visual frames uploaded for this session. Showing voice
+                narration analysis.
+              </div>
+            )}
+          </div>
+
+          {mediaViewMode === 'keyframes' && activeKeyframe && (
+            <div className="media-frame-caption">
+              <div style={{ minWidth: 0 }}>
+                <div
+                  style={{
+                    fontWeight: 600,
+                    overflow: 'hidden',
+                    textOverflow: 'ellipsis',
+                    whiteSpace: 'nowrap',
+                  }}
+                >
+                  {activeKeyframe.label || `Keyframe ${activeKeyframeIndex + 1}`}
+                </div>
+                <div
+                  className="mono"
+                  style={{ fontSize: '0.67rem', color: 'var(--ink-on-dark-muted)' }}
+                >
+                  Frame {activeKeyframeIndex + 1} of {keyframes.length} ·{' '}
+                  {formatShortTs(activeKeyframe.timestampMs ?? 0)}
+                </div>
+              </div>
+              <div style={{ display: 'flex', gap: 6 }}>
+                <button
+                  type="button"
+                  className="deck-ctrl-btn"
+                  disabled={activeKeyframeIndex <= 0}
+                  onClick={() => {
+                    const prev = keyframes[activeKeyframeIndex - 1];
+                    if (prev) seekToMs(prev.timestampMs ?? 0);
+                  }}
+                  aria-label="Previous keyframe"
+                >
+                  <ChevronLeft size={14} />
+                </button>
+                <button
+                  type="button"
+                  className="deck-ctrl-btn"
+                  disabled={activeKeyframeIndex >= keyframes.length - 1}
+                  onClick={() => {
+                    const next = keyframes[activeKeyframeIndex + 1];
+                    if (next) seekToMs(next.timestampMs ?? 0);
+                  }}
+                  aria-label="Next keyframe"
+                >
+                  <ChevronRight size={14} />
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Scrubber + Mini Thumbnail Strip */}
+          <div className="media-scrubber-bar">
+            <div className="media-scrubber-row">
+              <span
+                className="mono"
+                style={{ fontSize: '0.68rem', color: 'var(--ink-on-dark-muted)' }}
+              >
+                {formatShortTs(currentTimeMs)}
+              </span>
+              <input
+                id="understanding-timeline-scrubber"
+                type="range"
+                min={0}
+                max={maxTimelineMs}
+                step={250}
+                value={currentTimeMs}
+                onChange={(e) => seekToMs(Number(e.target.value))}
+                className="media-range"
+                aria-label="Workflow timeline playhead"
+              />
+              <span
+                className="mono"
+                style={{ fontSize: '0.68rem', color: 'var(--ink-on-dark-muted)' }}
+              >
+                {formatShortTs(maxTimelineMs)}
+              </span>
+            </div>
+
+            {keyframes.length > 0 && (
+              <div className="media-mini-strip">
+                {keyframes.map((kf, idx) => (
+                  <button
+                    key={kf.id}
+                    type="button"
+                    className={`media-mini-thumb ${
+                      idx === activeKeyframeIndex ? 'is-active' : ''
+                    }`}
+                    onClick={() => {
+                      setPreferredMediaViewMode('keyframes');
+                      seekToMs(kf.timestampMs ?? 0);
+                    }}
+                    title={`${formatShortTs(kf.timestampMs ?? 0)} — ${
+                      kf.label || 'Frame'
+                    }`}
+                  >
+                    <img src={kf.url} alt={kf.label || `Frame ${idx + 1}`} />
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        </section>
+
+        {/* Dedicated Voice Audio Track Player (when recorded/uploaded) */}
+        {voiceAsset && (
+          <div className="voice-player-bar">
+            <Volume2 size={16} color="var(--ink-secondary)" />
+            <audio
+              ref={audioRef}
+              src={voiceAsset.url}
+              controls
+              onTimeUpdate={(e) => {
+                const ms = Math.round(e.currentTarget.currentTime * 1000);
+                setCurrentTimeMs(ms);
+              }}
+            />
+          </div>
+        )}
+
+        {/* Synchronized Clickable Voice Transcript */}
+        <section className="panel" aria-label="Synchronized voice transcript">
+          <div className="panel-header">
+            <div>
+              <div className="panel-title">Spoken Explanation Timeline</div>
+              <div className="panel-subtitle">
+                Click any quote to jump video, keyframe, and observed step
+              </div>
+            </div>
+            <span className="tag mono">{session.transcript.length}</span>
+          </div>
+
+          {session.transcript.length === 0 ? (
+            <div
+              style={{
+                padding: '18px 20px',
+                fontSize: '0.8rem',
+                color: 'var(--ink-muted)',
+              }}
+            >
+              No spoken transcript segments recorded for this session.
+            </div>
+          ) : (
+            <div className="synced-transcript-list">
+              {session.transcript.map((seg) => {
+                const isActive =
+                  currentTimeMs >= seg.startMs - 500 &&
+                  currentTimeMs <= seg.endMs + 1500;
+                return (
+                  <button
+                    key={seg.id}
+                    type="button"
+                    className={`synced-transcript-row ${
+                      isActive ? 'is-active' : ''
+                    }`}
+                    onClick={() => seekToMs(seg.startMs)}
+                  >
+                    <span className="narration-ts">
+                      {formatShortTs(seg.startMs)}
+                    </span>
+                    <span style={{ color: 'var(--ink-primary)' }}>
+                      {seg.text}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </section>
+      </div>
+
+      {/* Right Column: Structured Workflow Blueprint */}
+      <div className="understanding-blueprint-col">
+        {/* Goal Summary & Metrics Panel */}
+        <section className="panel">
+          <div className="panel-header">
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <span className="tag tag-ready">Multimodal Blueprint</span>
+              <span className="tag tag-slate">
+                {analysis.detectedPlatform}
+              </span>
+            </div>
+            <div style={{ display: 'flex', gap: 8 }}>
+              <button
+                id="btn-back-to-capture"
+                type="button"
+                className="btn btn-sm btn-ghost"
+                onClick={onBackToCapture}
+              >
+                <ArrowLeft size={13} />
+                Capture
+              </button>
+              <button
+                id="btn-reanalyze-session"
+                type="button"
+                className="btn btn-sm"
+                disabled={isReanalyzing}
+                onClick={() => void handleReanalyze()}
+              >
+                <RefreshCw
+                  size={13}
+                  className={isReanalyzing ? 'spinner' : ''}
+                />
+                {isReanalyzing ? 'Re-analyzing...' : 'Re-analyze'}
+              </button>
+            </div>
+          </div>
+
+          <div className="panel-body">
+            <h1 className="blueprint-goal-title">{analysis.goalStatement}</h1>
+            <p className="blueprint-summary-copy">{analysis.summary}</p>
+
+            <div className="blueprint-metrics-grid">
+              <div className="blueprint-stat-cell">
+                <span className="blueprint-stat-label">
+                  Automation Feasibility
+                </span>
+                <span className="blueprint-stat-value">
+                  <span
+                    className={`tag ${
+                      analysis.automationFeasibility === 'high'
+                        ? 'tag-ready'
+                        : analysis.automationFeasibility === 'medium'
+                        ? 'tag-amber'
+                        : 'tag-slate'
+                    }`}
+                  >
+                    {analysis.automationFeasibility.toUpperCase()}
+                  </span>
+                </span>
+              </div>
+
+              <div className="blueprint-stat-cell">
+                <span className="blueprint-stat-label">Est. Time Saved</span>
+                <span className="blueprint-stat-value">
+                  <Clock size={14} color="var(--accent-ready)" />~
+                  {analysis.estimatedTimeSavedMinutes} min / run
+                </span>
+              </div>
+
+              <div className="blueprint-stat-cell">
+                <span className="blueprint-stat-label">Engine Used</span>
+                <span className="blueprint-stat-value mono">
+                  <Cpu size={14} color="var(--ink-muted)" />
+                  {analysis.providerUsed}
+                </span>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        {/* Detected Multi-Platform Apps Strip */}
+        <section className="panel">
+          <div className="panel-header">
+            <div>
+              <div className="panel-title">Detected Multi-Platform Apps</div>
+              <div className="panel-subtitle">
+                Desktop terminals, email clients, spreadsheets, web portals, and
+                mobile tools observed
+              </div>
+            </div>
+            <span className="tag mono">
+              {analysis.detectedApps.length} apps
+            </span>
+          </div>
+          <div className="panel-body">
+            {analysis.detectedApps.length === 0 ? (
+              <div style={{ fontSize: '0.82rem', color: 'var(--ink-muted)' }}>
+                No distinct applications identified yet.
+              </div>
+            ) : (
+              <div className="detected-apps-grid">
+                {analysis.detectedApps.map((app) => {
+                  const Icon = getCategoryIcon(app.category);
+                  return (
+                    <div key={`${app.name}-${app.suggestedCapability}`} className="detected-app-card">
+                      <div className="detected-app-name">
+                        <Icon size={14} color="var(--accent-slate)" />
+                        <span>{app.name}</span>
+                      </div>
+                      <div className="detected-app-meta">
+                        <span>{app.platform}</span>
+                        <span style={{ color: 'var(--accent-slate)' }}>
+                          {app.suggestedCapability}
+                        </span>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        </section>
+
+        {/* Editable Observed Steps Timeline */}
+        <section className="panel">
+          <div className="panel-header">
+            <div>
+              <div className="panel-title">
+                Observed Workflow Steps ({editableSteps.length})
+              </div>
+              <div className="panel-subtitle">
+                Verify what Cloner saw on screen and understood from your voice —
+                edit or add any missing step
+              </div>
+            </div>
+
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <button
+                id="btn-add-step"
+                type="button"
+                className="btn btn-sm"
+                onClick={handleAddStep}
+              >
+                <Plus size={13} />
+                Add Step
+              </button>
+              {isDirty && (
+                <button
+                  id="btn-save-steps"
+                  type="button"
+                  className="btn btn-sm btn-ready"
+                  disabled={isSaving}
+                  onClick={() => void handleSaveSteps()}
+                >
+                  <Save size={13} />
+                  {isSaving ? 'Saving...' : 'Save Edits'}
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div className="panel-body">
+            <div className="observed-steps-list">
+              {editableSteps.map((step, idx) => {
+                const isEditing = editingStepId === step.id;
+                const isHighlighted = activeStepId === step.id;
+
+                return (
+                  <article
+                    key={step.id}
+                    className={`observed-step-card ${
+                      isHighlighted ? 'is-highlighted' : ''
+                    }`}
+                  >
+                    <div className="observed-step-header">
+                      <div className="observed-step-left">
+                        <span className="step-index-badge">
+                          {String(idx + 1).padStart(2, '0')}
+                        </span>
+                        <span className="step-title-text">{step.title}</span>
+                        <span className="tag tag-slate">{step.appName}</span>
+                        <span className="tag mono">
+                          {formatCategoryLabel(step.actionType)}
+                        </span>
+                      </div>
+
+                      <div
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          gap: 6,
+                        }}
+                      >
+                        <button
+                          type="button"
+                          className="step-jump-btn"
+                          onClick={() => seekToMs(step.timestampMs)}
+                          title="Jump synced media player to this step"
+                        >
+                          <Clock size={11} />
+                          {formatShortTs(step.timestampMs)}
+                        </button>
+                        <span
+                          className="mono"
+                          style={{
+                            fontSize: '0.68rem',
+                            color: 'var(--ink-muted)',
+                            padding: '0 4px',
+                          }}
+                          title="Detection confidence"
+                        >
+                          {Math.round(step.confidence * 100)}%
+                        </span>
+                        <button
+                          type="button"
+                          className="btn btn-ghost btn-sm"
+                          style={{ padding: '4px 6px' }}
+                          disabled={idx === 0}
+                          onClick={() => handleMoveStep(idx, -1)}
+                          aria-label="Move step up"
+                        >
+                          <ArrowUp size={13} />
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-ghost btn-sm"
+                          style={{ padding: '4px 6px' }}
+                          disabled={idx === editableSteps.length - 1}
+                          onClick={() => handleMoveStep(idx, 1)}
+                          aria-label="Move step down"
+                        >
+                          <ArrowDown size={13} />
+                        </button>
+                        <button
+                          id={`btn-edit-step-${idx + 1}`}
+                          type="button"
+                          className="btn btn-ghost btn-sm"
+                          style={{ padding: '4px 7px' }}
+                          onClick={() =>
+                            setEditingStepId(isEditing ? null : step.id)
+                          }
+                          aria-label="Edit step"
+                        >
+                          {isEditing ? <Check size={13} /> : <Edit3 size={13} />}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-ghost btn-sm"
+                          style={{ padding: '4px 7px', color: 'var(--accent-signal)' }}
+                          onClick={() => handleDeleteStep(step.id)}
+                          aria-label="Delete step"
+                        >
+                          <Trash2 size={13} />
+                        </button>
+                      </div>
+                    </div>
+
+                    {isEditing ? (
+                      <div className="step-edit-form">
+                        <div className="step-edit-row">
+                          <div className="field">
+                            <label className="field-label">Step Title</label>
+                            <input
+                              className="input"
+                              value={step.title}
+                              onChange={(e) =>
+                                updateStepField(step.id, 'title', e.target.value)
+                              }
+                            />
+                          </div>
+                          <div className="field">
+                            <label className="field-label">Application</label>
+                            <input
+                              className="input"
+                              value={step.appName}
+                              onChange={(e) =>
+                                updateStepField(
+                                  step.id,
+                                  'appName',
+                                  e.target.value
+                                )
+                              }
+                            />
+                          </div>
+                          <div className="field">
+                            <label className="field-label">Action Type</label>
+                            <select
+                              className="select"
+                              value={step.actionType}
+                              onChange={(e) =>
+                                updateStepField(
+                                  step.id,
+                                  'actionType',
+                                  e.target.value as StepActionType
+                                )
+                              }
+                            >
+                              {ACTION_TYPES.map((t) => (
+                                <option key={t.value} value={t.value}>
+                                  {t.label}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                        </div>
+
+                        <div className="field">
+                          <label className="field-label">
+                            What Was Seen (Visual Observation)
+                          </label>
+                          <textarea
+                            className="textarea"
+                            rows={2}
+                            value={step.visualObservation}
+                            onChange={(e) =>
+                              updateStepField(
+                                step.id,
+                                'visualObservation',
+                                e.target.value
+                              )
+                            }
+                          />
+                        </div>
+
+                        <div className="field">
+                          <label className="field-label">
+                            Why It Happened (Spoken Intent)
+                          </label>
+                          <textarea
+                            className="textarea"
+                            rows={2}
+                            value={step.voiceIntent}
+                            onChange={(e) =>
+                              updateStepField(
+                                step.id,
+                                'voiceIntent',
+                                e.target.value
+                              )
+                            }
+                          />
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="observed-step-body">
+                        <div className="evidence-block">
+                          <span className="evidence-label">
+                            <Eye size={11} /> What Was Seen
+                          </span>
+                          <p className="evidence-copy">
+                            {step.visualObservation}
+                          </p>
+                        </div>
+
+                        <div className="evidence-block">
+                          <span className="evidence-label">
+                            <Mic size={11} /> Why (Voice Intent)
+                          </span>
+                          <p className="evidence-copy">{step.voiceIntent}</p>
+                        </div>
+                      </div>
+                    )}
+                  </article>
+                );
+              })}
+            </div>
+          </div>
+        </section>
+
+        {/* Detected Variables Table */}
+        <section className="panel">
+          <div className="panel-header">
+            <div>
+              <div className="panel-title">Detected Workflow Variables</div>
+              <div className="panel-subtitle">
+                Dynamic inputs your AI agent will accept or extract on each run
+              </div>
+            </div>
+            <span className="tag mono">
+              {analysis.detectedVariables.length} inputs
+            </span>
+          </div>
+
+          <div className="panel-body">
+            {analysis.detectedVariables.length === 0 ? (
+              <div style={{ fontSize: '0.82rem', color: 'var(--ink-muted)' }}>
+                No dynamic variables detected yet.
+              </div>
+            ) : (
+              <div className="variables-table-wrap">
+                <table className="variables-table">
+                  <thead>
+                    <tr>
+                      <th>Variable</th>
+                      <th>Type</th>
+                      <th>Description</th>
+                      <th>Example</th>
+                      <th>Source</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {analysis.detectedVariables.map((v) => (
+                      <tr key={v.name}>
+                        <td>
+                          <div className="mono" style={{ fontWeight: 600 }}>
+                            {v.name}
+                          </div>
+                          <div
+                            style={{
+                              fontSize: '0.72rem',
+                              color: 'var(--ink-muted)',
+                            }}
+                          >
+                            {v.label}
+                          </div>
+                        </td>
+                        <td>
+                          <span className="tag mono">{v.type}</span>
+                        </td>
+                        <td style={{ color: 'var(--ink-secondary)' }}>
+                          {v.description}
+                        </td>
+                        <td className="mono" style={{ fontSize: '0.74rem' }}>
+                          {v.exampleValue || '—'}
+                        </td>
+                        <td>
+                          <span className="tag">{v.source}</span>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        </section>
+
+        {/* Ambiguities & Start Clarifying Interview CTA */}
+        <section className="panel">
+          <div className="panel-header">
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <AlertTriangle size={16} color="var(--accent-amber)" />
+              <div>
+                <div className="panel-title">
+                  Ambiguities &amp; Clarifying Questions Needed
+                </div>
+                <div className="panel-subtitle">
+                  Decisions, triggers, edge cases, and approval gates Cloner
+                  will confirm before forging your agent
+                </div>
+              </div>
+            </div>
+            <span className="tag tag-amber mono">
+              {unresolvedAmbiguities.length} open
+            </span>
+          </div>
+
+          <div className="panel-body">
+            {analysis.ambiguities.length === 0 ? (
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 8,
+                  fontSize: '0.84rem',
+                  color: 'var(--accent-ready)',
+                }}
+              >
+                <CheckCircle2 size={16} />
+                All workflow rules look clear. You can still run a quick
+                confirmation interview before building the agent.
+              </div>
+            ) : (
+              <div className="ambiguity-list">
+                {analysis.ambiguities.map((amb) => (
+                  <div
+                    key={amb.id}
+                    className={`ambiguity-item severity-${amb.severity}`}
+                  >
+                    <div>
+                      <div
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          gap: 6,
+                          marginBottom: 4,
+                        }}
+                      >
+                        <span
+                          className={`tag ${
+                            amb.severity === 'high'
+                              ? 'tag-signal'
+                              : amb.severity === 'medium'
+                              ? 'tag-amber'
+                              : 'tag-slate'
+                          }`}
+                        >
+                          {amb.severity.toUpperCase()}
+                        </span>
+                        <span className="tag mono">
+                          {formatCategoryLabel(amb.category)}
+                        </span>
+                      </div>
+                      <p
+                        style={{
+                          fontSize: '0.83rem',
+                          color: 'var(--ink-primary)',
+                          lineHeight: 1.45,
+                        }}
+                      >
+                        {amb.summary}
+                      </p>
+                    </div>
+                    {amb.resolved && (
+                      <span className="tag tag-ready">Resolved</span>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <div className="interview-cta-bar">
+            <div>
+              <div style={{ fontWeight: 650, fontSize: '0.88rem' }}>
+                Ready to lock in rules, triggers &amp; guardrails?
+              </div>
+              <div style={{ fontSize: '0.76rem', color: 'var(--ink-muted)' }}>
+                Answer {Math.max(1, unresolvedAmbiguities.length)} quick
+                questions by voice or click so your AI agent handles edge cases
+                safely.
+              </div>
+            </div>
+
+            <button
+              id="btn-proceed-to-interview"
+              type="button"
+              className="btn btn-primary btn-lg"
+              disabled={isSaving}
+              onClick={() => void handleProceedClick()}
+            >
+              <span>Start Clarifying Interview</span>
+              <ArrowRight size={16} />
+            </button>
+          </div>
+        </section>
+      </div>
+    </div>
+  );
+}

@@ -1,0 +1,394 @@
+export type PlatformType = 'desktop' | 'mobile' | 'web' | 'cross-platform';
+
+export type SessionStage = 'capture' | 'understand' | 'interview' | 'agent';
+
+export type SessionStatus =
+  | 'recording'
+  | 'captured'
+  | 'analyzing'
+  | 'analyzed'
+  | 'interviewing'
+  | 'ready_to_build'
+  | 'agent_built';
+
+export type AIProviderId = 'local' | 'gemini' | 'openai' | 'anthropic';
+
+export type MediaKind =
+  | 'screen_video'
+  | 'voice_audio'
+  | 'keyframe'
+  | 'combined_recording';
+
+export interface MediaAsset {
+  id: string;
+  sessionId: string;
+  kind: MediaKind;
+  filename: string;
+  originalName: string;
+  mimeType: string;
+  sizeBytes: number;
+  url: string;
+  durationMs?: number;
+  timestampMs?: number;
+  label?: string;
+  createdAt: string;
+}
+
+export interface TranscriptSegment {
+  id: string;
+  sessionId: string;
+  startMs: number;
+  endMs: number;
+  text: string;
+  speaker: 'user' | 'system';
+  source: 'live_stt' | 'whisper' | 'gemini' | 'manual' | 'demo';
+}
+
+export interface StepMarker {
+  id: string;
+  sessionId: string;
+  timestampMs: number;
+  label: string;
+  note?: string;
+  appContext?: string;
+  keyframeUrl?: string;
+}
+
+export type StepActionType =
+  | 'open_app'
+  | 'navigate'
+  | 'click'
+  | 'type'
+  | 'read_data'
+  | 'send_email'
+  | 'decision'
+  | 'copy_paste'
+  | 'upload_download'
+  | 'api_call'
+  | 'other';
+
+export interface ObservedStep {
+  id: string;
+  index: number;
+  timestampMs: number;
+  title: string;
+  appName: string;
+  actionType: StepActionType;
+  visualObservation: string;
+  voiceIntent: string;
+  targetElement?: string;
+  inputValues?: string[];
+  confidence: number;
+  keyframeUrl?: string;
+}
+
+export type VariableType =
+  | 'string'
+  | 'email'
+  | 'url'
+  | 'number'
+  | 'boolean'
+  | 'secret'
+  | 'file'
+  | 'list';
+
+export interface DetectedVariable {
+  name: string;
+  label: string;
+  type: VariableType;
+  description: string;
+  exampleValue?: string;
+  required: boolean;
+  source: 'visual' | 'voice' | 'inferred' | 'interview';
+}
+
+export type AppCategory =
+  | 'email'
+  | 'browser'
+  | 'desktop_app'
+  | 'mobile_app'
+  | 'spreadsheet'
+  | 'chat'
+  | 'crm'
+  | 'files'
+  | 'api'
+  | 'other';
+
+export type AgentCapability =
+  | 'email.read'
+  | 'email.send'
+  | 'browser.automate'
+  | 'spreadsheet.ops'
+  | 'http.request'
+  | 'fs.read_write'
+  | 'desktop.action'
+  | 'mobile.action'
+  | 'llm.reason'
+  | 'notify.user'
+  | 'schedule.cron';
+
+export interface DetectedApp {
+  name: string;
+  category: AppCategory;
+  platform: PlatformType;
+  suggestedCapability: AgentCapability;
+}
+
+export type AmbiguityCategory =
+  | 'trigger'
+  | 'decision_rule'
+  | 'credentials'
+  | 'edge_case'
+  | 'approval_gate'
+  | 'output_format'
+  | 'scope'
+  | 'identity';
+
+export interface AmbiguityItem {
+  id: string;
+  category: AmbiguityCategory;
+  summary: string;
+  severity: 'high' | 'medium' | 'low';
+  resolved: boolean;
+}
+
+export interface WorkflowAnalysis {
+  id: string;
+  sessionId: string;
+  summary: string;
+  goalStatement: string;
+  detectedPlatform: PlatformType;
+  providerUsed: AIProviderId;
+  steps: ObservedStep[];
+  detectedApps: DetectedApp[];
+  detectedVariables: DetectedVariable[];
+  ambiguities: AmbiguityItem[];
+  estimatedTimeSavedMinutes: number;
+  automationFeasibility: 'high' | 'medium' | 'assisted';
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ClarificationQuestion {
+  id: string;
+  sessionId: string;
+  round: number;
+  orderIndex: number;
+  category: AmbiguityCategory;
+  question: string;
+  whyAsking: string;
+  suggestedOptions: string[];
+  required: boolean;
+  answer?: string;
+  answerAudioUrl?: string;
+  answeredAt?: string;
+}
+
+export interface AgentToolBinding {
+  id: string;
+  name: string;
+  capability: AgentCapability;
+  description: string;
+  configSchema: Record<string, string>;
+  requiresApproval: boolean;
+  status: 'ready' | 'needs_config' | 'simulated';
+}
+
+export interface AgentBlueprintStep {
+  id: string;
+  order: number;
+  title: string;
+  description: string;
+  capability: AgentCapability;
+  actionParams: Record<string, unknown>;
+  condition?: string;
+  requiresHumanApproval: boolean;
+  approvalPrompt?: string;
+  onError: 'retry' | 'ask_human' | 'skip' | 'abort';
+  maxRetries: number;
+}
+
+export interface AgentTrigger {
+  type:
+    | 'manual'
+    | 'schedule'
+    | 'email_received'
+    | 'webhook'
+    | 'app_event'
+    | 'file_watch';
+  description: string;
+  cronExpression?: string;
+  enabled: boolean;
+}
+
+export interface AgentEdgeCaseRule {
+  condition: string;
+  action: string;
+}
+
+export interface AgentSpec {
+  id: string;
+  sessionId: string;
+  name: string;
+  codename: string;
+  tagline: string;
+  description: string;
+  avatarColor: string;
+  avatarInitials: string;
+  version: number;
+  status: 'draft' | 'active' | 'paused';
+  targetPlatform: PlatformType;
+  persona: {
+    role: string;
+    tone: string;
+    communicationStyle: string;
+  };
+  systemPrompt: string;
+  trigger: AgentTrigger;
+  inputs: DetectedVariable[];
+  tools: AgentToolBinding[];
+  blueprint: AgentBlueprintStep[];
+  guardrails: string[];
+  edgeCaseRules: AgentEdgeCaseRule[];
+  successCriteria: string[];
+  providerUsed: AIProviderId;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type RunStepStatus =
+  | 'pending'
+  | 'running'
+  | 'awaiting_approval'
+  | 'completed'
+  | 'failed'
+  | 'skipped'
+  | 'rejected';
+
+export interface RunArtifact {
+  label: string;
+  type: 'email_preview' | 'json' | 'text' | 'script' | 'http_response';
+  content: string;
+}
+
+export interface RunStepLog {
+  stepId: string;
+  order: number;
+  title: string;
+  capability: AgentCapability;
+  status: RunStepStatus;
+  startedAt?: string;
+  finishedAt?: string;
+  durationMs?: number;
+  inputSnapshot?: Record<string, unknown>;
+  outputSummary?: string;
+  artifacts?: RunArtifact[];
+  approvalPrompt?: string;
+  approvalDecision?: {
+    approved: boolean;
+    note?: string;
+    decidedAt: string;
+  };
+}
+
+export interface AgentRun {
+  id: string;
+  agentId: string;
+  mode: 'dry_run' | 'live';
+  status: 'running' | 'awaiting_approval' | 'completed' | 'failed' | 'cancelled';
+  inputs: Record<string, unknown>;
+  steps: RunStepLog[];
+  summary?: string;
+  startedAt: string;
+  finishedAt?: string;
+}
+
+export interface RecordingSession {
+  id: string;
+  title: string;
+  description: string;
+  platform: PlatformType;
+  stage: SessionStage;
+  status: SessionStatus;
+  durationMs: number;
+  createdAt: string;
+  updatedAt: string;
+  media: MediaAsset[];
+  transcript: TranscriptSegment[];
+  markers: StepMarker[];
+  analysis?: WorkflowAnalysis;
+  questions: ClarificationQuestion[];
+  agentId?: string;
+}
+
+export interface RecordingSessionSummary {
+  id: string;
+  title: string;
+  description: string;
+  platform: PlatformType;
+  stage: SessionStage;
+  status: SessionStatus;
+  durationMs: number;
+  mediaCount: number;
+  transcriptCount: number;
+  stepCount: number;
+  answeredQuestions: number;
+  totalQuestions: number;
+  agentId?: string;
+  agentName?: string;
+  thumbnailUrl?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ProviderSettings {
+  activeProvider: AIProviderId;
+  privacyMode: 'local_only' | 'redacted_cloud' | 'standard_cloud';
+  geminiModel: string;
+  openaiModel: string;
+  anthropicModel: string;
+  hasGeminiKey: boolean;
+  hasOpenaiKey: boolean;
+  hasAnthropicKey: boolean;
+  captureKeyframeIntervalSec: number;
+  speechLanguage: string;
+  smtpConfigured: boolean;
+  smtpHost?: string;
+  smtpPort?: number;
+  smtpFrom?: string;
+}
+
+export interface UpdateSettingsPayload {
+  activeProvider?: AIProviderId;
+  privacyMode?: 'local_only' | 'redacted_cloud' | 'standard_cloud';
+  geminiApiKey?: string;
+  openaiApiKey?: string;
+  anthropicApiKey?: string;
+  geminiModel?: string;
+  openaiModel?: string;
+  anthropicModel?: string;
+  captureKeyframeIntervalSec?: number;
+  speechLanguage?: string;
+  smtpHost?: string;
+  smtpPort?: number;
+  smtpUser?: string;
+  smtpPass?: string;
+  smtpFrom?: string;
+}
+
+export interface DemoPresetInfo {
+  id: 'bank_wire_ops' | 'kyc_email_onboarding' | 'mobile_expense_approval';
+  title: string;
+  subtitle: string;
+  platform: PlatformType;
+  durationSec: number;
+  apps: string[];
+  description: string;
+}
+
+export interface ExportBundle {
+  format: 'json' | 'node_script' | 'mcp_tool' | 'prompt_spec' | 'sop_markdown';
+  filename: string;
+  mimeType: string;
+  content: string;
+}

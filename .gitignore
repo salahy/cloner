@@ -1,0 +1,14 @@
+node_modules/
+dist/
+build/
+.DS_Store
+*.log
+.env
+.env.local
+server/data/
+server/uploads/
+!server/uploads/.gitkeep
+!server/data/.gitkeep
+desktop/node_modules/
+desktop/dist/
+coverage/
