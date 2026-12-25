@@ -95,6 +95,29 @@ function formatCategoryLabel(value: string): string {
   return value.replace(/_/g, ' ');
 }
 
+function formatAutomationStrategy(
+  strategy: NonNullable<
+    RecordingSession['analysis']
+  >['detectedApps'][number]['automationStrategy']
+): string {
+  switch (strategy) {
+    case 'windows_uia':
+      return 'Windows UIA';
+    case 'excel_com_graph':
+      return 'Excel COM/Graph';
+    case 'playwright_web':
+      return 'Playwright';
+    case 'vision_rpa':
+      return 'Vision RPA';
+    case 'api_connector':
+      return 'API Connector';
+    case 'macos_ax':
+      return 'macOS AX';
+    default:
+      return '';
+  }
+}
+
 export function UnderstandingView({
   session,
   onSessionUpdated,
@@ -747,8 +770,14 @@ export function UnderstandingView({
               <div className="detected-apps-grid">
                 {analysis.detectedApps.map((app) => {
                   const Icon = getCategoryIcon(app.category);
+                  const strategyLabel = formatAutomationStrategy(
+                    app.automationStrategy
+                  );
                   return (
-                    <div key={`${app.name}-${app.suggestedCapability}`} className="detected-app-card">
+                    <div
+                      key={`${app.name}-${app.suggestedCapability}`}
+                      className="detected-app-card"
+                    >
                       <div className="detected-app-name">
                         <Icon size={14} color="var(--accent-slate)" />
                         <span>{app.name}</span>
@@ -759,6 +788,25 @@ export function UnderstandingView({
                           {app.suggestedCapability}
                         </span>
                       </div>
+                      {(app.isCustomApp || app.executableHint || strategyLabel) && (
+                        <div className="detected-app-badges">
+                          {app.isCustomApp && (
+                            <span className="tag tag-amber">
+                              Custom Desktop App
+                            </span>
+                          )}
+                          {strategyLabel && (
+                            <span className="tag tag-ready">
+                              {strategyLabel}
+                            </span>
+                          )}
+                          {app.executableHint && (
+                            <span className="tag mono">
+                              {app.executableHint}
+                            </span>
+                          )}
+                        </div>
+                      )}
                     </div>
                   );
                 })}
@@ -775,7 +823,7 @@ export function UnderstandingView({
                 Observed Workflow Steps ({editableSteps.length})
               </div>
               <div className="panel-subtitle">
-                Verify what Cloner saw on screen and understood from your voice —
+                Verify what Echoform saw on screen and understood from your voice —
                 edit or add any missing step
               </div>
             </div>
@@ -828,6 +876,26 @@ export function UnderstandingView({
                         <span className="tag mono">
                           {formatCategoryLabel(step.actionType)}
                         </span>
+                        {step.windowTitle && (
+                          <span
+                            className="tag mono"
+                            title={`Window Title: ${step.windowTitle}`}
+                          >
+                            <Monitor size={10} />
+                            {step.windowTitle}
+                          </span>
+                        )}
+                        {step.keyboardShortcut && (
+                          <span className="tag tag-amber mono">
+                            {step.keyboardShortcut}
+                          </span>
+                        )}
+                        {step.excelContext && (
+                          <span className="tag tag-ready mono">
+                            <FileSpreadsheet size={10} />
+                            {step.excelContext}
+                          </span>
+                        )}
                       </div>
 
                       <div

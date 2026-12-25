@@ -2,7 +2,7 @@ import { Router } from 'express';
 import { z } from 'zod';
 import type { DesktopWorkerJob } from '@cloner/shared';
 import type { ClonerDatabase } from '../db/database.js';
-import { extractActorContext } from '../services/actorContext.js';
+import { forbidAuditorRole, resolveVerifiedActor } from '../services/actorContext.js';
 import { appendAudit } from '../services/auditService.js';
 
 function paramStr(val: string | string[] | undefined): string {
@@ -40,6 +40,9 @@ export function createWorkerRouter(db: ClonerDatabase): Router {
   // POST /api/worker/jobs/:id/claim
   router.post('/jobs/:id/claim', (req, res, next) => {
     try {
+      const actor = resolveVerifiedActor(req, db);
+      forbidAuditorRole(actor, db, 'claim desktop worker jobs');
+
       const id = paramStr(req.params.id);
       const parsed = claimSchema.safeParse(req.body ?? {});
       if (!parsed.success) {
@@ -53,7 +56,6 @@ export function createWorkerRouter(db: ClonerDatabase): Router {
         return;
       }
 
-      const actor = extractActorContext(req);
       appendAudit(db, {
         actorId: actor.id,
         actorName: actor.name,
@@ -76,6 +78,9 @@ export function createWorkerRouter(db: ClonerDatabase): Router {
   // POST /api/worker/jobs/:id/result
   router.post('/jobs/:id/result', (req, res, next) => {
     try {
+      const actor = resolveVerifiedActor(req, db);
+      forbidAuditorRole(actor, db, 'submit desktop worker job results');
+
       const id = paramStr(req.params.id);
       const parsed = resultSchema.safeParse(req.body ?? {});
       if (!parsed.success) {
@@ -89,7 +94,6 @@ export function createWorkerRouter(db: ClonerDatabase): Router {
         return;
       }
 
-      const actor = extractActorContext(req);
       appendAudit(db, {
         actorId: actor.id,
         actorName: actor.name,

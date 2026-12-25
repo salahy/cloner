@@ -20,6 +20,21 @@ export const DEMO_PRESETS: DemoPresetInfo[] = [
       'Bank Operations analyst investigates a SWIFT MT103 wire settlement alert across Outlook Desktop, CoreBank Nostro Ledger, Excel Daily Reconciliation workbook, and files a Compliance Portal exception case before drafting a dual-control escalation email.',
   },
   {
+    id: 'custom_desktop_excel_ops',
+    title: 'Full-Desktop Credit Pricing: Excel Macro Workbook → Custom LoanDeskPro.exe → File Vault',
+    subtitle: 'Pricing_Model_Q4.xlsm → LoanDeskPro.exe (Custom WinForms) → File Explorer → RiskGrid Client',
+    platform: 'desktop',
+    durationSec: 128,
+    apps: [
+      'Microsoft Excel',
+      'LoanDeskPro.exe',
+      'Windows File Explorer',
+      'RiskGrid Desktop Client',
+    ],
+    description:
+      'Credit analyst models Q4 facility pricing in Excel (Pricing_Model_Q4.xlsm) using XLOOKUP formulas, transfers DSCR figures via Ctrl+C/Ctrl+V into custom WinForms app LoanDeskPro.exe v4.2, archives CreditMemo_7741.pdf to Z:\\CreditVault\\ in Windows File Explorer, and submits #FAC-7741 in RiskGrid Desktop Client for dual-control sign-off.',
+  },
+  {
     id: 'kyc_email_onboarding',
     title: 'Corporate Client KYC Document Intake & Sanctions Screening',
     subtitle: 'Gmail → PDF Vault → Sanctions Screening Portal → Salesforce CRM',
@@ -68,19 +83,25 @@ interface KeyframeSpec {
   footerNote: string;
   label: string;
   markerNote: string;
+  processName?: string;
+  uiControl?: string;
+  hotkey?: string;
+  formulaBar?: string;
+  taskbarApps?: string[];
 }
 
 function renderMockScreenSvg(spec: KeyframeSpec): string {
   const isMobile = spec.platformTag === 'MOBILE APP';
   const rowsXml = spec.rows
     .map((row, idx) => {
-      const y = 260 + idx * 66;
+      const y = (spec.formulaBar ? 276 : 260) + idx * (spec.formulaBar ? 58 : 66);
+      const rowHeight = spec.formulaBar ? 48 : 54;
       const bg = row.highlight ? '#FEF3C7' : idx % 2 === 0 ? '#FFFFFF' : '#F8FAFC';
       const stroke = row.highlight ? '#D97706' : '#E2E8F0';
       const col3Fill = row.highlight ? '#B45309' : '#1E293B';
       if (isMobile) {
         return `
-        <rect x="330" y="${y}" width="540" height="54" rx="10" fill="${bg}" stroke="${stroke}" stroke-width="${
+        <rect x="330" y="${y}" width="540" height="${rowHeight}" rx="10" fill="${bg}" stroke="${stroke}" stroke-width="${
           row.highlight ? 2 : 1
         }" />
         <text x="352" y="${y + 24}" font-family="ui-sans-serif, system-ui, sans-serif" font-size="14" font-weight="600" fill="#0F172A">${escapeXml(
@@ -94,16 +115,16 @@ function renderMockScreenSvg(spec: KeyframeSpec): string {
         )}</text>`;
       }
       return `
-      <rect x="72" y="${y}" width="1056" height="54" rx="8" fill="${bg}" stroke="${stroke}" stroke-width="${
+      <rect x="72" y="${y}" width="1056" height="${rowHeight}" rx="8" fill="${bg}" stroke="${stroke}" stroke-width="${
         row.highlight ? 2 : 1
       }" />
-      <text x="96" y="${y + 32}" font-family="ui-sans-serif, system-ui, sans-serif" font-size="15" font-weight="600" fill="#0F172A">${escapeXml(
+      <text x="96" y="${y + Math.round(rowHeight * 0.6)}" font-family="ui-sans-serif, system-ui, sans-serif" font-size="15" font-weight="600" fill="#0F172A">${escapeXml(
         row.col1
       )}</text>
-      <text x="500" y="${y + 32}" font-family="ui-monospace, monospace" font-size="14" fill="#475569">${escapeXml(
+      <text x="500" y="${y + Math.round(rowHeight * 0.6)}" font-family="ui-monospace, monospace" font-size="14" fill="#475569">${escapeXml(
         row.col2
       )}</text>
-      <text x="1104" y="${y + 32}" text-anchor="end" font-family="ui-monospace, monospace" font-size="15" font-weight="700" fill="${col3Fill}">${escapeXml(
+      <text x="1104" y="${y + Math.round(rowHeight * 0.6)}" text-anchor="end" font-family="ui-monospace, monospace" font-size="15" font-weight="700" fill="${col3Fill}">${escapeXml(
         row.col3
       )}</text>`;
     })
@@ -144,9 +165,47 @@ function renderMockScreenSvg(spec: KeyframeSpec): string {
 </svg>`;
   }
 
+  const hasTaskbar = Array.isArray(spec.taskbarApps) && spec.taskbarApps.length > 0;
+  const windowHeight = hasTaskbar ? 626 : 656;
+  const footerY = hasTaskbar ? 592 : 608;
+  const formulaXml = spec.formulaBar
+    ? `<rect x="72" y="228" width="1056" height="36" rx="6" fill="#0F172A" />
+  <text x="88" y="251" font-family="ui-monospace, monospace" font-size="13" font-weight="700" fill="#34D399">fx</text>
+  <text x="118" y="251" font-family="ui-monospace, monospace" font-size="13" fill="#F8FAFC">${escapeXml(
+    spec.formulaBar
+  )}</text>`
+    : '';
+  const hotkeyBadgeXml = spec.hotkey
+    ? `<rect x="862" y="45" width="104" height="28" rx="6" fill="#334155" />
+  <text x="914" y="63" text-anchor="middle" font-family="ui-monospace, monospace" font-size="11" font-weight="700" fill="#FDE68A">${escapeXml(
+    spec.hotkey
+  )}</text>`
+    : '';
+  const taskbarXml = hasTaskbar
+    ? `<rect x="0" y="674" width="1200" height="46" fill="#0F172A" />
+  <rect x="16" y="683" width="28" height="28" rx="6" fill="#38BDF8" />
+  <text x="30" y="702" text-anchor="middle" font-family="ui-sans-serif, system-ui, sans-serif" font-size="13" font-weight="800" fill="#0F172A">⊞</text>
+  ${spec
+    .taskbarApps!.slice(0, 5)
+    .map((appLabel, idx) => {
+      const isActive = appLabel.toLowerCase() === spec.appName.toLowerCase();
+      const x = 60 + idx * 198;
+      return `<rect x="${x}" y="682" width="188" height="30" rx="6" fill="${
+        isActive ? '#1E293B' : '#111827'
+      }" stroke="${isActive ? spec.accentColor : '#334155'}" stroke-width="${isActive ? 2 : 1}" />
+  <text x="${x + 12}" y="702" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11" font-weight="${
+        isActive ? 700 : 500
+      }" fill="${isActive ? '#FFFFFF' : '#CBD5E1'}">${escapeXml(
+        appLabel.length > 22 ? `${appLabel.slice(0, 21)}…` : appLabel
+      )}</text>`;
+    })
+    .join('\n  ')}
+  <text x="1180" y="702" text-anchor="end" font-family="ui-monospace, monospace" font-size="12" fill="#CBD5E1">10:${ss} • REC</text>`
+    : '';
+
   return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 720" width="1200" height="720">
-  <rect width="1200" height="720" fill="#E9E6DF" />
-  <rect x="36" y="32" width="1128" height="656" rx="14" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="2" />
+  <rect width="1200" height="720" fill="${hasTaskbar ? '#1E293B' : '#E9E6DF'}" />
+  <rect x="36" y="32" width="1128" height="${windowHeight}" rx="14" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="2" />
   <!-- Window Header -->
   <rect x="36" y="32" width="1128" height="54" rx="14" fill="#18222F" />
   <rect x="36" y="68" width="1128" height="18" fill="#18222F" />
@@ -154,34 +213,38 @@ function renderMockScreenSvg(spec: KeyframeSpec): string {
   <circle cx="86" cy="59" r="6" fill="#F59E0B" />
   <circle cx="108" cy="59" r="6" fill="#22C55E" />
   <text x="136" y="64" font-family="ui-sans-serif, system-ui, sans-serif" font-size="15" font-weight="600" fill="#F8FAFC">${escapeXml(
-    spec.appName
-  )} — ${escapeXml(spec.windowTitle)}</text>
+    `${spec.appName} — ${spec.windowTitle}`.slice(0, 74)
+  )}</text>
+  ${hotkeyBadgeXml}
   <rect x="976" y="45" width="166" height="28" rx="6" fill="${spec.accentColor}" />
   <text x="1059" y="63" text-anchor="middle" font-family="ui-monospace, monospace" font-size="12" font-weight="700" fill="#FFFFFF">${escapeXml(
     spec.platformTag
   )}</text>
 
   <!-- Context Banner -->
-  <rect x="72" y="114" width="1056" height="114" rx="10" fill="#F8FAFC" stroke="#E2E8F0" />
-  <rect x="72" y="114" width="8" height="114" rx="4" fill="${spec.accentColor}" />
-  <text x="102" y="152" font-family="ui-sans-serif, system-ui, sans-serif" font-size="20" font-weight="700" fill="#0F172A">${escapeXml(
+  <rect x="72" y="106" width="1056" height="112" rx="10" fill="#F8FAFC" stroke="#E2E8F0" />
+  <rect x="72" y="106" width="8" height="112" rx="4" fill="${spec.accentColor}" />
+  <text x="102" y="146" font-family="ui-sans-serif, system-ui, sans-serif" font-size="20" font-weight="700" fill="#0F172A">${escapeXml(
     spec.headline.length > 56 ? `${spec.headline.slice(0, 55)}…` : spec.headline
   )}</text>
-  <rect x="102" y="170" width="290" height="28" rx="14" fill="${spec.badgeColor}" />
-  <text x="118" y="189" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12" font-weight="700" fill="#FFFFFF">${escapeXml(
+  <rect x="102" y="164" width="320" height="28" rx="14" fill="${spec.badgeColor}" />
+  <text x="118" y="183" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12" font-weight="700" fill="#FFFFFF">${escapeXml(
     spec.badgeText
   )}</text>
-  <text x="1104" y="150" text-anchor="end" font-family="ui-monospace, monospace" font-size="14" font-weight="700" fill="#475569">TIMESTAMP ${mm}:${ss}</text>
-  <text x="1104" y="188" text-anchor="end" font-family="ui-sans-serif, system-ui, sans-serif" font-size="13" fill="#64748B">Cloner Visual Keyframe Capture</text>
+  <text x="1104" y="144" text-anchor="end" font-family="ui-monospace, monospace" font-size="14" font-weight="700" fill="#475569">TIMESTAMP ${mm}:${ss}</text>
+  <text x="1104" y="182" text-anchor="end" font-family="ui-sans-serif, system-ui, sans-serif" font-size="13" fill="#64748B">Echoform Full-Desktop Keyframe Capture</text>
+
+  ${formulaXml}
 
   <!-- Data Rows -->
   ${rowsXml}
 
   <!-- Status Footer -->
-  <rect x="72" y="608" width="1056" height="50" rx="8" fill="#0F172A" />
-  <text x="96" y="638" font-family="ui-sans-serif, system-ui, sans-serif" font-size="14" fill="#F1F5F9">${escapeXml(
+  <rect x="72" y="${footerY}" width="1056" height="48" rx="8" fill="#0F172A" />
+  <text x="96" y="${footerY + 29}" font-family="ui-sans-serif, system-ui, sans-serif" font-size="13" fill="#F1F5F9">${escapeXml(
     spec.footerNote
   )}</text>
+  ${taskbarXml}
 </svg>`;
 }
 
@@ -250,6 +313,164 @@ interface DemoSeedDefinition {
 }
 
 function getDemoDefinition(presetId: DemoPresetInfo['id']): DemoSeedDefinition {
+  if (presetId === 'custom_desktop_excel_ops') {
+    const preset = DEMO_PRESETS.find((p) => p.id === 'custom_desktop_excel_ops')!;
+    const taskbarApps = [
+      'Microsoft Excel',
+      'LoanDeskPro.exe',
+      'Windows File Explorer',
+      'RiskGrid Desktop Client',
+    ];
+    return {
+      preset,
+      keyframes: [
+        {
+          timestampMs: 6_000,
+          appName: 'Microsoft Excel',
+          windowTitle: 'Pricing_Model_Q4.xlsm — Sheet: Facility_Pricing',
+          processName: 'EXCEL.EXE',
+          uiControl: 'FormulaBar / Range B4:D12',
+          hotkey: 'Ctrl+C',
+          formulaBar: '=XLOOKUP(B4,Rates!A:A,Rates!D:D)  |  DSCR Cell D12 = 1.42x',
+          taskbarApps,
+          platformTag: 'SPREADSHEET',
+          accentColor: '#1D6F52',
+          badgeText: 'EXCEL MACRO WORKBOOK • .XLSM',
+          badgeColor: '#1D6F52',
+          headline: 'Facility #FAC-7741 Pricing Model & XLOOKUP Base Rate',
+          rows: [
+            { col1: 'B4 • Facility Tier', col2: 'Senior Secured Term B', col3: 'SOFR + 325 bps' },
+            { col1: 'D8 • Base Rate Lookup', col2: '=XLOOKUP(B4,Rates!A:A,Rates!D:D)', col3: '4.85%', highlight: true },
+            { col1: 'D12 • Computed DSCR', col2: 'Min Covenant Threshold: 1.25x', col3: '1.42x PASS', highlight: true },
+            { col1: 'Exposure Amount', col2: 'Ref #FAC-7741 • Meridian Freight Co.', col3: '$18,500,000' },
+          ],
+          footerNote: 'Step 1: Verify XLOOKUP formula in Pricing_Model_Q4.xlsm, copy DSCR 1.42x (Ctrl+C).',
+          label: 'Microsoft Excel — Pricing_Model_Q4.xlsm XLOOKUP & DSCR Copy',
+          markerNote: 'Checked =XLOOKUP(B4,Rates!A:A,Rates!D:D) on Sheet Facility_Pricing and copied DSCR 1.42x with Ctrl+C.',
+        },
+        {
+          timestampMs: 32_000,
+          appName: 'LoanDeskPro.exe',
+          windowTitle: 'LoanDeskPro.exe v4.2 — Facility Underwriting',
+          processName: 'LoanDeskPro.exe',
+          uiControl: 'Button "Calculate Covenant" / txtDSCR',
+          hotkey: 'Ctrl+V',
+          taskbarApps,
+          platformTag: 'DESKTOP APP',
+          accentColor: '#2C4A6E',
+          badgeText: 'CUSTOM WINFORMS .NET APP',
+          badgeColor: '#B4690E',
+          headline: 'LoanDeskPro.exe — Paste DSCR & Calculate Covenant',
+          rows: [
+            { col1: 'Facility ID', col2: 'txtFacilityId (#FAC-7741)', col3: 'LOADED' },
+            { col1: 'DSCR Input Field', col2: 'Pasted from Pricing_Model_Q4.xlsm (Ctrl+V)', col3: '1.42x', highlight: true },
+            { col1: 'Covenant Trigger', col2: 'Button: "Calculate Covenant" (UIA Invoke)', col3: 'CLICKED', highlight: true },
+            { col1: 'Underwriting Status', col2: 'Leverage 3.1x • Senior Coverage OK', col3: 'APPROVED PREVIEW' },
+          ],
+          footerNote: 'Step 2: Paste DSCR into LoanDeskPro.exe v4.2 and click "Calculate Covenant".',
+          label: 'LoanDeskPro.exe — Covenant Calculation (#FAC-7741)',
+          markerNote: 'Switched to custom WinForms desktop app LoanDeskPro.exe, pasted DSCR via Ctrl+V, clicked "Calculate Covenant".',
+        },
+        {
+          timestampMs: 62_000,
+          appName: 'LoanDeskPro.exe',
+          windowTitle: 'LoanDeskPro.exe v4.2 — Export Credit Memo PDF',
+          processName: 'LoanDeskPro.exe',
+          uiControl: 'Menu File -> Export PDF / CreditMemo_7741.pdf',
+          hotkey: 'Ctrl+P',
+          taskbarApps,
+          platformTag: 'DESKTOP APP',
+          accentColor: '#2C4A6E',
+          badgeText: 'COVENANT RESULT VERIFIED',
+          badgeColor: '#1D6F52',
+          headline: 'Generate Signed CreditMemo_7741.pdf Evidence Pack',
+          rows: [
+            { col1: 'Covenant Rating', col2: 'Tier-A Corporate Credit (DSCR 1.42x >= 1.25x)', col3: 'PASS' },
+            { col1: 'Pricing Spread', col2: 'All-In Rate 8.10% ($18.5M Facility)', col3: 'LOCKED' },
+            { col1: 'Export Output', col2: 'CreditMemo_7741.pdf (4 pages, checksummed)', col3: 'SAVED', highlight: true },
+            { col1: 'Print / PDF Hotkey', col2: 'Triggered Ctrl+P -> Save to Local Staging', col3: 'DONE' },
+          ],
+          footerNote: 'Step 3: Export CreditMemo_7741.pdf from LoanDeskPro.exe before vault archival.',
+          label: 'LoanDeskPro.exe — Export CreditMemo_7741.pdf',
+          markerNote: 'Verified covenant pass and exported CreditMemo_7741.pdf using Ctrl+P.',
+        },
+        {
+          timestampMs: 90_000,
+          appName: 'Windows File Explorer',
+          windowTitle: 'Z:\\CreditVault\\2026\\FAC-7741 — File Explorer',
+          processName: 'explorer.exe',
+          uiControl: 'ListView Drop Zone Z:\\CreditVault\\',
+          hotkey: 'Ctrl+S',
+          taskbarApps,
+          platformTag: 'DESKTOP APP',
+          accentColor: '#3D4F44',
+          badgeText: 'NETWORK VAULT ARCHIVAL',
+          badgeColor: '#2C4A6E',
+          headline: 'Archive CreditMemo_7741.pdf & Workbook to Z:\\CreditVault\\',
+          rows: [
+            { col1: 'Source File 1', col2: 'CreditMemo_7741.pdf (Signed Underwriting)', col3: 'ARCHIVED', highlight: true },
+            { col1: 'Source File 2', col2: 'Pricing_Model_Q4.xlsm (Snapshot Copy)', col3: 'ARCHIVED' },
+            { col1: 'Target Directory', col2: 'Z:\\CreditVault\\2026\\FAC-7741\\', col3: 'WRITE OK' },
+            { col1: 'Retention Policy', col2: '7-Year Regulatory Credit File Lock', col3: 'APPLIED' },
+          ],
+          footerNote: 'Step 4: Confirm both files exist inside Z:\\CreditVault\\2026\\FAC-7741\\.',
+          label: 'Windows File Explorer — Archive CreditMemo_7741.pdf to Z:\\CreditVault\\',
+          markerNote: 'Moved CreditMemo_7741.pdf and Pricing_Model_Q4.xlsm snapshot into Z:\\CreditVault\\.',
+        },
+        {
+          timestampMs: 118_000,
+          appName: 'RiskGrid Desktop Client',
+          windowTitle: 'RiskGrid Desktop Client — Dual-Control Sign-Off #FAC-7741',
+          processName: 'RiskGridClient.exe',
+          uiControl: 'Button "Submit for Dual-Control Sign-Off"',
+          hotkey: 'Alt+S',
+          taskbarApps,
+          platformTag: 'DESKTOP APP',
+          accentColor: '#9B3B2E',
+          badgeText: 'DUAL-CONTROL APPROVAL GATE',
+          badgeColor: '#9B3B2E',
+          headline: 'Submit Facility #FAC-7741 for Credit Officer Sign-Off',
+          rows: [
+            { col1: 'Facility Reference', col2: '#FAC-7741 • Meridian Freight Co.', col3: '$18,500,000' },
+            { col1: 'Attached Evidence', col2: 'Z:\\CreditVault\\CreditMemo_7741.pdf', col3: 'LINKED' },
+            { col1: 'Approver Queue', col2: 'credit-committee@meridianbank.internal', col3: 'PENDING', highlight: true },
+            { col1: 'Release Policy', col2: 'Require Checker Sign-Off before Binding Quote', col3: 'GATED', highlight: true },
+          ],
+          footerNote: 'Step 5: Press Alt+S to submit #FAC-7741 into RiskGrid dual-control queue.',
+          label: 'RiskGrid Desktop Client — Submit #FAC-7741 for Dual-Control Sign-Off',
+          markerNote: 'Submitted #FAC-7741 in RiskGrid Desktop Client for credit officer dual-control approval (Alt+S).',
+        },
+      ],
+      transcript: [
+        {
+          startMs: 2_000,
+          endMs: 24_000,
+          text: 'Every Thursday I open Pricing_Model_Q4.xlsm in Microsoft Excel on the Facility_Pricing sheet. I check the formula =XLOOKUP(B4,Rates!A:A,Rates!D:D) in cell D8, confirm the DSCR of 1.42x in cell D12, and press Ctrl+C to copy it.',
+        },
+        {
+          startMs: 26_000,
+          endMs: 52_000,
+          text: 'Next I switch to our custom LoanDeskPro.exe desktop app for Facility Underwriting. I paste the DSCR into the input field using Ctrl+V and click "Calculate Covenant" to validate the $18,500,000 facility against our 1.25x minimum.',
+        },
+        {
+          startMs: 54_000,
+          endMs: 78_000,
+          text: 'Once LoanDeskPro.exe confirms the covenant pass, I press Ctrl+P to export the signed evidence pack as CreditMemo_7741.pdf.',
+        },
+        {
+          startMs: 80_000,
+          endMs: 104_000,
+          text: 'Then I open Windows File Explorer and archive both CreditMemo_7741.pdf and a snapshot of Pricing_Model_Q4.xlsm into Z:\\CreditVault\\2026\\FAC-7741\\.',
+        },
+        {
+          startMs: 106_000,
+          endMs: 126_000,
+          text: 'Finally I open our RiskGrid Desktop Client, attach the vault path for #FAC-7741, and press Alt+S to submit the pricing package to credit-committee@meridianbank.internal for dual-control sign-off.',
+        },
+      ],
+    };
+  }
+
   if (presetId === 'kyc_email_onboarding') {
     const preset = DEMO_PRESETS.find((p) => p.id === 'kyc_email_onboarding')!;
     return {
@@ -638,6 +859,10 @@ export function createDemoSession(
       label: kf.label,
       note: kf.markerNote,
       appContext: kf.appName,
+      windowTitle: kf.windowTitle,
+      processName: kf.processName,
+      uiControl: kf.uiControl,
+      hotkey: kf.hotkey,
       keyframeUrl: url,
     });
   });

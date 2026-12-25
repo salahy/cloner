@@ -15,7 +15,7 @@ import { createAuthRouter } from './routes/auth.js';
 import { createMcpDemoRouter } from './routes/mcpDemo.js';
 import { createWebhooksRouter } from './routes/webhooks.js';
 import { createWorkerRouter } from './routes/worker.js';
-import { extractCookieActor, getAuthMode } from './services/actorContext.js';
+import { getAuthMode, resolveVerifiedActor } from './services/actorContext.js';
 import { getEncryptionStatus } from './services/cryptoService.js';
 import {
   createRateLimiter,
@@ -40,13 +40,28 @@ const PUBLIC_API_PREFIXES = [
   '/api/auth/logout',
   '/api/auth/me',
   '/api/webhooks/',
-  '/api/mcp/demo',
 ];
 
 function isPublicApiPath(reqPath: string): boolean {
   return PUBLIC_API_PREFIXES.some(
     (prefix) => reqPath === prefix || reqPath.startsWith(prefix)
   );
+}
+
+function isAllowedCorsOrigin(origin: string | undefined): boolean {
+  if (!origin) return true; // same-origin / curl / Electron desktop shell
+  const envOrigins = (process.env.ECHOFORM_CORS_ORIGINS ?? '')
+    .split(',')
+    .map((o) => o.trim())
+    .filter(Boolean);
+  if (envOrigins.includes(origin)) return true;
+
+  if (process.env.NODE_ENV !== 'production') {
+    if (/^http:\/\/(?:localhost|127\.0\.0\.1)(?::\d+)?$/i.test(origin)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 export function createApp(options: DatabaseOptions = {}): CreatedApp {
@@ -57,7 +72,9 @@ export function createApp(options: DatabaseOptions = {}): CreatedApp {
   app.use(securityHeadersMiddleware);
   app.use(
     cors({
-      origin: true,
+      origin: (origin, callback) => {
+        callback(null, isAllowedCorsOrigin(origin));
+      },
       credentials: true,
     })
   );
@@ -90,6 +107,11 @@ export function createApp(options: DatabaseOptions = {}): CreatedApp {
       maxAge: '1h',
       setHeaders: (res) => {
         res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+        res.setHeader(
+          'Content-Security-Policy',
+          "default-src 'none'; img-src 'self' data:; media-src 'self'; style-src 'unsafe-inline'; sandbox"
+        );
+        res.setHeader('X-Content-Type-Options', 'nosniff');
       },
     })
   );
@@ -144,7 +166,7 @@ export function createApp(options: DatabaseOptions = {}): CreatedApp {
     });
   });
 
-  // Enforce signed HttpOnly cookie authentication when authMode === 'enforced'
+  // Enforce signed HttpOnly cookie authentication (verified against live DB) when authMode === 'enforced'
   app.use('/api', (req, res, next) => {
     if (getAuthMode() !== 'enforced') {
       next();
@@ -155,8 +177,8 @@ export function createApp(options: DatabaseOptions = {}): CreatedApp {
       next();
       return;
     }
-    const cookieActor = extractCookieActor(req);
-    if (!cookieActor) {
+    const actor = resolveVerifiedActor(req, db);
+    if (!actor.authenticated) {
       res.status(401).json({
         error: 'Authentication required. Sign in via POST /api/auth/login to obtain a session cookie.',
       });

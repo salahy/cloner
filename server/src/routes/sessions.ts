@@ -5,7 +5,11 @@ import multer from 'multer';
 import { z } from 'zod';
 import type { HandoffPackage, MediaKind, ObservedStep } from '@cloner/shared';
 import type { ClonerDatabase } from '../db/database.js';
-import { extractActorContext } from '../services/actorContext.js';
+import {
+  forbidAuditorRole,
+  HttpError,
+  resolveVerifiedActor,
+} from '../services/actorContext.js';
 import { appendAudit } from '../services/auditService.js';
 import { analyzeRecordingSession } from '../services/workflowAnalyzer.js';
 import { createDemoSession, DEMO_PRESETS } from '../services/demoSeeder.js';
@@ -46,7 +50,12 @@ const handoffSessionSchema = z.object({
 });
 
 const demoPresetSchema = z.object({
-  presetId: z.enum(['bank_wire_ops', 'kyc_email_onboarding', 'mobile_expense_approval']),
+  presetId: z.enum([
+    'bank_wire_ops',
+    'custom_desktop_excel_ops',
+    'kyc_email_onboarding',
+    'mobile_expense_approval',
+  ]),
 });
 
 const transcriptBatchSchema = z.object({
@@ -65,6 +74,10 @@ const stepMarkerSchema = z.object({
   label: z.string().trim().min(1).max(240),
   note: z.string().max(1000).optional(),
   appContext: z.string().max(160).optional(),
+  windowTitle: z.string().max(300).optional(),
+  processName: z.string().max(160).optional(),
+  uiControl: z.string().max(240).optional(),
+  hotkey: z.string().max(64).optional(),
   keyframeUrl: z.string().max(500).optional(),
 });
 
@@ -79,6 +92,26 @@ const VALID_MEDIA_KINDS = new Set<MediaKind>([
   'voice_audio',
   'keyframe',
   'combined_recording',
+]);
+
+const ALLOWED_MEDIA_EXTENSIONS = new Set([
+  '.webm',
+  '.mp4',
+  '.mov',
+  '.mkv',
+  '.avi',
+  '.m4v',
+  '.wav',
+  '.mp3',
+  '.ogg',
+  '.m4a',
+  '.aac',
+  '.png',
+  '.jpg',
+  '.jpeg',
+  '.webp',
+  '.gif',
+  '.svg',
 ]);
 
 function countRedactedPiiPatterns(texts: string[]): number {
@@ -115,6 +148,21 @@ export function createSessionsRouter(db: ClonerDatabase): Router {
   const upload = multer({
     storage,
     limits: { fileSize: 250 * 1024 * 1024 },
+    fileFilter: (_req, file, cb) => {
+      const ext = path.extname(file.originalname).toLowerCase();
+      if (!ext || !ALLOWED_MEDIA_EXTENSIONS.has(ext)) {
+        cb(
+          new HttpError(
+            400,
+            `Unsupported media file extension "${ext || '(none)'}". Allowed: ${Array.from(
+              ALLOWED_MEDIA_EXTENSIONS
+            ).join(', ')}`
+          )
+        );
+        return;
+      }
+      cb(null, true);
+    },
   });
 
   // Demo presets (registered before /:id to avoid route collision)
@@ -124,12 +172,14 @@ export function createSessionsRouter(db: ClonerDatabase): Router {
 
   router.post('/demos', (req, res, next) => {
     try {
+      const actor = resolveVerifiedActor(req, db);
+      forbidAuditorRole(actor, db, 'load demo recording sessions');
+
       const parsed = demoPresetSchema.safeParse(req.body);
       if (!parsed.success) {
         res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid presetId' });
         return;
       }
-      const actor = extractActorContext(req);
       const seeded = createDemoSession(db, parsed.data.presetId);
       const session = db.updateSession(seeded.id, { recordedBy: actor.name }) ?? seeded;
 
@@ -163,12 +213,14 @@ export function createSessionsRouter(db: ClonerDatabase): Router {
 
   router.post('/', (req, res, next) => {
     try {
+      const actor = resolveVerifiedActor(req, db);
+      forbidAuditorRole(actor, db, 'create capture sessions');
+
       const parsed = createSessionSchema.safeParse(req.body);
       if (!parsed.success) {
         res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid session payload' });
         return;
       }
-      const actor = extractActorContext(req);
       const session = db.createSession({
         ...parsed.data,
         recordedBy: actor.name,
@@ -209,6 +261,9 @@ export function createSessionsRouter(db: ClonerDatabase): Router {
 
   router.patch('/:id', (req, res, next) => {
     try {
+      const actor = resolveVerifiedActor(req, db);
+      forbidAuditorRole(actor, db, 'update recording sessions');
+
       const parsed = updateSessionSchema.safeParse(req.body);
       if (!parsed.success) {
         res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid update payload' });
@@ -227,6 +282,9 @@ export function createSessionsRouter(db: ClonerDatabase): Router {
 
   router.delete('/:id', (req, res, next) => {
     try {
+      const actor = resolveVerifiedActor(req, db);
+      forbidAuditorRole(actor, db, 'delete recording sessions');
+
       const deleted = db.deleteSession(paramStr(req.params.id));
       if (!deleted) {
         res.status(404).json({ error: 'Session not found' });
@@ -241,6 +299,9 @@ export function createSessionsRouter(db: ClonerDatabase): Router {
   // Handoff from Echoform Capture (App 1) -> Echoform Workforce (App 2)
   router.post('/:id/handoff', (req, res, next) => {
     try {
+      const actor = resolveVerifiedActor(req, db);
+      forbidAuditorRole(actor, db, 'hand off capture sessions to workforce');
+
       const sessionId = paramStr(req.params.id);
       const session = db.getSession(sessionId);
       if (!session) {
@@ -254,7 +315,6 @@ export function createSessionsRouter(db: ClonerDatabase): Router {
         return;
       }
 
-      const actor = extractActorContext(req);
       const securityConfig = db.getSecurityConfig();
       const piiPolicy = db.getPolicy('pol_pii_redaction');
       const redactionApplied =
@@ -335,59 +395,75 @@ export function createSessionsRouter(db: ClonerDatabase): Router {
   });
 
   // Media upload
-  router.post('/:id/media', upload.single('file'), (req, res, next) => {
-    try {
-      const sessionId = paramStr(req.params.id);
-      const session = db.getSession(sessionId);
-      if (!session) {
-        res.status(404).json({ error: 'Session not found' });
-        return;
+  router.post(
+    '/:id/media',
+    (req, _res, next) => {
+      try {
+        const actor = resolveVerifiedActor(req, db);
+        forbidAuditorRole(actor, db, 'upload recording media');
+        next();
+      } catch (err) {
+        next(err);
       }
-      if (!req.file) {
-        res.status(400).json({ error: 'No media file uploaded (expected form field "file")' });
-        return;
+    },
+    upload.single('file'),
+    (req, res, next) => {
+      try {
+        const sessionId = paramStr(req.params.id);
+        const session = db.getSession(sessionId);
+        if (!session) {
+          res.status(404).json({ error: 'Session not found' });
+          return;
+        }
+        if (!req.file) {
+          res.status(400).json({ error: 'No media file uploaded (expected form field "file")' });
+          return;
+        }
+
+        const rawKind = typeof req.body?.kind === 'string' ? req.body.kind : 'screen_video';
+        const kind: MediaKind = VALID_MEDIA_KINDS.has(rawKind as MediaKind)
+          ? (rawKind as MediaKind)
+          : 'screen_video';
+
+        const durationMs =
+          req.body?.durationMs !== undefined && !Number.isNaN(Number(req.body.durationMs))
+            ? Number(req.body.durationMs)
+            : undefined;
+        const timestampMs =
+          req.body?.timestampMs !== undefined && !Number.isNaN(Number(req.body.timestampMs))
+            ? Number(req.body.timestampMs)
+            : undefined;
+        const label =
+          typeof req.body?.label === 'string' && req.body.label.trim().length > 0
+            ? req.body.label.trim()
+            : undefined;
+
+        const asset = db.addMediaAsset({
+          sessionId,
+          kind,
+          filename: req.file.filename,
+          originalName: req.file.originalname,
+          mimeType: req.file.mimetype || 'application/octet-stream',
+          sizeBytes: req.file.size,
+          url: `/uploads/${req.file.filename}`,
+          durationMs,
+          timestampMs,
+          label,
+        });
+
+        res.status(201).json(asset);
+      } catch (err) {
+        next(err);
       }
-
-      const rawKind = typeof req.body?.kind === 'string' ? req.body.kind : 'screen_video';
-      const kind: MediaKind = VALID_MEDIA_KINDS.has(rawKind as MediaKind)
-        ? (rawKind as MediaKind)
-        : 'screen_video';
-
-      const durationMs =
-        req.body?.durationMs !== undefined && !Number.isNaN(Number(req.body.durationMs))
-          ? Number(req.body.durationMs)
-          : undefined;
-      const timestampMs =
-        req.body?.timestampMs !== undefined && !Number.isNaN(Number(req.body.timestampMs))
-          ? Number(req.body.timestampMs)
-          : undefined;
-      const label =
-        typeof req.body?.label === 'string' && req.body.label.trim().length > 0
-          ? req.body.label.trim()
-          : undefined;
-
-      const asset = db.addMediaAsset({
-        sessionId,
-        kind,
-        filename: req.file.filename,
-        originalName: req.file.originalname,
-        mimeType: req.file.mimetype || 'application/octet-stream',
-        sizeBytes: req.file.size,
-        url: `/uploads/${req.file.filename}`,
-        durationMs,
-        timestampMs,
-        label,
-      });
-
-      res.status(201).json(asset);
-    } catch (err) {
-      next(err);
     }
-  });
+  );
 
   // Transcript segments
   router.post('/:id/transcript', (req, res, next) => {
     try {
+      const actor = resolveVerifiedActor(req, db);
+      forbidAuditorRole(actor, db, 'append transcript segments');
+
       const sessionId = paramStr(req.params.id);
       if (!db.getSession(sessionId)) {
         res.status(404).json({ error: 'Session not found' });
@@ -407,6 +483,9 @@ export function createSessionsRouter(db: ClonerDatabase): Router {
 
   router.put('/:id/transcript', (req, res, next) => {
     try {
+      const actor = resolveVerifiedActor(req, db);
+      forbidAuditorRole(actor, db, 'replace transcript segments');
+
       const sessionId = paramStr(req.params.id);
       if (!db.getSession(sessionId)) {
         res.status(404).json({ error: 'Session not found' });
@@ -427,6 +506,9 @@ export function createSessionsRouter(db: ClonerDatabase): Router {
   // Step markers
   router.post('/:id/markers', (req, res, next) => {
     try {
+      const actor = resolveVerifiedActor(req, db);
+      forbidAuditorRole(actor, db, 'add recording step markers');
+
       const sessionId = paramStr(req.params.id);
       if (!db.getSession(sessionId)) {
         res.status(404).json({ error: 'Session not found' });
@@ -450,6 +532,9 @@ export function createSessionsRouter(db: ClonerDatabase): Router {
   // Stage 2: Analyze recording & voice
   router.post('/:id/analyze', async (req, res, next) => {
     try {
+      const actor = resolveVerifiedActor(req, db);
+      forbidAuditorRole(actor, db, 'analyze recording sessions');
+
       const sessionId = paramStr(req.params.id);
       const session = db.getSession(sessionId);
       if (!session) {
@@ -476,6 +561,9 @@ export function createSessionsRouter(db: ClonerDatabase): Router {
   // Update edited analysis summary / goal / steps
   router.patch('/:id/analysis', (req, res, next) => {
     try {
+      const actor = resolveVerifiedActor(req, db);
+      forbidAuditorRole(actor, db, 'edit workflow analysis');
+
       const sessionId = paramStr(req.params.id);
       const existing = db.getAnalysis(sessionId);
       if (!existing) {

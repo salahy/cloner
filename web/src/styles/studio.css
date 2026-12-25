@@ -3208,3 +3208,241 @@
   line-height: 1.5;
 }
 
+/* ==========================================================================
+   Step 4: Full-Desktop Context Bar, Privacy Auto-Pause, LoanDeskPro.exe,
+           Detected App Badges, Admin Role Notice & Enterprise Sign-In Gate
+   ========================================================================== */
+
+.privacy-auto-pause-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 10px 14px;
+  border-radius: var(--radius-sm);
+  background: var(--accent-amber-soft);
+  border: 1px solid var(--accent-amber-border);
+  color: #6e3f07;
+  font-size: var(--text-xs);
+}
+
+.app-context-add-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border-style: dashed;
+  border-color: var(--border-strong);
+  color: var(--accent-slate);
+  background: transparent;
+}
+
+.app-context-add-btn:hover {
+  background: var(--accent-slate-soft);
+  border-color: var(--accent-slate);
+  color: var(--accent-slate);
+}
+
+.custom-app-inline-form {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.custom-app-inline-input {
+  width: 220px;
+  padding: 4px 8px;
+  font-size: 0.74rem;
+  height: 28px;
+}
+
+.os-active-window-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 380px;
+  padding: 4px 9px;
+  border-radius: var(--radius-xs);
+  background: var(--bg-ink-surface);
+  color: var(--ink-on-dark);
+  font-size: 0.68rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.os-active-window-pill > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.os-active-window-pill.is-sensitive {
+  background: var(--accent-amber);
+  color: #ffffff;
+}
+
+.ops-winforms-chrome {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 7px 14px;
+  background: var(--accent-slate);
+  color: #ffffff;
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  font-weight: 600;
+}
+
+.ops-winforms-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.ops-winforms-controls {
+  font-size: 0.72rem;
+  opacity: 0.85;
+}
+
+.ops-winforms-menu {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 5px 14px;
+  background: var(--bg-tray);
+  border-bottom: 1px solid var(--border-default);
+  font-size: 0.72rem;
+  color: var(--ink-secondary);
+}
+
+.detected-app-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 3px;
+}
+
+.admin-role-notice {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 10px 14px;
+  border-radius: var(--radius-sm);
+  background: var(--accent-amber-soft);
+  border: 1px solid var(--accent-amber-border);
+  color: #6e3f07;
+  font-size: var(--text-xs);
+  line-height: 1.45;
+}
+
+.auth-gate-screen {
+  min-height: 100vh;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background:
+    radial-gradient(circle at 20% 15%, rgba(44, 74, 110, 0.06), transparent 45%),
+    radial-gradient(circle at 80% 85%, rgba(217, 56, 30, 0.05), transparent 40%),
+    var(--bg-canvas);
+}
+
+.auth-gate-card {
+  width: 100%;
+  max-width: 440px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-md);
+  padding: 32px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.auth-gate-loading {
+  max-width: 340px;
+  flex-direction: row;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding: 22px 24px;
+}
+
+.auth-gate-brand {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 4px;
+}
+
+.auth-gate-wordmark {
+  font-size: 1.15rem;
+  font-weight: 700;
+  color: var(--ink-primary);
+  letter-spacing: -0.02em;
+}
+
+.auth-gate-kicker {
+  font-size: 0.64rem;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  color: var(--accent-signal);
+}
+
+.auth-gate-title {
+  font-family: var(--font-serif);
+  font-size: 1.95rem;
+  font-weight: 400;
+  line-height: 1.15;
+  color: var(--ink-primary);
+  margin: 0;
+}
+
+.auth-gate-subtitle {
+  font-size: var(--text-sm);
+  color: var(--ink-secondary);
+  line-height: 1.5;
+  margin: 0 0 6px;
+}
+
+.auth-gate-form {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.auth-gate-error {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--accent-signal-soft);
+  border: 1px solid var(--accent-signal-border);
+  color: var(--accent-signal);
+  font-size: var(--text-xs);
+  font-weight: 500;
+}
+
+.auth-gate-submit {
+  width: 100%;
+  justify-content: center;
+  margin-top: 2px;
+}
+
+.auth-gate-footer {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding-top: 12px;
+  margin-top: 4px;
+  border-top: 1px solid var(--border-subtle);
+  font-size: 0.68rem;
+  color: var(--ink-muted);
+}
+
+

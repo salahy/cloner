@@ -528,6 +528,22 @@ export function GovernanceSecurityView({
         </div>
       </div>
 
+      {activeOperator.role !== 'admin' && (
+        <div
+          className="admin-role-notice"
+          role="note"
+          aria-live="polite"
+        >
+          <Lock size={14} />
+          <span>
+            <strong>Admin role required to save changes</strong> — Signed in as{' '}
+            {activeOperator.name} ({activeOperator.role.toUpperCase()}). Switch
+            to or sign in as an Admin account to modify security config or
+            policies.
+          </span>
+        </div>
+      )}
+
       {/* SECTION 0: LIVE PRODUCTION READINESS SCORECARD */}
       <section
         className="readiness-scorecard"

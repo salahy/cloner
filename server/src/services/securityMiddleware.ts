@@ -1,3 +1,5 @@
+import dns from 'node:dns';
+import net from 'node:net';
 import type { NextFunction, Request, Response } from 'express';
 
 export interface RateLimiterOptions {
@@ -125,25 +127,40 @@ function normalizeHost(hostname: string): string {
   return hostname.replace(/^\[|\]$/g, '').toLowerCase().trim();
 }
 
+function extractIpv4Candidate(host: string): string {
+  if (!host.startsWith('::ffff:')) return host;
+  const tail = host.slice(7);
+  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(tail)) {
+    return tail;
+  }
+  const hexPair = tail.match(/^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i);
+  if (hexPair) {
+    const hi = Number.parseInt(hexPair[1], 16);
+    const lo = Number.parseInt(hexPair[2], 16);
+    return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+  }
+  return tail;
+}
+
 function isCloudMetadataHost(host: string): boolean {
+  const ipv4Candidate = extractIpv4Candidate(host);
   return (
-    host === '169.254.169.254' ||
-    host === '100.100.100.200' ||
+    ipv4Candidate === '169.254.169.254' ||
+    ipv4Candidate === '100.100.100.200' ||
     host === 'metadata.google.internal' ||
     host === 'metadata.goog' ||
-    host === '::ffff:169.254.169.254' ||
-    host.startsWith('169.254.') ||
+    ipv4Candidate.startsWith('169.254.') ||
     host.startsWith('fe80:')
   );
 }
 
 function isLoopbackHost(host: string): boolean {
+  const ipv4Candidate = extractIpv4Candidate(host);
   return (
     host === 'localhost' ||
-    host === '127.0.0.1' ||
-    host.startsWith('127.') ||
-    host === '::1' ||
-    host === '::ffff:127.0.0.1'
+    ipv4Candidate === '127.0.0.1' ||
+    ipv4Candidate.startsWith('127.') ||
+    host === '::1'
   );
 }
 
@@ -158,7 +175,7 @@ function isPrivateOrInternalHost(host: string): boolean {
     return true;
   }
 
-  const ipv4Candidate = host.startsWith('::ffff:') ? host.slice(7) : host;
+  const ipv4Candidate = extractIpv4Candidate(host);
   if (
     ipv4Candidate.startsWith('10.') ||
     ipv4Candidate.startsWith('192.168.') ||
@@ -240,6 +257,58 @@ export function assertSafeOutboundUrl(
     throw new Error(
       `SSRF Guard blocked outbound host "${host}" — not in allowed domains [${allowedDomains.join(', ')}].`
     );
+  }
+
+  return parsed;
+}
+
+/**
+ * Async SSRF URL Guard with DNS resolution check to defeat DNS rebinding into
+ * cloud metadata, link-local, loopback, or RFC1918 private address ranges.
+ */
+export async function assertSafeOutboundUrlAsync(
+  rawUrl: string,
+  options: SsrfGuardOptions | boolean = false
+): Promise<URL> {
+  const opts: SsrfGuardOptions =
+    typeof options === 'boolean' ? { allowLocalhostForDemo: options } : options;
+  const parsed = assertSafeOutboundUrl(rawUrl, opts);
+  const host = normalizeHost(parsed.hostname);
+
+  // Skip DNS lookup when the hostname is already an IP literal
+  if (net.isIP(host) !== 0) {
+    return parsed;
+  }
+
+  const allowedDomains = (opts.allowedDomains ?? []).filter((d) => d.trim().length > 0);
+  const explicitlyAllowlisted =
+    allowedDomains.length > 0 && matchesDomainAllowlist(host, allowedDomains);
+
+  let records: Array<{ address: string; family: number }> = [];
+  try {
+    records = await dns.promises.lookup(host, { all: true, verbatim: true });
+  } catch {
+    // Allow DNS failures (e.g. offline/air-gapped container) to fall through to fetch error handling
+    return parsed;
+  }
+
+  for (const rec of records) {
+    const addr = normalizeHost(rec.address);
+    if (isCloudMetadataHost(addr)) {
+      throw new Error(
+        `SSRF Guard blocked DNS resolution for "${host}" to metadata/link-local IP "${addr}".`
+      );
+    }
+    if (isLoopbackHost(addr) && !opts.allowLocalhostForDemo && !explicitlyAllowlisted) {
+      throw new Error(
+        `SSRF Guard blocked DNS resolution for "${host}" to loopback IP "${addr}".`
+      );
+    }
+    if (isPrivateOrInternalHost(addr) && !explicitlyAllowlisted) {
+      throw new Error(
+        `SSRF Guard blocked DNS resolution for "${host}" to private/internal IP "${addr}".`
+      );
+    }
   }
 
   return parsed;

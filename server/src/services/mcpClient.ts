@@ -5,7 +5,7 @@ import type {
   McpToolDescriptor,
 } from '@cloner/shared';
 import type { JsonRpcRequest, JsonRpcResponse } from '../routes/mcpDemo.js';
-import { assertSafeOutboundUrl } from './securityMiddleware.js';
+import { assertSafeOutboundUrlAsync } from './securityMiddleware.js';
 
 export type LocalMcpDispatcher = (req: JsonRpcRequest) => JsonRpcResponse;
 
@@ -56,9 +56,9 @@ async function sendJsonRpc(
     return localDispatch(rpcRequest);
   }
 
-  // External Streamable HTTP MCP server: enforce SSRF URL guard + connector allowlist
-  const parsedUrl = assertSafeOutboundUrl(connector.endpointUrl, {
-    allowLocalhostForDemo: true,
+  // External Streamable HTTP MCP server: enforce async SSRF URL guard + DNS check + connector allowlist
+  const parsedUrl = await assertSafeOutboundUrlAsync(connector.endpointUrl, {
+    allowLocalhostForDemo: process.env.NODE_ENV !== 'production',
     allowedDomains: connector.allowedDomains.length > 0 ? connector.allowedDomains : undefined,
   });
 
@@ -72,6 +72,7 @@ async function sendJsonRpc(
 
   const res = await fetch(parsedUrl.toString(), {
     method: 'POST',
+    redirect: 'error',
     headers,
     body: JSON.stringify(rpcRequest),
     signal: AbortSignal.timeout(10_000),

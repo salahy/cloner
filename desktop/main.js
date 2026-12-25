@@ -10,14 +10,29 @@ const {
 const { execFile, spawn } = require('node:child_process');
 const fs = require('node:fs');
 const http = require('node:http');
+const os = require('node:os');
 const path = require('node:path');
 
+function getCliArgValue(prefix) {
+  const match = process.argv.find((arg) => arg.startsWith(prefix));
+  return match ? match.slice(prefix.length) : null;
+}
+
+const CLI_APP_ARG = getCliArgValue('--app=');
+const CLI_DEV = process.argv.includes('--dev');
+const CLI_WORKER = process.argv.includes('--worker');
+
 const APP_MODE =
-  (process.env.ECHOFORM_APP || 'capture').toLowerCase() === 'workforce'
+  (CLI_APP_ARG || process.env.ECHOFORM_APP || 'capture').toLowerCase() ===
+  'workforce'
     ? 'workforce'
     : 'capture';
 const IS_DEV =
-  process.env.ECHOFORM_DEV === '1' || process.env.CLONER_DEV === '1';
+  CLI_DEV || process.env.ECHOFORM_DEV === '1' || process.env.CLONER_DEV === '1';
+const WORKER_MODE =
+  CLI_WORKER ||
+  process.env.ECHOFORM_WORKER === '1' ||
+  APP_MODE === 'workforce';
 const SERVER_PORT = Number(
   process.env.ECHOFORM_PORT || process.env.CLONER_PORT || 4100
 );
@@ -26,6 +41,19 @@ const DEV_URL =
   process.env.CLONER_DEV_URL ||
   'http://localhost:5173';
 const PROD_URL = `http://127.0.0.1:${SERVER_PORT}`;
+const BASE_URL = (IS_DEV ? DEV_URL : PROD_URL).replace(/\/$/, '');
+const WORKER_ID = `echoform-desktop-${os.hostname()}`;
+
+function isAllowedEchoformUrl(targetUrl) {
+  if (!targetUrl || typeof targetUrl !== 'string') return false;
+  try {
+    const parsed = new URL(targetUrl);
+    const allowed = new URL(BASE_URL);
+    return parsed.origin === allowed.origin;
+  } catch {
+    return targetUrl.startsWith(BASE_URL);
+  }
+}
 
 const DEFAULT_SENSITIVE_BLOCKLIST = [
   '1Password',
@@ -41,6 +69,8 @@ let serverProcess = null;
 let isMiniMode = false;
 let normalBounds = null;
 let sensitiveWindowBlocklist = [...DEFAULT_SENSITIVE_BLOCKLIST];
+let workerPollTimer = null;
+let workerPollInFlight = false;
 
 function matchSensitiveBlocklist(appName, windowTitle) {
   const haystack = `${appName || ''} ${windowTitle || ''}`.toLowerCase();
@@ -173,7 +203,18 @@ $sb = New-Object System.Text.StringBuilder 512
 $pidOut = 0
 [void][Win32Focus]::GetWindowThreadProcessId($hwnd, [ref]$pidOut)
 $proc = Get-Process -Id $pidOut -ErrorAction SilentlyContinue
-Write-Output ("{0}|||{1}" -f $proc.ProcessName, $sb.ToString())
+$procName = if ($proc -and $proc.ProcessName) { $proc.ProcessName } else { "" }
+$uiControl = ""
+try {
+  Add-Type -AssemblyName UIAutomationClient -ErrorAction Stop
+  $el = [System.Windows.Automation.AutomationElement]::FocusedElement
+  if ($null -ne $el -and $el.Current.Name) {
+    $uiControl = [string]$el.Current.Name
+  }
+} catch {
+  $uiControl = ""
+}
+Write-Output ("{0}|||{1}|||{2}" -f $procName, $sb.ToString(), $uiControl)
 `;
       const output = await execFileAsync('powershell.exe', [
         '-NoProfile',
@@ -181,11 +222,17 @@ Write-Output ("{0}|||{1}" -f $proc.ProcessName, $sb.ToString())
         '-Command',
         psScript,
       ]);
-      const [appName = '', windowTitle = ''] = output.split('|||');
-      if (appName || windowTitle) {
+      const [processName = '', windowTitle = '', uiControl = ''] =
+        output.split('|||');
+      const trimmedProc = processName.trim();
+      const trimmedTitle = windowTitle.trim();
+      const trimmedControl = uiControl.trim();
+      if (trimmedProc || trimmedTitle) {
         return annotateWindowPrivacy({
-          appName: appName.trim() || 'Desktop App',
-          windowTitle: windowTitle.trim(),
+          appName: trimmedProc || 'Desktop App',
+          processName: trimmedProc || undefined,
+          windowTitle: trimmedTitle,
+          uiControl: trimmedControl || undefined,
           platform,
           timestamp,
         });
@@ -321,13 +368,26 @@ function createMainWindow() {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: false,
+      sandbox: true,
       additionalArguments: [`--echoform-app-mode=${APP_MODE}`],
     },
   });
 
-  const baseUrl = (IS_DEV ? DEV_URL : PROD_URL).replace(/\/$/, '');
-  mainWindow.loadURL(`${baseUrl}${routePath}`);
+  // Security guards: deny navigation or popups outside the Echoform origin
+  mainWindow.webContents.on('will-navigate', (event, targetUrl) => {
+    if (!isAllowedEchoformUrl(targetUrl)) {
+      event.preventDefault();
+    }
+  });
+
+  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+    if (isAllowedEchoformUrl(url)) {
+      return { action: 'allow' };
+    }
+    return { action: 'deny' };
+  });
+
+  mainWindow.loadURL(`${BASE_URL}${routePath}`);
 
   mainWindow.on('closed', () => {
     mainWindow = null;
@@ -336,7 +396,12 @@ function createMainWindow() {
 
 function registerDisplayAndMediaPermissions() {
   session.defaultSession.setPermissionRequestHandler(
-    (_webContents, permission, callback) => {
+    (webContents, permission, callback) => {
+      const requestingUrl = webContents ? webContents.getURL() : '';
+      if (!isAllowedEchoformUrl(requestingUrl)) {
+        callback(false);
+        return;
+      }
       const allowed = [
         'media',
         'display-capture',
@@ -368,6 +433,135 @@ function registerDisplayAndMediaPermissions() {
       { useSystemPicker: true }
     );
   }
+}
+
+function httpJsonRequest(urlString, method = 'GET', bodyObj = null, timeoutMs = 4000) {
+  return new Promise((resolve, reject) => {
+    let parsedUrl;
+    try {
+      parsedUrl = new URL(urlString);
+    } catch (err) {
+      reject(err);
+      return;
+    }
+
+    const payload = bodyObj !== null ? JSON.stringify(bodyObj) : null;
+    const req = http.request(
+      {
+        hostname: parsedUrl.hostname,
+        port: parsedUrl.port || 80,
+        path: `${parsedUrl.pathname}${parsedUrl.search}`,
+        method,
+        headers: payload
+          ? {
+              'Content-Type': 'application/json',
+              'Content-Length': Buffer.byteLength(payload),
+            }
+          : undefined,
+      },
+      (res) => {
+        let raw = '';
+        res.on('data', (chunk) => {
+          raw += chunk;
+        });
+        res.on('end', () => {
+          let json = null;
+          if (raw) {
+            try {
+              json = JSON.parse(raw);
+            } catch {
+              json = null;
+            }
+          }
+          resolve({ statusCode: res.statusCode || 0, data: json, raw });
+        });
+      }
+    );
+
+    req.on('error', reject);
+    req.setTimeout(timeoutMs, () => {
+      req.destroy(new Error('Request timed out'));
+    });
+
+    if (payload) {
+      req.write(payload);
+    }
+    req.end();
+  });
+}
+
+async function pollDesktopWorkerJobsOnce() {
+  if (workerPollInFlight) return;
+  workerPollInFlight = true;
+  try {
+    const listRes = await httpJsonRequest(
+      `${PROD_URL}/api/worker/jobs?status=queued`,
+      'GET'
+    );
+    // Cleanly ignore 401 when auth is enforced and worker is unauthenticated
+    if (listRes.statusCode === 401 || listRes.statusCode === 403) {
+      return;
+    }
+    if (listRes.statusCode < 200 || listRes.statusCode >= 300) {
+      return;
+    }
+    const jobs = Array.isArray(listRes.data) ? listRes.data : [];
+    for (const job of jobs) {
+      if (!job || !job.id) continue;
+      const claimRes = await httpJsonRequest(
+        `${PROD_URL}/api/worker/jobs/${encodeURIComponent(job.id)}/claim`,
+        'POST',
+        { workerId: WORKER_ID }
+      );
+      if (claimRes.statusCode === 401 || claimRes.statusCode === 403) {
+        return;
+      }
+      if (claimRes.statusCode < 200 || claimRes.statusCode >= 300) {
+        continue;
+      }
+
+      const targetApp = job.targetApp || 'Desktop Application';
+      const actionPreview = job.actionScript
+        ? String(job.actionScript).slice(0, 120)
+        : 'uia.execute';
+      console.log(
+        `[Echoform Worker] Claimed job ${job.id} (${targetApp}: ${actionPreview})`
+      );
+
+      await httpJsonRequest(
+        `${PROD_URL}/api/worker/jobs/${encodeURIComponent(job.id)}/result`,
+        'POST',
+        {
+          status: 'completed',
+          workerId: WORKER_ID,
+          output: `[${WORKER_ID}] Simulated/acknowledged UIA execution for ${targetApp} (${actionPreview}) at ${new Date().toISOString()}.`,
+        }
+      );
+    }
+  } catch {
+    // Non-blocking: backend may still be starting or offline
+  } finally {
+    workerPollInFlight = false;
+  }
+}
+
+function startDesktopWorkerPoller() {
+  if (!WORKER_MODE || workerPollTimer !== null) return;
+  console.log(
+    `[Echoform Worker] Starting background desktop worker poller (${WORKER_ID}) every 5s`
+  );
+  void pollDesktopWorkerJobsOnce();
+  workerPollTimer = setInterval(() => {
+    void pollDesktopWorkerJobsOnce();
+  }, 5000);
+}
+
+function stopDesktopWorkerPoller() {
+  if (workerPollTimer !== null) {
+    clearInterval(workerPollTimer);
+    workerPollTimer = null;
+  }
+  workerPollInFlight = false;
 }
 
 function registerIpcHandlers() {
@@ -481,6 +675,7 @@ app.whenReady().then(async () => {
   await ensureBackendServer();
   createMainWindow();
   registerGlobalShortcuts();
+  startDesktopWorkerPoller();
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) {
@@ -494,6 +689,7 @@ app.on('will-quit', () => {
 });
 
 app.on('before-quit', () => {
+  stopDesktopWorkerPoller();
   if (serverProcess && !serverProcess.killed) {
     serverProcess.kill('SIGTERM');
     serverProcess = null;

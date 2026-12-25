@@ -14,24 +14,20 @@ import type {
 } from '@cloner/shared';
 import { ClonerDatabase, createId, type InternalSettings } from '../db/database.js';
 import { dispatchDemoMcpJsonRpc } from '../routes/mcpDemo.js';
-import { DEFAULT_ACTOR, type ActorContext } from './actorContext.js';
+import { DEFAULT_ACTOR, getAuthMode, HttpError, type ActorContext } from './actorContext.js';
 import { findBestConnectorForCapability } from './agentSynthesizer.js';
 import { callStructuredAI, getEffectiveProvider } from './aiProviders.js';
 import { appendAudit } from './auditService.js';
 import { runRealBrowserStep } from './browserRunner.js';
 import { searchKnowledge } from './knowledgeService.js';
 import { callMcpTool } from './mcpClient.js';
-import { assertSafeOutboundUrl, isSafeOutboundUrl } from './securityMiddleware.js';
+import {
+  assertSafeOutboundUrl,
+  assertSafeOutboundUrlAsync,
+  isSafeOutboundUrl,
+} from './securityMiddleware.js';
 
-export class HttpError extends Error {
-  public readonly status: number;
-
-  constructor(status: number, message: string) {
-    super(message);
-    this.name = 'HttpError';
-    this.status = status;
-  }
-}
+export { HttpError };
 
 export interface RunExecutionOptions {
   delegationDepth?: number;
@@ -1141,8 +1137,12 @@ async function executeStepCapability(
 
       if (mode === 'live' && isSafeExternalHttpUrl(url)) {
         try {
-          const res = await fetch(url, {
+          const safeUrl = await assertSafeOutboundUrlAsync(url, {
+            allowLocalhostForDemo: false,
+          });
+          const res = await fetch(safeUrl.toString(), {
             method,
+            redirect: 'error',
             headers: (resolvedParams.headers as Record<string, string>) ?? {
               'Content-Type': 'application/json',
             },
@@ -2083,8 +2083,14 @@ export async function decideRunApproval(
     throw new HttpError(400, 'This run does not have a step awaiting human approval');
   }
 
-  const approverName = decision.approverName?.trim() || actor.name;
-  const approverRole: UserRole = decision.approverRole || actor.role;
+  const allowBodyOverride =
+    getAuthMode() !== 'enforced' && !actor.authenticated && actor.authSource !== 'cookie';
+  const approverName =
+    allowBodyOverride && decision.approverName?.trim()
+      ? decision.approverName.trim()
+      : actor.name;
+  const approverRole: UserRole =
+    allowBodyOverride && decision.approverRole ? decision.approverRole : actor.role;
   const effectiveActor: ActorContext = {
     id: actor.id,
     name: approverName,

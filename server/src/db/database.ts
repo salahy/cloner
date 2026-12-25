@@ -237,6 +237,10 @@ export class ClonerDatabase {
         label TEXT NOT NULL,
         note TEXT,
         app_context TEXT,
+        window_title TEXT,
+        process_name TEXT,
+        ui_control TEXT,
+        hotkey TEXT,
         keyframe_url TEXT
       );
 
@@ -563,6 +567,10 @@ export class ClonerDatabase {
     this.ensureColumn('agents', 'approved_by', 'TEXT');
     this.ensureColumn('agent_runs', 'initiated_by', 'TEXT');
     this.ensureColumn('agent_runs', 'initiated_role', 'TEXT');
+    this.ensureColumn('step_markers', 'window_title', 'TEXT');
+    this.ensureColumn('step_markers', 'process_name', 'TEXT');
+    this.ensureColumn('step_markers', 'ui_control', 'TEXT');
+    this.ensureColumn('step_markers', 'hotkey', 'TEXT');
   }
 
   private ensureDefaultSettings(): void {
@@ -1212,14 +1220,21 @@ export class ClonerDatabase {
     label: string;
     note?: string;
     appContext?: string;
+    windowTitle?: string;
+    processName?: string;
+    uiControl?: string;
+    hotkey?: string;
     keyframeUrl?: string;
   }): StepMarker {
     const id = input.id ?? createId('mrk');
     const timestampMs = Math.max(0, Math.round(input.timestampMs));
     this.db
       .prepare(
-        `INSERT INTO step_markers (id, session_id, timestamp_ms, label, note, app_context, keyframe_url)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`
+        `INSERT INTO step_markers (
+           id, session_id, timestamp_ms, label, note,
+           app_context, window_title, process_name, ui_control, hotkey, keyframe_url
+         )
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         id,
@@ -1228,6 +1243,10 @@ export class ClonerDatabase {
         input.label.trim(),
         input.note?.trim() || null,
         input.appContext?.trim() || null,
+        input.windowTitle?.trim() || null,
+        input.processName?.trim() || null,
+        input.uiControl?.trim() || null,
+        input.hotkey?.trim() || null,
         input.keyframeUrl?.trim() || null
       );
 
@@ -1244,6 +1263,10 @@ export class ClonerDatabase {
       label: input.label.trim(),
       note: input.note?.trim() || undefined,
       appContext: input.appContext?.trim() || undefined,
+      windowTitle: input.windowTitle?.trim() || undefined,
+      processName: input.processName?.trim() || undefined,
+      uiControl: input.uiControl?.trim() || undefined,
+      hotkey: input.hotkey?.trim() || undefined,
       keyframeUrl: input.keyframeUrl?.trim() || undefined,
     };
   }
@@ -1264,6 +1287,10 @@ export class ClonerDatabase {
       label: asString(row.label),
       note: asOptionalString(row.note),
       appContext: asOptionalString(row.app_context),
+      windowTitle: asOptionalString(row.window_title),
+      processName: asOptionalString(row.process_name),
+      uiControl: asOptionalString(row.ui_control),
+      hotkey: asOptionalString(row.hotkey),
       keyframeUrl: asOptionalString(row.keyframe_url),
     }));
   }

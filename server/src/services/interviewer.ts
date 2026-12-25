@@ -170,7 +170,7 @@ function generateRound1QuestionsLocally(
       ? `You mentioned: "${approvalQuote}". High-impact operational actions require explicit maker-checker boundaries.`
       : `Step ${highImpactStep?.index ?? analysis.steps.length} performs an external or state-changing action (${
           highImpactStep?.actionType ?? 'submit'
-        }) — Cloner enforces your approval policy at runtime.`,
+        }) — Echoform enforces your approval policy at runtime.`,
     suggestedOptions: [
       'Always pause for dual-control human approval with full preview before sending or submitting',
       `Auto-execute low-risk cases below ${amountHint}, but pause for officer approval above ${amountHint}`,
@@ -179,6 +179,60 @@ function generateRound1QuestionsLocally(
     ],
     required: true,
   });
+
+  // 2b. Custom / Native Desktop App execution strategy question
+  const customDesktopApps = analysis.detectedApps.filter(
+    (a) => a.isCustomApp || a.category === 'desktop_app'
+  );
+  if (customDesktopApps.length > 0) {
+    const customNames = customDesktopApps
+      .slice(0, 3)
+      .map((a) => a.name)
+      .join(', ');
+    questions.push({
+      id: createId('qst'),
+      sessionId: session.id,
+      round: 1,
+      orderIndex: order++,
+      category: 'credentials',
+      question: `How should the agent drive the custom desktop software (${customNames})?`,
+      whyAsking: `Open-world capture detected native/proprietary desktop applications (${customNames}) which require choosing a reliable UI automation or bridge strategy.`,
+      suggestedOptions: [
+        'Windows UI Automation control selectors + keyboard shortcuts on a dedicated VDI/Desktop worker',
+        'Vision + coordinate RPA fallback for legacy/Citrix UIs',
+        'Assisted local desktop execution',
+        'Direct file/DB integration',
+      ],
+      required: true,
+    });
+  }
+
+  // 2c. Excel / Spreadsheet workbook path, sheet names, and macro/formula rules
+  const hasExcelApp = analysis.detectedApps.some(
+    (a) => a.category === 'spreadsheet' || /excel/i.test(a.name)
+  );
+  if (hasExcelApp) {
+    const workbookVar = analysis.detectedVariables.find(
+      (v) => v.name === 'source_workbook' || v.name === 'source_file'
+    );
+    const wbHint = workbookVar?.exampleValue ? ` (${workbookVar.exampleValue})` : '';
+    questions.push({
+      id: createId('qst'),
+      sessionId: session.id,
+      round: 1,
+      orderIndex: order++,
+      category: 'scope',
+      question: `Please confirm the Excel workbook path${wbHint}, target sheet names, and macro/formula execution rules.`,
+      whyAsking: `Spreadsheet automation across live workbooks must know whether to recalculate formulas, invoke VBA macros, or read/write values via COM / Microsoft Graph.`,
+      suggestedOptions: [
+        'Recalculate formulas read-only via Excel COM / Graph API and preserve existing VBA macros untouched',
+        'Execute approved workbook macros on a copy first, then save updated output sheet to archive folder',
+        'Read specific named sheets & cell ranges directly with openpyxl / Graph API (no GUI launch)',
+        'Always open in desktop Excel under the operator session and pause before saving changes',
+      ],
+      required: true,
+    });
+  }
 
   // 3. Decision Rules & Thresholds
   questions.push({
@@ -220,9 +274,10 @@ function generateRound1QuestionsLocally(
     required: true,
   });
 
-  // 5. Credentials / Output Format (pick highest relevance; if both email & multi-app, include output + credentials!)
+  // 5. Credentials / Output Format (pick highest relevance; skip duplicate credentials question if already asked for custom desktop apps)
   const hasOutputNeed = Boolean(emailStep) || analysis.ambiguities.some((a) => a.category === 'output_format');
-  if (hasOutputNeed) {
+  const alreadyAskedCredentials = questions.some((q) => q.category === 'credentials');
+  if (hasOutputNeed || alreadyAskedCredentials) {
     questions.push({
       id: createId('qst'),
       sessionId: session.id,
@@ -419,7 +474,7 @@ export async function generateInterviewQuestions(
     ? Math.max(1, ...existingQuestions.map((q) => q.round)) + 1
     : 1;
 
-  const systemPrompt = `You are Cloner's Senior Workflow Architect interviewing an operations specialist who just recorded a multi-app workflow.
+  const systemPrompt = `You are Echoform's Senior Workflow Architect interviewing an operations specialist who just recorded a multi-app workflow.
 Generate ${isFollowUp ? '2 to 3 targeted follow-up questions' : '5 to 6 crisp clarifying questions'} to remove every ambiguity before forging an executable AI Agent.
 Respond ONLY with valid JSON:
 {

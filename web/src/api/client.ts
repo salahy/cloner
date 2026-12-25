@@ -261,6 +261,10 @@ export const api = {
       label: string;
       note?: string;
       appContext?: string;
+      windowTitle?: string;
+      processName?: string;
+      uiControl?: string;
+      hotkey?: string;
       keyframeUrl?: string;
     }
   ) =>

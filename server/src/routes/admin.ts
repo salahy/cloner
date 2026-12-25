@@ -3,7 +3,11 @@ import { z } from 'zod';
 import type { EnterpriseConnector } from '@cloner/shared';
 import type { ClonerDatabase } from '../db/database.js';
 import { dispatchDemoMcpJsonRpc } from './mcpDemo.js';
-import { extractActorContext } from '../services/actorContext.js';
+import {
+  forbidAuditorRole,
+  requireAdminRole,
+  resolveVerifiedActor,
+} from '../services/actorContext.js';
 import { appendAudit, verifyAuditChain } from '../services/auditService.js';
 import { hashPassword } from '../services/cryptoService.js';
 import {
@@ -11,7 +15,10 @@ import {
   discoverMcpTools,
   isLocalDemoMcpEndpoint,
 } from '../services/mcpClient.js';
-import { isSafeOutboundUrl } from '../services/securityMiddleware.js';
+import {
+  assertSafeOutboundUrlAsync,
+  isSafeOutboundUrl,
+} from '../services/securityMiddleware.js';
 import {
   buildProductionReadinessReport,
   getSchedulerStatus,
@@ -159,6 +166,9 @@ export function createAdminRouter(db: ClonerDatabase): Router {
 
   router.post('/connectors', (req, res, next) => {
     try {
+      const actor = resolveVerifiedActor(req, db);
+      requireAdminRole(actor, db, 'create enterprise connectors');
+
       const parsed = createConnectorSchema.safeParse(req.body);
       if (!parsed.success) {
         res.status(400).json({
@@ -167,7 +177,6 @@ export function createAdminRouter(db: ClonerDatabase): Router {
         return;
       }
 
-      const actor = extractActorContext(req);
       const created = db.createConnector(parsed.data);
 
       appendAudit(db, {
@@ -196,6 +205,9 @@ export function createAdminRouter(db: ClonerDatabase): Router {
 
   router.patch('/connectors/:id', (req, res, next) => {
     try {
+      const actor = resolveVerifiedActor(req, db);
+      requireAdminRole(actor, db, 'update enterprise connectors');
+
       const id = paramStr(req.params.id);
       const parsed = updateConnectorSchema.safeParse(req.body);
       if (!parsed.success) {
@@ -211,7 +223,6 @@ export function createAdminRouter(db: ClonerDatabase): Router {
         return;
       }
 
-      const actor = extractActorContext(req);
       appendAudit(db, {
         actorId: actor.id,
         actorName: actor.name,
@@ -238,6 +249,9 @@ export function createAdminRouter(db: ClonerDatabase): Router {
 
   router.delete('/connectors/:id', (req, res, next) => {
     try {
+      const actor = resolveVerifiedActor(req, db);
+      requireAdminRole(actor, db, 'delete enterprise connectors');
+
       const id = paramStr(req.params.id);
       const existing = db.getConnector(id);
       if (!existing) {
@@ -246,7 +260,6 @@ export function createAdminRouter(db: ClonerDatabase): Router {
       }
 
       db.deleteConnector(id);
-      const actor = extractActorContext(req);
       appendAudit(db, {
         actorId: actor.id,
         actorName: actor.name,
@@ -268,6 +281,7 @@ export function createAdminRouter(db: ClonerDatabase): Router {
 
   router.post('/connectors/:id/test', async (req, res, next) => {
     try {
+      const actor = resolveVerifiedActor(req, db);
       const id = paramStr(req.params.id);
       const connector = db.getConnector(id);
       if (!connector) {
@@ -318,8 +332,12 @@ export function createAdminRouter(db: ClonerDatabase): Router {
           message = 'Missing Vault secret path or configured credential for connector authentication.';
         } else if (isPublicHttpProbeUrl(connector.endpointUrl)) {
           try {
-            const probe = await fetch(connector.endpointUrl, {
+            const safeUrl = await assertSafeOutboundUrlAsync(connector.endpointUrl, {
+              allowLocalhostForDemo: false,
+            });
+            const probe = await fetch(safeUrl.toString(), {
               method: 'HEAD',
+              redirect: 'error',
               signal: AbortSignal.timeout(3000),
             });
             ok = probe.status < 500;
@@ -345,7 +363,6 @@ export function createAdminRouter(db: ClonerDatabase): Router {
         lastTestMessage: message,
       })!;
 
-      const actor = extractActorContext(req);
       appendAudit(db, {
         actorId: actor.id,
         actorName: actor.name,
@@ -407,7 +424,7 @@ export function createAdminRouter(db: ClonerDatabase): Router {
         lastTestMessage: `MCP ${discovery.protocolVersion}: discovered ${discovery.tools.length} tool(s) in ${discovery.latencyMs}ms.`,
       });
 
-      const actor = extractActorContext(req);
+      const actor = resolveVerifiedActor(req, db);
       appendAudit(db, {
         actorId: actor.id,
         actorName: actor.name,
@@ -435,6 +452,9 @@ export function createAdminRouter(db: ClonerDatabase): Router {
   // POST /api/admin/connectors/:id/mcp-call
   router.post('/connectors/:id/mcp-call', async (req, res, next) => {
     try {
+      const actor = resolveVerifiedActor(req, db);
+      forbidAuditorRole(actor, db, 'invoke MCP tools');
+
       const id = paramStr(req.params.id);
       const connector = db.getConnector(id);
       if (!connector) {
@@ -463,7 +483,6 @@ export function createAdminRouter(db: ClonerDatabase): Router {
         secret
       );
 
-      const actor = extractActorContext(req);
       appendAudit(db, {
         actorId: actor.id,
         actorName: actor.name,
@@ -500,6 +519,9 @@ export function createAdminRouter(db: ClonerDatabase): Router {
 
   router.patch('/policies/:id', (req, res, next) => {
     try {
+      const actor = resolveVerifiedActor(req, db);
+      requireAdminRole(actor, db, 'update governance policies');
+
       const id = paramStr(req.params.id);
       const parsed = updatePolicySchema.safeParse(req.body);
       if (!parsed.success) {
@@ -515,7 +537,6 @@ export function createAdminRouter(db: ClonerDatabase): Router {
         return;
       }
 
-      const actor = extractActorContext(req);
       appendAudit(db, {
         actorId: actor.id,
         actorName: actor.name,
@@ -549,6 +570,9 @@ export function createAdminRouter(db: ClonerDatabase): Router {
 
   router.patch('/security', (req, res, next) => {
     try {
+      const actor = resolveVerifiedActor(req, db);
+      requireAdminRole(actor, db, 'update security and vault governance settings');
+
       const parsed = updateSecuritySchema.safeParse(req.body ?? {});
       if (!parsed.success) {
         res.status(400).json({
@@ -558,7 +582,6 @@ export function createAdminRouter(db: ClonerDatabase): Router {
       }
 
       const updated = db.updateSecurityConfig(parsed.data);
-      const actor = extractActorContext(req);
       appendAudit(db, {
         actorId: actor.id,
         actorName: actor.name,
@@ -590,24 +613,8 @@ export function createAdminRouter(db: ClonerDatabase): Router {
 
   router.post('/users', (req, res, next) => {
     try {
-      const actor = extractActorContext(req);
-      if (actor.role !== 'admin') {
-        const msg = `Admin RBAC Enforcement: ${actor.name} (${actor.role}) is not authorized to create enterprise users. Sign in as an Admin.`;
-        appendAudit(db, {
-          actorId: actor.id,
-          actorName: actor.name,
-          actorRole: actor.role,
-          appSource: 'admin',
-          action: 'user.create_blocked',
-          resourceType: 'security',
-          resourceId: 'users',
-          summary: msg,
-          outcome: 'blocked',
-          metadata: { attemptedRole: actor.role },
-        });
-        res.status(403).json({ error: msg });
-        return;
-      }
+      const actor = resolveVerifiedActor(req, db);
+      requireAdminRole(actor, db, 'create enterprise users');
 
       const parsed = createUserSchema.safeParse(req.body ?? {});
       if (!parsed.success) {

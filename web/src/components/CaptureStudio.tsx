@@ -66,15 +66,20 @@ interface PendingMarker {
   label: string;
   appContext: string;
   note?: string;
+  windowTitle?: string;
+  processName?: string;
+  uiControl?: string;
+  hotkey?: string;
 }
 
-const APP_CONTEXT_PRESETS = [
-  'Outlook Desktop',
-  'CoreBank Terminal',
-  'Excel Reconciliation',
-  'Compliance Web Portal',
-  'Chrome Browser',
-  'Mobile Device Mirror',
+const DEFAULT_APP_CONTEXT = 'Full Desktop (All Apps)';
+
+const COMMON_APP_CONTEXT_PRESETS = [
+  'Microsoft Excel',
+  'File Explorer / PDF',
+  'Terminal / ERP',
+  'Browser / Portal',
+  'Email Client',
 ];
 
 const DEFAULT_SENSITIVE_WINDOW_BLOCKLIST = [
@@ -116,9 +121,42 @@ function formatPrivacyMode(
   }
 }
 
+function computeLumaGridFromCanvas(
+  sourceCanvas: HTMLCanvasElement,
+  scratchCanvas: HTMLCanvasElement
+): Float32Array | null {
+  const w = scratchCanvas.width;
+  const h = scratchCanvas.height;
+  const sCtx = scratchCanvas.getContext('2d', { willReadFrequently: true });
+  if (!sCtx) return null;
+  sCtx.drawImage(sourceCanvas, 0, 0, w, h);
+  const data = sCtx.getImageData(0, 0, w, h).data;
+  const total = w * h;
+  const grid = new Float32Array(total);
+  for (let i = 0; i < total; i += 1) {
+    const p = i * 4;
+    grid[i] =
+      (0.299 * (data[p] ?? 0) +
+        0.587 * (data[p + 1] ?? 0) +
+        0.114 * (data[p + 2] ?? 0)) /
+      255;
+  }
+  return grid;
+}
+
+function meanGridDiff(a: Float32Array, b: Float32Array): number {
+  const len = Math.min(a.length, b.length);
+  if (len === 0) return 0;
+  let sum = 0;
+  for (let i = 0; i < len; i += 1) {
+    sum += Math.abs(a[i] - b[i]);
+  }
+  return sum / len;
+}
+
 async function extractKeyframesFromVideoFile(
   file: File,
-  targetCount = 5
+  maxCount = 10
 ): Promise<{ keyframes: CapturedKeyframe[]; durationMs: number }> {
   const objectUrl = URL.createObjectURL(file);
   const video = document.createElement('video');
@@ -157,12 +195,22 @@ async function extractKeyframesFromVideoFile(
       return { keyframes: [], durationMs };
     }
 
-    const fractions = [0.08, 0.28, 0.5, 0.72, 0.9].slice(0, targetCount);
-    const frames: CapturedKeyframe[] = [];
+    const lumaCanvas = document.createElement('canvas');
+    lumaCanvas.width = 64;
+    lumaCanvas.height = 36;
 
-    for (let i = 0; i < fractions.length; i += 1) {
+    const sampleCount = 16;
+    const candidates: Array<{
+      seekSec: number;
+      diffScore: number;
+      frame: CapturedKeyframe;
+    }> = [];
+    let prevGrid: Float32Array | null = null;
+
+    for (let i = 0; i < sampleCount; i += 1) {
+      const fraction = 0.03 + (i / (sampleCount - 1)) * 0.94;
       const seekSec = Math.min(
-        Math.max(0.1, durationSec * fractions[i]),
+        Math.max(0.1, durationSec * fraction),
         Math.max(0.1, durationSec - 0.15)
       );
 
@@ -181,24 +229,62 @@ async function extractKeyframesFromVideoFile(
       });
 
       ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+      const grid = computeLumaGridFromCanvas(canvas, lumaCanvas);
+      const diffScore =
+        prevGrid && grid ? meanGridDiff(grid, prevGrid) : i === 0 ? 1 : 0;
+      if (grid) {
+        prevGrid = grid;
+      }
+
       const dataUrl = canvas.toDataURL('image/jpeg', 0.78);
       const blob = await new Promise<Blob | null>((resolve) => {
         canvas.toBlob((res) => resolve(res), 'image/jpeg', 0.8);
       });
 
       if (blob) {
-        frames.push({
-          id: `upload-kf-${Date.now()}-${i}`,
-          timestampMs: Math.round(seekSec * 1000),
-          label: `Uploaded Frame ${i + 1}`,
-          appContext: file.name,
-          blob,
-          dataUrl,
+        candidates.push({
+          seekSec,
+          diffScore,
+          frame: {
+            id: `upload-kf-${Date.now()}-${i}`,
+            timestampMs: Math.round(seekSec * 1000),
+            label:
+              i === 0
+                ? 'Opening Screen Frame'
+                : diffScore > 0.11
+                ? 'Screen / App Transition'
+                : `Uploaded Frame ${i + 1}`,
+            appContext: file.name,
+            blob,
+            dataUrl,
+          },
         });
       }
     }
 
-    return { keyframes: frames, durationMs };
+    // Keep the sharpest distinct scene transitions up to maxCount, sorted chronologically
+    const selected =
+      candidates.length <= maxCount
+        ? candidates
+        : [
+            candidates[0],
+            ...[...candidates.slice(1)]
+              .sort((a, b) => b.diffScore - a.diffScore)
+              .slice(0, maxCount - 1),
+          ].sort((a, b) => a.seekSec - b.seekSec);
+
+    return {
+      keyframes: selected.map((c, idx) => ({
+        ...c.frame,
+        label:
+          idx === 0
+            ? 'Opening Screen Frame'
+            : c.diffScore > 0.11
+            ? `Scene Transition ${idx + 1}`
+            : `Uploaded Frame ${idx + 1}`,
+      })),
+      durationMs,
+    };
   } catch {
     return { keyframes: [], durationMs: 0 };
   } finally {
@@ -224,8 +310,11 @@ export function CaptureStudio({
     session?.platform ?? 'cross-platform'
   );
   const [activeAppContext, setActiveAppContext] = useState<string>(
-    'Outlook Desktop'
+    DEFAULT_APP_CONTEXT
   );
+  const [customApps, setCustomApps] = useState<string[]>([]);
+  const [showCustomAppInput, setShowCustomAppInput] = useState(false);
+  const [customAppDraft, setCustomAppDraft] = useState('');
   const [manualNote, setManualNote] = useState('');
   const [autoLogSandboxNarration, setAutoLogSandboxNarration] = useState(true);
 
@@ -464,23 +553,52 @@ export function CaptureStudio({
     }
   };
 
+  // Register custom desktop app context inline
+  const handleAddCustomApp = useCallback(() => {
+    const trimmed = customAppDraft.trim();
+    if (!trimmed) return;
+    setCustomApps((prev) => (prev.includes(trimmed) ? prev : [...prev, trimmed]));
+    setActiveAppContext(trimmed);
+    setCustomAppDraft('');
+    setShowCustomAppInput(false);
+    onToast(`Added custom desktop app context: ${trimmed}`);
+  }, [customAppDraft, onToast]);
+
   // Mark Step / App Switch button on Tape Deck
   const handleMarkStep = async () => {
     const ts = recorder.elapsedMs;
-    const label = `${activeAppContext} · Key Step`;
+    const osWin =
+      recorder.activeOsWindow && !recorder.activeOsWindow.isSensitiveWindow
+        ? recorder.activeOsWindow
+        : null;
+    const ctxApp = osWin?.appName || activeAppContext;
+    const label = `${ctxApp} · Key Step`;
     setPendingMarkers((prev) => [
       ...prev,
       {
         id: `mk-${Date.now()}`,
         timestampMs: ts,
         label,
-        appContext: activeAppContext,
+        appContext: ctxApp,
+        windowTitle: osWin?.windowTitle,
+        processName: osWin?.processName,
+        uiControl: osWin?.uiControl,
       },
     ]);
     if (recorder.screenEnabled) {
-      await recorder.captureKeyframeNow(label, activeAppContext);
+      await recorder.captureKeyframeNow(
+        label,
+        ctxApp,
+        osWin
+          ? {
+              windowTitle: osWin.windowTitle,
+              processName: osWin.processName,
+              uiControl: osWin.uiControl,
+            }
+          : undefined
+      );
     }
-    onToast(`Marked step at ${formatShortTs(ts)} (${activeAppContext})`);
+    onToast(`Marked step at ${formatShortTs(ts)} (${ctxApp})`);
   };
 
   // Handle PracticeWorkspace sandbox action click
@@ -497,6 +615,10 @@ export function CaptureStudio({
           timestampMs: ts,
           label: event.actionLabel,
           appContext: event.appName,
+          windowTitle: event.windowTitle,
+          processName: event.processName,
+          uiControl: event.uiControl,
+          hotkey: event.hotkey,
           blob: event.snapshotBlob,
           dataUrl: event.snapshotDataUrl,
         });
@@ -509,6 +631,10 @@ export function CaptureStudio({
           timestampMs: ts,
           label: event.actionLabel,
           appContext: event.appName,
+          windowTitle: event.windowTitle,
+          processName: event.processName,
+          uiControl: event.uiControl,
+          hotkey: event.hotkey,
         },
       ]);
 
@@ -568,14 +694,16 @@ export function CaptureStudio({
         : 'desktop'
     );
     setIsExtractingFrames(true);
-    const { keyframes, durationMs } = await extractKeyframesFromVideoFile(file, 5);
+    const { keyframes, durationMs } = await extractKeyframesFromVideoFile(file, 10);
     setExtractedFrames(keyframes);
     if (durationMs > 0) {
       setPendingDurationMs((prev) => Math.max(prev, durationMs));
     }
     setIsExtractingFrames(false);
     if (keyframes.length > 0) {
-      onToast(`Loaded ${file.name} and extracted ${keyframes.length} keyframes.`);
+      onToast(
+        `Loaded ${file.name} and extracted ${keyframes.length} scene-aware keyframes.`
+      );
     } else {
       onToast(`Loaded ${file.name}. Add voiceover or narration notes, then analyze.`);
     }
@@ -825,6 +953,10 @@ export function CaptureStudio({
           label: mk.label,
           appContext: mk.appContext,
           note: mk.note,
+          windowTitle: mk.windowTitle,
+          processName: mk.processName,
+          uiControl: mk.uiControl,
+          hotkey: mk.hotkey,
         });
       }
 
@@ -1238,6 +1370,32 @@ export function CaptureStudio({
         </span>
       </section>
 
+      {/* Compact Privacy Auto-Pause Banner (Electron OS blocklist watcher) */}
+      {recorder.privacyAutoPausedRule && (
+        <div
+          id="privacy-auto-pause-banner"
+          className="privacy-auto-pause-banner"
+          role="alert"
+        >
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+            <EyeOff size={15} />
+            <strong>Privacy Auto-Pause Active</strong>
+            <span>
+              — Recording paused while focused on sensitive window matching{' '}
+              <code className="mono">{recorder.privacyAutoPausedRule}</code>.
+              It will resume automatically when you switch back.
+            </span>
+          </span>
+          <button
+            type="button"
+            className="btn btn-sm"
+            onClick={() => recorder.resume()}
+          >
+            Resume Now
+          </button>
+        </div>
+      )}
+
       {/* Non-fatal Permission / Recorder Notice */}
       {recorder.error && (
         <div className="capture-notice" role="status">
@@ -1264,20 +1422,100 @@ export function CaptureStudio({
             <div className="capture-stage-card">
               <div className="capture-stage-toolbar">
                 <div className="app-context-strip">
-                  <span className="app-context-label">Active App</span>
-                  {APP_CONTEXT_PRESETS.map((appLabel) => (
-                    <button
-                      key={appLabel}
-                      type="button"
-                      className={`app-context-chip ${
-                        activeAppContext === appLabel ? 'is-active' : ''
-                      }`}
-                      onClick={() => setActiveAppContext(appLabel)}
+                  <span className="app-context-label">Desktop Scope</span>
+                  <button
+                    type="button"
+                    className={`app-context-chip ${
+                      activeAppContext === DEFAULT_APP_CONTEXT ? 'is-active' : ''
+                    }`}
+                    onClick={() => setActiveAppContext(DEFAULT_APP_CONTEXT)}
+                  >
+                    {DEFAULT_APP_CONTEXT}
+                  </button>
+                  {[...COMMON_APP_CONTEXT_PRESETS, ...customApps].map(
+                    (appLabel) => (
+                      <button
+                        key={appLabel}
+                        type="button"
+                        className={`app-context-chip ${
+                          activeAppContext === appLabel ? 'is-active' : ''
+                        }`}
+                        onClick={() => setActiveAppContext(appLabel)}
+                      >
+                        {appLabel}
+                      </button>
+                    )
+                  )}
+
+                  {showCustomAppInput ? (
+                    <form
+                      className="custom-app-inline-form"
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        handleAddCustomApp();
+                      }}
                     >
-                      {appLabel}
+                      <input
+                        id="custom-desktop-app-input"
+                        type="text"
+                        className="input custom-app-inline-input"
+                        placeholder="e.g. LoanDeskPro.exe, AutoCAD, Tally"
+                        value={customAppDraft}
+                        onChange={(e) => setCustomAppDraft(e.target.value)}
+                        autoFocus
+                      />
+                      <button
+                        id="btn-confirm-custom-app"
+                        type="submit"
+                        className="btn btn-sm btn-primary"
+                        disabled={!customAppDraft.trim()}
+                      >
+                        Add
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm"
+                        aria-label="Cancel custom app input"
+                        onClick={() => {
+                          setShowCustomAppInput(false);
+                          setCustomAppDraft('');
+                        }}
+                      >
+                        <X size={13} />
+                      </button>
+                    </form>
+                  ) : (
+                    <button
+                      id="btn-add-custom-desktop-app"
+                      type="button"
+                      className="app-context-chip app-context-add-btn"
+                      onClick={() => setShowCustomAppInput(true)}
+                    >
+                      <Plus size={11} />
+                      <span>Add Custom Desktop App</span>
                     </button>
-                  ))}
+                  )}
                 </div>
+
+                {recorder.activeOsWindow && (
+                  <div
+                    id="live-os-window-readout"
+                    className={`os-active-window-pill mono ${
+                      recorder.activeOsWindow.isSensitiveWindow
+                        ? 'is-sensitive'
+                        : ''
+                    }`}
+                    title="Currently focused OS window reported by Electron Desktop"
+                  >
+                    <Monitor size={12} />
+                    <span>
+                      {recorder.activeOsWindow.appName}
+                      {recorder.activeOsWindow.windowTitle
+                        ? ` — ${recorder.activeOsWindow.windowTitle}`
+                        : ''}
+                    </span>
+                  </div>
+                )}
               </div>
 
               <div className="stage-viewport">
@@ -1294,13 +1532,27 @@ export function CaptureStudio({
                       <span
                         className="deck-rec-led"
                         style={{
-                          background: 'var(--accent-signal)',
-                          animation: 'recPulse 1.1s infinite',
+                          background: recorder.privacyAutoPausedRule
+                            ? 'var(--accent-amber)'
+                            : 'var(--accent-signal)',
+                          animation: recorder.privacyAutoPausedRule
+                            ? 'none'
+                            : 'recPulse 1.1s infinite',
                         }}
                       />
                       <span>
-                        CAPTURING · {activeAppContext} ·{' '}
-                        {recorder.capturedKeyframes.length} frames
+                        {recorder.privacyAutoPausedRule
+                          ? `PRIVACY PAUSED (${recorder.privacyAutoPausedRule})`
+                          : `CAPTURING · ${
+                              recorder.activeOsWindow
+                                ? `${recorder.activeOsWindow.appName}${
+                                    recorder.activeOsWindow.windowTitle
+                                      ? ` — ${recorder.activeOsWindow.windowTitle.slice(0, 36)}`
+                                      : ''
+                                  }`
+                                : activeAppContext
+                            }`}{' '}
+                        · {recorder.capturedKeyframes.length} frames
                       </span>
                     </div>
                   </>
@@ -1310,12 +1562,13 @@ export function CaptureStudio({
                       <Video size={24} strokeWidth={1.7} />
                     </div>
                     <h2 className="viewfinder-title">
-                      Ready for Screen &amp; Voice Capture
+                      Ready for Full-Desktop &amp; Voice Capture
                     </h2>
                     <p className="viewfinder-copy">
-                      Share your entire display, a legacy desktop terminal,
-                      Outlook, Excel, or a mirrored mobile device. Explain each
-                      step and business rule aloud as you go.
+                      Share your entire display across Excel, custom desktop
+                      .exe apps, terminals, PDFs, or browser portals. Scene
+                      changes and app switches capture automatically while you
+                      explain each step aloud.
                     </p>
                     <div className="viewfinder-actions">
                       <button
@@ -1366,37 +1619,40 @@ export function CaptureStudio({
                     </button>
                   </div>
                   <div className="electron-sources-grid">
-                    {desktopSources.map((src) => (
-                      <button
-                        key={src.id}
-                        type="button"
-                        className={`electron-source-card ${
-                          selectedSourceId === src.id ? 'is-selected' : ''
-                        }`}
-                        onClick={() => {
-                          setSelectedSourceId(src.id);
-                          setActiveAppContext(src.name);
-                        }}
-                      >
-                        {src.thumbnail && (
-                          <img
-                            src={src.thumbnail}
-                            alt={src.name}
-                            className="electron-source-thumb"
-                          />
-                        )}
-                        <span
-                          style={{
-                            fontWeight: 600,
-                            overflow: 'hidden',
-                            textOverflow: 'ellipsis',
-                            whiteSpace: 'nowrap',
+                    {desktopSources.map((src) => {
+                      const thumb = src.thumbnailDataUrl ?? src.thumbnail;
+                      return (
+                        <button
+                          key={src.id}
+                          type="button"
+                          className={`electron-source-card ${
+                            selectedSourceId === src.id ? 'is-selected' : ''
+                          }`}
+                          onClick={() => {
+                            setSelectedSourceId(src.id);
+                            setActiveAppContext(src.name);
                           }}
                         >
-                          {src.name}
-                        </span>
-                      </button>
-                    ))}
+                          {thumb && (
+                            <img
+                              src={thumb}
+                              alt={src.name}
+                              className="electron-source-thumb"
+                            />
+                          )}
+                          <span
+                            style={{
+                              fontWeight: 600,
+                              overflow: 'hidden',
+                              textOverflow: 'ellipsis',
+                              whiteSpace: 'nowrap',
+                            }}
+                          >
+                            {src.name}
+                          </span>
+                        </button>
+                      );
+                    })}
                   </div>
                 </div>
               )}
@@ -1574,7 +1830,8 @@ export function CaptureStudio({
                 }}
               >
                 <span>
-                  Click actions across all 4 apps below — every action captures
+                  Click actions across all 5 apps below (including custom desktop{' '}
+                  <span className="mono">LoanDeskPro.exe</span>) — every action captures
                   a real keyframe snapshot &amp; timeline marker.
                 </span>
                 <label

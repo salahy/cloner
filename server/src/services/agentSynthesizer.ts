@@ -33,7 +33,7 @@ function slugify(input: string): string {
       .toLowerCase()
       .replace(/[^a-z0-9]+/g, '-')
       .replace(/^-+|-+$/g, '')
-      .slice(0, 48) || 'cloner-agent'
+      .slice(0, 48) || 'echoform-agent'
   );
 }
 
@@ -233,6 +233,10 @@ function mapStepToCapability(step: ObservedStep, detectedApps: DetectedApp[]): A
   if (step.actionType === 'send_email') return 'email.send';
   if (step.actionType === 'api_call') return 'http.request';
 
+  if (matchedApp?.isCustomApp) {
+    return matchedApp.suggestedCapability;
+  }
+
   if (/\b(outlook|gmail|email|inbox|mail)\b/.test(appLower)) {
     return /\b(send|draft|compose|reply|forward|dispatch|prepare\s+(?:a\s+|an\s+)?(?:formal\s+|dual-control\s+)?(?:escalation\s+)?email)\b/.test(
       titleLower
@@ -249,13 +253,23 @@ function mapStepToCapability(step: ObservedStep, detectedApps: DetectedApp[]): A
   if (/\b(slack|teams|whatsapp|notify|chat)\b/.test(appLower)) {
     return 'notify.user';
   }
-  if (/\b(pdf|vault|sharepoint|drive|folder|file)\b/.test(appLower) || step.actionType === 'upload_download') {
+  if (
+    /\b(pdf|vault|sharepoint|drive|folder|file\s+explorer|windows\s+explorer|finder|acrobat|file)\b/.test(
+      appLower
+    ) ||
+    step.actionType === 'upload_download'
+  ) {
     return 'fs.read_write';
   }
   if (/\b(portal|browser|chrome|edge|web|sanction|compliance|salesforce|crm|jira)\b/.test(appLower)) {
     return 'browser.automate';
   }
-  if (/\b(corebank|terminal|desktop|sap|netsuite|citrix|erp|mainframe)\b/.test(appLower)) {
+  if (
+    /\b(corebank|terminal|desktop|sap|netsuite|citrix|erp|mainframe|powershell|quickbooks|tally|autocad)\b/.test(
+      appLower
+    ) ||
+    /\.exe\b/i.test(appLower)
+  ) {
     return 'desktop.action';
   }
   if (step.actionType === 'decision') return 'llm.reason';
@@ -271,8 +285,19 @@ function buildActionParams(
   inputs: DetectedVariable[],
   session: RecordingSession,
   decisionAnswer: string,
-  outputAnswer: string
+  outputAnswer: string,
+  detectedApps: DetectedApp[] = []
 ): Record<string, unknown> {
+  const matchedApp = detectedApps.find(
+    (a) => a.name.toLowerCase() === step.appName.toLowerCase()
+  );
+  const automationStrategy =
+    matchedApp?.automationStrategy ??
+    (capability === 'spreadsheet.ops'
+      ? 'excel_com_graph'
+      : capability === 'desktop.action'
+        ? 'windows_uia'
+        : undefined);
   const hasVar = (name: string) => inputs.some((i) => i.name === name);
   const refExpr = hasVar('reference_id')
     ? '{{reference_id}}'
@@ -287,7 +312,11 @@ function buildActionParams(
   const counterpartyExpr = hasVar('counterparty_name')
     ? '{{counterparty_name}}'
     : 'Counterparty Record';
-  const fileExpr = hasVar('source_file') ? '{{source_file}}' : 'operations_reconciliation.xlsx';
+  const fileExpr = hasVar('source_workbook')
+    ? '{{source_workbook}}'
+    : hasVar('source_file')
+      ? '{{source_file}}'
+      : 'operations_reconciliation.xlsx';
   const urlExpr = hasVar('portal_url') ? '{{portal_url}}' : 'https://portal.internal.local/cases';
 
   switch (capability) {
@@ -333,6 +362,11 @@ function buildActionParams(
         observedAmount: amountExpr,
         thresholdAmount: thresholdExpr,
         targetColumns: ['ReferenceID', 'LedgerAmount', 'StatementAmount', 'Variance', 'Status'],
+        windowTitle: step.windowTitle,
+        processName: step.processName ?? matchedApp?.executableHint,
+        keyboardShortcut: step.keyboardShortcut,
+        excelContext: step.excelContext,
+        automationStrategy: automationStrategy ?? 'excel_com_graph',
       };
 
     case 'desktop.action':
@@ -340,6 +374,10 @@ function buildActionParams(
         appName: step.appName,
         action: step.actionType,
         targetElement: step.targetElement ?? `${step.appName} Main Window`,
+        windowTitle: step.windowTitle,
+        processName: step.processName ?? matchedApp?.executableHint,
+        keyboardShortcut: step.keyboardShortcut,
+        automationStrategy: automationStrategy ?? 'windows_uia',
         lookupValue: refExpr,
         counterparty: counterpartyExpr,
         notes: step.visualObservation,
@@ -695,7 +733,8 @@ function synthesizeAgentLocally(
       inputs,
       session,
       decisionAnswer,
-      outputAnswer
+      outputAnswer,
+      analysis.detectedApps
     );
 
     const approvalPrompt = requiresHumanApproval

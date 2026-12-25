@@ -4,6 +4,11 @@ import { Router } from 'express';
 import multer from 'multer';
 import { z } from 'zod';
 import type { ClonerDatabase } from '../db/database.js';
+import {
+  forbidAuditorRole,
+  HttpError,
+  resolveVerifiedActor,
+} from '../services/actorContext.js';
 import { analyzeRecordingSession } from '../services/workflowAnalyzer.js';
 import {
   calculateReadinessPercent,
@@ -24,6 +29,16 @@ const answerSchema = z.object({
   answerAudioUrl: z.string().max(500).optional(),
 });
 
+const ALLOWED_AUDIO_EXTENSIONS = new Set([
+  '.webm',
+  '.wav',
+  '.mp3',
+  '.ogg',
+  '.m4a',
+  '.aac',
+  '.mp4',
+]);
+
 export function createInterviewRouter(db: ClonerDatabase): Router {
   const router = Router();
 
@@ -41,11 +56,29 @@ export function createInterviewRouter(db: ClonerDatabase): Router {
   const uploadAudio = multer({
     storage,
     limits: { fileSize: 50 * 1024 * 1024 },
+    fileFilter: (_req, file, cb) => {
+      const ext = path.extname(file.originalname).toLowerCase();
+      if (!ext || !ALLOWED_AUDIO_EXTENSIONS.has(ext)) {
+        cb(
+          new HttpError(
+            400,
+            `Unsupported audio file extension "${ext || '(none)'}". Allowed: ${Array.from(
+              ALLOWED_AUDIO_EXTENSIONS
+            ).join(', ')}`
+          )
+        );
+        return;
+      }
+      cb(null, true);
+    },
   });
 
   // POST /api/sessions/:id/interview/generate
   router.post('/:id/interview/generate', async (req, res, next) => {
     try {
+      const actor = resolveVerifiedActor(req, db);
+      forbidAuditorRole(actor, db, 'generate interview clarification questions');
+
       const sessionId = paramStr(req.params.id);
       const session = db.getSession(sessionId);
       if (!session) {
@@ -100,6 +133,9 @@ export function createInterviewRouter(db: ClonerDatabase): Router {
   // POST /api/sessions/:id/interview/:questionId/answer
   router.post('/:id/interview/:questionId/answer', (req, res, next) => {
     try {
+      const actor = resolveVerifiedActor(req, db);
+      forbidAuditorRole(actor, db, 'submit interview clarification answers');
+
       const sessionId = paramStr(req.params.id);
       const questionId = paramStr(req.params.questionId);
       if (!db.getSession(sessionId)) {
@@ -148,6 +184,15 @@ export function createInterviewRouter(db: ClonerDatabase): Router {
   // POST /api/sessions/:id/interview/:questionId/voice
   router.post(
     '/:id/interview/:questionId/voice',
+    (req, _res, next) => {
+      try {
+        const actor = resolveVerifiedActor(req, db);
+        forbidAuditorRole(actor, db, 'upload interview voice answers');
+        next();
+      } catch (err) {
+        next(err);
+      }
+    },
     uploadAudio.single('audio'),
     async (req, res, next) => {
       try {

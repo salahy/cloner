@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import type { ClonerDatabase } from '../db/database.js';
-import { extractActorContext } from '../services/actorContext.js';
+import { forbidAuditorRole, resolveVerifiedActor } from '../services/actorContext.js';
 import { appendAudit } from '../services/auditService.js';
 import { resetLiveSandbox } from '../services/enterpriseSeed.js';
 
@@ -19,8 +19,9 @@ export function createSandboxSystemsRouter(db: ClonerDatabase): Router {
   // POST /api/sandbox-systems/reset
   router.post('/reset', (req, res, next) => {
     try {
+      const actor = resolveVerifiedActor(req, db);
+      forbidAuditorRole(actor, db, 'reset live sandbox systems');
       const state = resetLiveSandbox(db);
-      const actor = extractActorContext(req);
 
       appendAudit(db, {
         actorId: actor.id,

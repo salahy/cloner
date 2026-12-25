@@ -11,11 +11,33 @@ export interface CapturedTranscriptLine {
   source: 'live_stt' | 'manual';
 }
 
+export interface OsActiveWindowInfo {
+  appName: string;
+  windowTitle: string;
+  processName?: string;
+  uiControl?: string;
+  platform: string;
+  timestamp: number;
+  isSensitiveWindow?: boolean;
+  matchedBlocklistRule?: string | null;
+}
+
+export interface CapturedKeyframeMetadata {
+  windowTitle?: string;
+  processName?: string;
+  uiControl?: string;
+  hotkey?: string;
+}
+
 export interface CapturedKeyframe {
   id: string;
   timestampMs: number;
   label: string;
   appContext?: string;
+  windowTitle?: string;
+  processName?: string;
+  uiControl?: string;
+  hotkey?: string;
   blob: Blob;
   dataUrl: string;
 }
@@ -24,17 +46,22 @@ export interface DesktopCaptureSource {
   id: string;
   name: string;
   thumbnail?: string;
+  thumbnailDataUrl?: string;
   appIcon?: string;
+  appIconDataUrl?: string | null;
   display_id?: string;
+  displayId?: string;
 }
 
 export interface ClonerDesktopBridge {
   isDesktop?: boolean;
+  appMode?: string;
   platform?: string;
   version?: string;
   getDesktopSources?: () => Promise<DesktopCaptureSource[]>;
   listCaptureSources?: () => Promise<DesktopCaptureSource[]>;
   getSources?: () => Promise<DesktopCaptureSource[]>;
+  getActiveWindow?: () => Promise<OsActiveWindowInfo | null>;
 }
 
 export interface StartDesktopCaptureOptions {
@@ -70,6 +97,8 @@ export interface UseScreenVoiceRecorderResult {
   screenStream: MediaStream | null;
   micEnabled: boolean;
   screenEnabled: boolean;
+  activeOsWindow: OsActiveWindowInfo | null;
+  privacyAutoPausedRule: string | null;
   error: string | null;
   startDesktopCapture: (options?: StartDesktopCaptureOptions) => Promise<boolean>;
   startVoiceOnlyCapture: (options?: StartVoiceOnlyOptions) => Promise<boolean>;
@@ -78,12 +107,17 @@ export interface UseScreenVoiceRecorderResult {
   stop: () => Promise<StopCaptureResult>;
   captureKeyframeNow: (
     label?: string,
-    appContext?: string
+    appContext?: string,
+    meta?: CapturedKeyframeMetadata
   ) => Promise<CapturedKeyframe | null>;
   addExternalKeyframe: (frame: {
     timestampMs?: number;
     label: string;
     appContext?: string;
+    windowTitle?: string;
+    processName?: string;
+    uiControl?: string;
+    hotkey?: string;
     blob: Blob;
     dataUrl: string;
   }) => CapturedKeyframe;
@@ -146,8 +180,11 @@ function getSpeechRecognitionCtor(): SpeechRecognitionConstructor | null {
 
 export function getClonerDesktopBridge(): ClonerDesktopBridge | null {
   if (typeof window === 'undefined') return null;
-  const win = window as unknown as { clonerDesktop?: ClonerDesktopBridge };
-  return win.clonerDesktop ?? null;
+  const win = window as unknown as {
+    echoformDesktop?: ClonerDesktopBridge;
+    clonerDesktop?: ClonerDesktopBridge;
+  };
+  return win.echoformDesktop ?? win.clonerDesktop ?? null;
 }
 
 function pickSupportedMime(candidates: string[]): string {
@@ -223,6 +260,12 @@ export function useScreenVoiceRecorder(): UseScreenVoiceRecorderResult {
   const [screenStream, setScreenStream] = useState<MediaStream | null>(null);
   const [micEnabled, setMicEnabled] = useState(false);
   const [screenEnabled, setScreenEnabled] = useState(false);
+  const [activeOsWindow, setActiveOsWindow] = useState<OsActiveWindowInfo | null>(
+    null
+  );
+  const [privacyAutoPausedRule, setPrivacyAutoPausedRule] = useState<string | null>(
+    null
+  );
   const [error, setError] = useState<string | null>(null);
 
   const stateRef = useRef<RecorderState>('idle');
@@ -237,10 +280,22 @@ export function useScreenVoiceRecorder(): UseScreenVoiceRecorderResult {
 
   const hiddenVideoRef = useRef<HTMLVideoElement | null>(null);
   const hiddenCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const sceneCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const prevLumaGridRef = useRef<Float32Array | null>(null);
+  const sceneDetectTimerRef = useRef<number | null>(null);
+  const lastKeyframeAtRef = useRef<number>(0);
+
+  const windowPollTimerRef = useRef<number | null>(null);
+  const windowPollInFlightRef = useRef<boolean>(false);
+  const lastWindowKeyRef = useRef<string>('');
+  const activeOsWindowRef = useRef<OsActiveWindowInfo | null>(null);
+  const privacyAutoPausedRef = useRef<boolean>(false);
+  const activeLanguageRef = useRef<string>('en-US');
+
   const keyframeTimerRef = useRef<number | null>(null);
   const initialFrameTimeoutRef = useRef<number | null>(null);
   const keyframeIntervalMsRef = useRef<number>(5000);
-  const activeAppContextRef = useRef<string>('Desktop Workspace');
+  const activeAppContextRef = useRef<string>('Full Desktop (All Apps)');
 
   const audioCtxRef = useRef<AudioContext | null>(null);
   const analyserRef = useRef<AnalyserNode | null>(null);
@@ -434,12 +489,31 @@ export function useScreenVoiceRecorder(): UseScreenVoiceRecorderResult {
       window.clearTimeout(initialFrameTimeoutRef.current);
       initialFrameTimeoutRef.current = null;
     }
+    if (sceneDetectTimerRef.current !== null) {
+      window.clearInterval(sceneDetectTimerRef.current);
+      sceneDetectTimerRef.current = null;
+    }
+    prevLumaGridRef.current = null;
+  }, []);
+
+  const clearOsWindowWatcher = useCallback(() => {
+    if (windowPollTimerRef.current !== null) {
+      window.clearInterval(windowPollTimerRef.current);
+      windowPollTimerRef.current = null;
+    }
+    windowPollInFlightRef.current = false;
+    lastWindowKeyRef.current = '';
+    activeOsWindowRef.current = null;
+    privacyAutoPausedRef.current = false;
+    setActiveOsWindow(null);
+    setPrivacyAutoPausedRule(null);
   }, []);
 
   const captureKeyframeNow = useCallback(
     async (
       label?: string,
-      appContext?: string
+      appContext?: string,
+      meta?: CapturedKeyframeMetadata
     ): Promise<CapturedKeyframe | null> => {
       if (appContext) {
         activeAppContextRef.current = appContext;
@@ -474,13 +548,22 @@ export function useScreenVoiceRecorder(): UseScreenVoiceRecorderResult {
       });
       if (!blob) return null;
 
+      lastKeyframeAtRef.current = Date.now();
       const timestampMs = getCurrentElapsedMs();
       const ctxLabel = appContext || activeAppContextRef.current;
+      const safeOsWin =
+        activeOsWindowRef.current && !activeOsWindowRef.current.isSensitiveWindow
+          ? activeOsWindowRef.current
+          : null;
       const frame: CapturedKeyframe = {
         id: makeLocalId('kf'),
         timestampMs,
         label: label || `${ctxLabel} · Frame`,
         appContext: ctxLabel,
+        windowTitle: meta?.windowTitle ?? safeOsWin?.windowTitle,
+        processName: meta?.processName ?? safeOsWin?.processName,
+        uiControl: meta?.uiControl ?? safeOsWin?.uiControl,
+        hotkey: meta?.hotkey,
         blob,
         dataUrl,
       };
@@ -496,14 +579,23 @@ export function useScreenVoiceRecorder(): UseScreenVoiceRecorderResult {
       timestampMs?: number;
       label: string;
       appContext?: string;
+      windowTitle?: string;
+      processName?: string;
+      uiControl?: string;
+      hotkey?: string;
       blob: Blob;
       dataUrl: string;
     }): CapturedKeyframe => {
+      lastKeyframeAtRef.current = Date.now();
       const created: CapturedKeyframe = {
         id: makeLocalId('kf'),
         timestampMs: frame.timestampMs ?? getCurrentElapsedMs(),
         label: frame.label,
         appContext: frame.appContext,
+        windowTitle: frame.windowTitle,
+        processName: frame.processName,
+        uiControl: frame.uiControl,
+        hotkey: frame.hotkey,
         blob: frame.blob,
         dataUrl: frame.dataUrl,
       };
@@ -518,6 +610,7 @@ export function useScreenVoiceRecorder(): UseScreenVoiceRecorderResult {
       clearKeyframeTimers();
       const intervalMs = Math.max(2000, Math.round(intervalSec * 1000));
       keyframeIntervalMsRef.current = intervalMs;
+      lastKeyframeAtRef.current = 0;
 
       initialFrameTimeoutRef.current = window.setTimeout(() => {
         if (stateRef.current === 'recording') {
@@ -533,6 +626,78 @@ export function useScreenVoiceRecorder(): UseScreenVoiceRecorderResult {
           );
         }
       }, intervalMs);
+
+      // Visual Scene-Change Auto-Keyframe Detector (64x36 grayscale luma diff every 900ms)
+      const gridW = 64;
+      const gridH = 36;
+      const diffThreshold = 0.11;
+      const minElapsedMs = 1800;
+
+      sceneDetectTimerRef.current = window.setInterval(() => {
+        if (stateRef.current !== 'recording') return;
+        const video = hiddenVideoRef.current;
+        if (!video || video.videoWidth === 0 || video.videoHeight === 0) return;
+
+        let sCanvas = sceneCanvasRef.current;
+        if (!sCanvas) {
+          sCanvas = document.createElement('canvas');
+          sCanvas.width = gridW;
+          sCanvas.height = gridH;
+          sceneCanvasRef.current = sCanvas;
+        }
+        const sCtx = sCanvas.getContext('2d', { willReadFrequently: true });
+        if (!sCtx) return;
+
+        try {
+          sCtx.drawImage(video, 0, 0, gridW, gridH);
+          const pixels = sCtx.getImageData(0, 0, gridW, gridH).data;
+          const totalPixels = gridW * gridH;
+          const currGrid = new Float32Array(totalPixels);
+          for (let i = 0; i < totalPixels; i += 1) {
+            const p = i * 4;
+            currGrid[i] =
+              (0.299 * (pixels[p] ?? 0) +
+                0.587 * (pixels[p + 1] ?? 0) +
+                0.114 * (pixels[p + 2] ?? 0)) /
+              255;
+          }
+
+          const prevGrid = prevLumaGridRef.current;
+          prevLumaGridRef.current = currGrid;
+
+          if (!prevGrid || prevGrid.length !== currGrid.length) return;
+
+          let diffSum = 0;
+          for (let i = 0; i < totalPixels; i += 1) {
+            diffSum += Math.abs(currGrid[i] - prevGrid[i]);
+          }
+          const meanDiff = diffSum / totalPixels;
+
+          if (
+            meanDiff > diffThreshold &&
+            Date.now() - lastKeyframeAtRef.current >= minElapsedMs
+          ) {
+            const osWin =
+              activeOsWindowRef.current &&
+              !activeOsWindowRef.current.isSensitiveWindow
+                ? activeOsWindowRef.current
+                : null;
+            void captureKeyframeNow(
+              'Screen / Window Transition',
+              osWin?.appName || activeAppContextRef.current,
+              osWin
+                ? {
+                    windowTitle: osWin.windowTitle,
+                    processName: osWin.processName,
+                    uiControl: osWin.uiControl,
+                  }
+                : undefined
+            );
+          }
+        } catch {
+          // Ignore transient tainted/unready frame reads
+        }
+      }, 900);
     },
     [captureKeyframeNow, clearKeyframeTimers]
   );
@@ -563,6 +728,130 @@ export function useScreenVoiceRecorder(): UseScreenVoiceRecorderResult {
     }
   }, []);
 
+  const pauseInternal = useCallback(() => {
+    if (stateRef.current !== 'recording') return;
+    stopClock();
+    stateRef.current = 'paused';
+    setState('paused');
+
+    if (screenRecorderRef.current?.state === 'recording') {
+      try {
+        screenRecorderRef.current.pause();
+      } catch {
+        // Ignore unsupported pause
+      }
+    }
+    if (voiceRecorderRef.current?.state === 'recording') {
+      try {
+        voiceRecorderRef.current.pause();
+      } catch {
+        // Ignore unsupported pause
+      }
+    }
+    stopSpeechRecognition();
+  }, [stopClock, stopSpeechRecognition]);
+
+  const resumeInternal = useCallback(() => {
+    if (stateRef.current !== 'paused') return;
+    stateRef.current = 'recording';
+    setState('recording');
+    startClock();
+
+    if (screenRecorderRef.current?.state === 'paused') {
+      try {
+        screenRecorderRef.current.resume();
+      } catch {
+        // Ignore
+      }
+    }
+    if (voiceRecorderRef.current?.state === 'paused') {
+      try {
+        voiceRecorderRef.current.resume();
+      } catch {
+        // Ignore
+      }
+    }
+    if (micStreamRef.current) {
+      startSpeechRecognition(activeLanguageRef.current);
+    }
+  }, [startClock, startSpeechRecognition]);
+
+  const startOsWindowWatcher = useCallback(() => {
+    clearOsWindowWatcher();
+    const bridge = getClonerDesktopBridge();
+    if (!bridge?.getActiveWindow) return;
+
+    const poll = async () => {
+      if (windowPollInFlightRef.current) return;
+      if (stateRef.current !== 'recording' && !privacyAutoPausedRef.current) {
+        return;
+      }
+      windowPollInFlightRef.current = true;
+      try {
+        const info = await bridge.getActiveWindow?.();
+        if (!info) return;
+        if (stateRef.current === 'idle' || stateRef.current === 'stopping') {
+          return;
+        }
+
+        activeOsWindowRef.current = info;
+        setActiveOsWindow(info);
+
+        if (info.isSensitiveWindow === true) {
+          const matchedRule = info.matchedBlocklistRule ?? info.appName;
+          if (stateRef.current === 'recording') {
+            privacyAutoPausedRef.current = true;
+            setPrivacyAutoPausedRule(matchedRule);
+            pauseInternal();
+          } else if (privacyAutoPausedRef.current) {
+            setPrivacyAutoPausedRule(matchedRule);
+          }
+          return;
+        }
+
+        // Left sensitive window: auto-resume if recording was privacy-paused
+        if (privacyAutoPausedRef.current && stateRef.current === 'paused') {
+          privacyAutoPausedRef.current = false;
+          setPrivacyAutoPausedRule(null);
+          resumeInternal();
+        }
+
+        if (stateRef.current !== 'recording') return;
+
+        const winKey = `${info.appName}|||${info.windowTitle}`;
+        if (winKey && winKey !== lastWindowKeyRef.current) {
+          const hadPrevious = Boolean(lastWindowKeyRef.current);
+          lastWindowKeyRef.current = winKey;
+          if (info.appName) {
+            activeAppContextRef.current = info.appName;
+          }
+          if (hadPrevious) {
+            void captureKeyframeNow(
+              info.windowTitle
+                ? `${info.appName} — ${info.windowTitle.slice(0, 48)}`
+                : `Switched to ${info.appName}`,
+              info.appName,
+              {
+                windowTitle: info.windowTitle,
+                processName: info.processName,
+                uiControl: info.uiControl,
+              }
+            );
+          }
+        }
+      } catch {
+        // Ignore transient OS focus query errors
+      } finally {
+        windowPollInFlightRef.current = false;
+      }
+    };
+
+    void poll();
+    windowPollTimerRef.current = window.setInterval(() => {
+      void poll();
+    }, 1500);
+  }, [captureKeyframeNow, clearOsWindowWatcher, pauseInternal, resumeInternal]);
+
   const releaseAllStreams = useCallback(() => {
     if (screenStreamRef.current) {
       screenStreamRef.current.getTracks().forEach((track) => track.stop());
@@ -577,6 +866,9 @@ export function useScreenVoiceRecorder(): UseScreenVoiceRecorderResult {
       hiddenVideoRef.current.srcObject = null;
       hiddenVideoRef.current = null;
     }
+    hiddenCanvasRef.current = null;
+    sceneCanvasRef.current = null;
+    prevLumaGridRef.current = null;
     setScreenStream(null);
     setScreenEnabled(false);
     setMicEnabled(false);
@@ -586,6 +878,7 @@ export function useScreenVoiceRecorder(): UseScreenVoiceRecorderResult {
     return () => {
       stateRef.current = 'idle';
       clearKeyframeTimers();
+      clearOsWindowWatcher();
       stopClock();
       stopSpeechRecognition();
       stopWaveformLoop();
@@ -613,6 +906,7 @@ export function useScreenVoiceRecorder(): UseScreenVoiceRecorderResult {
     };
   }, [
     clearKeyframeTimers,
+    clearOsWindowWatcher,
     releaseAllStreams,
     stopClock,
     stopSpeechRecognition,
@@ -632,8 +926,9 @@ export function useScreenVoiceRecorder(): UseScreenVoiceRecorderResult {
       const includeMic = options?.includeMic ?? true;
       const keyframeIntervalSec = options?.keyframeIntervalSec ?? 5;
       const language = options?.language ?? 'en-US';
+      activeLanguageRef.current = language;
       activeAppContextRef.current =
-        options?.initialAppContext || 'Desktop Workspace';
+        options?.initialAppContext || 'Full Desktop (All Apps)';
 
       if (typeof navigator === 'undefined' || !navigator.mediaDevices) {
         setError(
@@ -661,8 +956,9 @@ export function useScreenVoiceRecorder(): UseScreenVoiceRecorderResult {
         } else if (navigator.mediaDevices.getDisplayMedia) {
           displayStream = await navigator.mediaDevices.getDisplayMedia({
             video: {
-              frameRate: { ideal: 15, max: 30 },
-            },
+              frameRate: 15,
+              displaySurface: 'monitor',
+            } as MediaTrackConstraints,
             audio: true,
           });
         } else {
@@ -778,6 +1074,7 @@ export function useScreenVoiceRecorder(): UseScreenVoiceRecorderResult {
       setState('recording');
       startClock();
       startKeyframeExtractionLoop(keyframeIntervalSec);
+      startOsWindowWatcher();
       startWaveformLoop(micStream ?? displayStream);
       if (micStream) {
         startSpeechRecognition(language);
@@ -789,6 +1086,7 @@ export function useScreenVoiceRecorder(): UseScreenVoiceRecorderResult {
       clearKeyframeTimers,
       startClock,
       startKeyframeExtractionLoop,
+      startOsWindowWatcher,
       startSpeechRecognition,
       startWaveformLoop,
     ]
@@ -804,6 +1102,7 @@ export function useScreenVoiceRecorder(): UseScreenVoiceRecorderResult {
       setElapsedMs(0);
 
       const language = options?.language ?? 'en-US';
+      activeLanguageRef.current = language;
       const allowSilentFallback = options?.allowSilentFallback ?? false;
 
       let micStream: MediaStream | null = null;
@@ -876,52 +1175,16 @@ export function useScreenVoiceRecorder(): UseScreenVoiceRecorderResult {
   );
 
   const pause = useCallback(() => {
-    if (stateRef.current !== 'recording') return;
-    stopClock();
-    stateRef.current = 'paused';
-    setState('paused');
-
-    if (screenRecorderRef.current?.state === 'recording') {
-      try {
-        screenRecorderRef.current.pause();
-      } catch {
-        // Ignore unsupported pause
-      }
-    }
-    if (voiceRecorderRef.current?.state === 'recording') {
-      try {
-        voiceRecorderRef.current.pause();
-      } catch {
-        // Ignore unsupported pause
-      }
-    }
-    stopSpeechRecognition();
-  }, [stopClock, stopSpeechRecognition]);
+    privacyAutoPausedRef.current = false;
+    setPrivacyAutoPausedRule(null);
+    pauseInternal();
+  }, [pauseInternal]);
 
   const resume = useCallback(() => {
-    if (stateRef.current !== 'paused') return;
-    stateRef.current = 'recording';
-    setState('recording');
-    startClock();
-
-    if (screenRecorderRef.current?.state === 'paused') {
-      try {
-        screenRecorderRef.current.resume();
-      } catch {
-        // Ignore
-      }
-    }
-    if (voiceRecorderRef.current?.state === 'paused') {
-      try {
-        voiceRecorderRef.current.resume();
-      } catch {
-        // Ignore
-      }
-    }
-    if (micStreamRef.current) {
-      startSpeechRecognition();
-    }
-  }, [startClock, startSpeechRecognition]);
+    privacyAutoPausedRef.current = false;
+    setPrivacyAutoPausedRule(null);
+    resumeInternal();
+  }, [resumeInternal]);
 
   const stop = useCallback(async (): Promise<StopCaptureResult> => {
     if (stateRef.current === 'idle' || stateRef.current === 'stopping') {
@@ -942,6 +1205,7 @@ export function useScreenVoiceRecorder(): UseScreenVoiceRecorderResult {
     setState('stopping');
 
     clearKeyframeTimers();
+    clearOsWindowWatcher();
     stopSpeechRecognition();
     stopWaveformLoop();
 
@@ -977,6 +1241,7 @@ export function useScreenVoiceRecorder(): UseScreenVoiceRecorderResult {
     };
   }, [
     clearKeyframeTimers,
+    clearOsWindowWatcher,
     getCurrentElapsedMs,
     releaseAllStreams,
     stopClock,
@@ -988,10 +1253,13 @@ export function useScreenVoiceRecorder(): UseScreenVoiceRecorderResult {
     screenChunksRef.current = [];
     voiceChunksRef.current = [];
     accumulatedMsRef.current = 0;
+    lastKeyframeAtRef.current = 0;
+    prevLumaGridRef.current = null;
     setElapsedMs(0);
     setLiveTranscript([]);
     setInterimTranscript('');
     setCapturedKeyframes([]);
+    setPrivacyAutoPausedRule(null);
     setError(null);
   }, []);
 
@@ -1009,6 +1277,8 @@ export function useScreenVoiceRecorder(): UseScreenVoiceRecorderResult {
     screenStream,
     micEnabled,
     screenEnabled,
+    activeOsWindow,
+    privacyAutoPausedRule,
     error,
     startDesktopCapture,
     startVoiceOnlyCapture,

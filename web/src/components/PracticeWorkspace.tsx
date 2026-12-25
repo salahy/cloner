@@ -1,9 +1,12 @@
 import { useCallback, useState } from 'react';
 import {
   AlertTriangle,
+  AppWindow,
+  Calculator,
   Check,
   CheckCircle2,
   ClipboardCopy,
+  ClipboardPaste,
   FileSpreadsheet,
   Globe,
   Mail,
@@ -13,7 +16,12 @@ import {
   Terminal,
 } from 'lucide-react';
 
-export type OpsAppId = 'outlook' | 'corebank' | 'excel' | 'compliance';
+export type OpsAppId =
+  | 'outlook'
+  | 'corebank'
+  | 'excel'
+  | 'loandesk'
+  | 'compliance';
 
 export interface PracticeActionEvent {
   actionLabel: string;
@@ -21,6 +29,10 @@ export interface PracticeActionEvent {
   narrationSuggestion: string;
   snapshotDataUrl: string;
   snapshotBlob: Blob | null;
+  windowTitle?: string;
+  processName?: string;
+  uiControl?: string;
+  hotkey?: string;
 }
 
 export interface PracticeWorkspaceProps {
@@ -35,6 +47,9 @@ interface SnapshotState {
   copiedRef: boolean;
   holdPlaced: boolean;
   varianceLogged: boolean;
+  dscrCopied: boolean;
+  covenantPasted: boolean;
+  covenantStaged: boolean;
   complianceCaseId: string | null;
   escalationSent: boolean;
 }
@@ -89,6 +104,12 @@ const APP_DOCK: Array<{
     icon: FileSpreadsheet,
   },
   {
+    id: 'loandesk',
+    name: 'LoanDeskPro.exe',
+    platform: 'Custom .exe',
+    icon: AppWindow,
+  },
+  {
     id: 'compliance',
     name: 'Compliance Portal',
     platform: 'Web App',
@@ -135,49 +156,49 @@ function renderAppSnapshotCanvas(
 
   ctx.fillStyle = '#B6B3A8';
   ctx.font = '500 12px monospace';
-  ctx.fillText('CLONER OPS SANDBOX', 790, 27);
+  ctx.fillText('ECHOFORM DESKTOP CAPTURE', 752, 27);
 
   // Sub-header strip
   ctx.fillStyle = '#ECEAE3';
   ctx.fillRect(0, 44, 960, 38);
   ctx.fillStyle = '#4C4B46';
-  ctx.font = '600 12px sans-serif';
+  ctx.font = '600 11.5px sans-serif';
   ctx.fillText(
-    'Outlook Desktop   |   CoreBank Ledger   |   Excel Reconciliation   |   Compliance Portal',
+    'Outlook Desktop   |   CoreBank Ledger   |   Pricing_Model_Q4.xlsm (Excel)   |   LoanDeskPro.exe   |   Compliance Portal',
     24,
-    68
+    67
   );
 
-  // Main surface card
+  // Main surface card (leave room for action stamp + Windows taskbar)
   ctx.fillStyle = '#FFFFFF';
   ctx.strokeStyle = '#D9D6CC';
   ctx.lineWidth = 1.5;
-  ctx.fillRect(28, 102, 904, 348);
-  ctx.strokeRect(28, 102, 904, 348);
+  ctx.fillRect(28, 98, 904, 336);
+  ctx.strokeRect(28, 98, 904, 336);
 
   if (snap.appId === 'outlook') {
     // Split inbox sidebar
     ctx.fillStyle = '#FAF9F6';
-    ctx.fillRect(29, 103, 250, 346);
+    ctx.fillRect(29, 99, 250, 334);
     ctx.strokeStyle = '#E6E4DC';
     ctx.beginPath();
-    ctx.moveTo(279, 103);
-    ctx.lineTo(279, 449);
+    ctx.moveTo(279, 99);
+    ctx.lineTo(279, 433);
     ctx.stroke();
 
     ctx.fillStyle = '#2C4A6E';
-    ctx.fillRect(29, 103, 4, 82);
+    ctx.fillRect(29, 99, 4, 82);
     ctx.fillStyle = '#171715';
     ctx.font = '700 13px sans-serif';
-    ctx.fillText('Treasury Wire Desk', 45, 130);
+    ctx.fillText('Treasury Wire Desk', 45, 128);
     ctx.font = '500 12px sans-serif';
     ctx.fillStyle = '#4C4B46';
-    ctx.fillText('URGENT: Wire Batch #WB-4092', 45, 152);
-    ctx.fillText('Discrepancy (-$42,500.00)', 45, 170);
+    ctx.fillText('URGENT: Wire Batch #WB-4092', 45, 150);
+    ctx.fillText('Discrepancy (-$42,500.00)', 45, 168);
 
     ctx.fillStyle = '#78766E';
-    ctx.fillText('SWIFT Gateway · #WB-4091', 45, 218);
-    ctx.fillText('Nostro EOD Summary', 45, 258);
+    ctx.fillText('SWIFT Gateway · #WB-4091', 45, 214);
+    ctx.fillText('Nostro EOD Summary', 45, 254);
 
     // Reading pane
     ctx.fillStyle = '#171715';
@@ -185,58 +206,58 @@ function renderAppSnapshotCanvas(
     ctx.fillText(
       'URGENT: Wire Batch #WB-4092 — Meridian Capital ($42,500)',
       305,
-      142
+      140
     );
     ctx.fillStyle = '#78766E';
     ctx.font = '500 12px monospace';
     ctx.fillText(
       'From: wire-alerts@meridian-ops.bank  |  Account: ACC-884120',
       305,
-      166
+      164
     );
 
     ctx.fillStyle = '#4C4B46';
     ctx.font = '400 14px sans-serif';
-    ctx.fillText('Expected Instruction:   $425,000.00', 305, 212);
-    ctx.fillText('Settled Credit:         $382,500.00', 305, 238);
+    ctx.fillText('Expected Instruction:   $425,000.00', 305, 210);
+    ctx.fillText('Settled Credit:         $382,500.00', 305, 236);
     ctx.fillStyle = '#D9381E';
     ctx.font = '700 14px sans-serif';
-    ctx.fillText('Net Variance:           -$42,500.00  (Tier-2 Maker-Checker)', 305, 266);
+    ctx.fillText('Net Variance:           -$42,500.00  (Tier-2 Maker-Checker)', 305, 264);
 
     if (snap.copiedRef) {
       ctx.fillStyle = '#E6F4EE';
-      ctx.fillRect(305, 300, 320, 34);
+      ctx.fillRect(305, 296, 320, 34);
       ctx.fillStyle = '#1D6F52';
       ctx.font = '600 13px monospace';
-      ctx.fillText('CLIPBOARD: WB-4092 / ACC-884120', 318, 322);
+      ctx.fillText('CLIPBOARD: WB-4092 / ACC-884120', 318, 318);
     }
     if (snap.escalationSent) {
       ctx.fillStyle = '#E6F4EE';
-      ctx.fillRect(305, 348, 430, 36);
+      ctx.fillRect(305, 344, 430, 36);
       ctx.fillStyle = '#1D6F52';
       ctx.font = '700 13px sans-serif';
-      ctx.fillText('SENT: Escalation reply dispatched to Treasury Supervisor', 318, 371);
+      ctx.fillText('SENT: Escalation reply dispatched to Treasury Supervisor', 318, 367);
     }
   } else if (snap.appId === 'corebank') {
     ctx.fillStyle = '#171715';
     ctx.font = '700 17px monospace';
-    ctx.fillText('COREBANK DESKTOP TERMINAL // WIRE LEDGER LOOKUP', 52, 142);
+    ctx.fillText('COREBANK DESKTOP TERMINAL // WIRE LEDGER LOOKUP', 52, 138);
 
     ctx.fillStyle = '#FAF9F6';
-    ctx.fillRect(52, 162, 856, 38);
+    ctx.fillRect(52, 158, 856, 38);
     ctx.strokeStyle = '#D9D6CC';
-    ctx.strokeRect(52, 162, 856, 38);
+    ctx.strokeRect(52, 158, 856, 38);
     ctx.fillStyle = '#171715';
     ctx.font = '600 13px monospace';
-    ctx.fillText('QUERY: WB-4092  |  ACCOUNT: ACC-884120 (Meridian Capital LLC)', 68, 186);
+    ctx.fillText('QUERY: WB-4092  |  ACCOUNT: ACC-884120 (Meridian Capital LLC)', 68, 182);
 
     // Table rows
     ctx.fillStyle = '#78766E';
     ctx.font = '600 12px monospace';
-    ctx.fillText('WIRE REF      CLIENT                EXPECTED       SETTLED        STATUS', 62, 232);
+    ctx.fillText('WIRE REF      CLIENT                EXPECTED       SETTLED        STATUS', 62, 228);
 
     ctx.fillStyle = snap.holdPlaced ? '#E6F4EE' : '#FDF3E4';
-    ctx.fillRect(52, 246, 856, 48);
+    ctx.fillRect(52, 242, 856, 48);
     ctx.fillStyle = '#171715';
     ctx.font = '600 14px monospace';
     ctx.fillText(
@@ -244,97 +265,213 @@ function renderAppSnapshotCanvas(
         snap.holdPlaced ? 'HOLD_PLACED' : 'PENDING_HOLD'
       }`,
       62,
-      276
+      272
     );
 
     ctx.fillStyle = '#4C4B46';
     ctx.font = '500 13px monospace';
-    ctx.fillText('WB-4091       Apex Logistics        $94,200.00     $94,200.00     SETTLED', 62, 326);
-    ctx.fillText('WB-4090       Northstar Imports     $128,400.00    $128,400.00    SETTLED', 62, 362);
+    ctx.fillText('WB-4091       Apex Logistics        $94,200.00     $94,200.00     SETTLED', 62, 322);
+    ctx.fillText('WB-4090       Northstar Imports     $128,400.00    $128,400.00    SETTLED', 62, 358);
   } else if (snap.appId === 'excel') {
     ctx.fillStyle = '#FAF9F6';
-    ctx.fillRect(29, 103, 902, 36);
+    ctx.fillRect(29, 99, 902, 38);
     ctx.fillStyle = '#1D6F52';
-    ctx.font = '700 13px monospace';
-    ctx.fillText('fx  E4 = C4 - D4   //  Daily_Wire_Recon_Dec2026.xlsx', 48, 126);
+    ctx.font = '700 12.5px monospace';
+    ctx.fillText(
+      'fx  =XLOOKUP(B4,Rates!A:A,Rates!D:D)   //  Pricing_Model_Q4.xlsm',
+      48,
+      123
+    );
 
     ctx.fillStyle = '#78766E';
-    ctx.font = '600 12px monospace';
-    ctx.fillText('ROW  BATCH     COUNTERPARTY        EXPECTED      SETTLED       VARIANCE     FLAG', 48, 174);
+    ctx.font = '600 11.5px monospace';
+    ctx.fillText(
+      'ROW  BATCH     COUNTERPARTY        DSCR     SPREAD     VARIANCE     FLAG',
+      48,
+      168
+    );
 
     const rows = [
-      ['2', 'WB-4090', 'Northstar Imports', '$128,400', '$128,400', '$0.00', 'MATCHED', false],
-      ['3', 'WB-4091', 'Apex Logistics', '$94,200', '$94,200', '$0.00', 'MATCHED', false],
+      ['2', 'WB-4090', 'Northstar Imports', '1.62x', '+185 bps', '$0.00', 'MATCHED', false],
+      ['3', 'WB-4091', 'Apex Logistics', '1.48x', '+210 bps', '$0.00', 'MATCHED', false],
       [
         '4',
         'WB-4092',
         'Meridian Capital',
-        '$425,000',
-        '$382,500',
+        '1.34x',
+        '+265 bps',
         '-$42,500',
         snap.varianceLogged ? 'LOGGED_AUDIT' : 'DISCREPANCY',
         true,
       ],
-      ['5', 'WB-4093', 'Harborview Trust', '$61,800', '$61,800', '$0.00', 'MATCHED', false],
+      ['5', 'WB-4093', 'Harborview Trust', '1.71x', '+160 bps', '$0.00', 'MATCHED', false],
     ] as const;
 
     rows.forEach((row, idx) => {
-      const y = 212 + idx * 46;
+      const y = 206 + idx * 44;
       if (row[7]) {
         ctx.fillStyle = snap.varianceLogged ? '#E6F4EE' : '#FCEBE8';
-        ctx.fillRect(42, y - 24, 876, 38);
+        ctx.fillRect(42, y - 24, 876, 36);
       }
       ctx.fillStyle = row[7] ? (snap.varianceLogged ? '#1D6F52' : '#D9381E') : '#171715';
-      ctx.font = row[7] ? '700 13px monospace' : '500 13px monospace';
+      ctx.font = row[7] ? '700 12.5px monospace' : '500 12.5px monospace';
       ctx.fillText(
-        `${row[0]}    ${row[1]}   ${row[2].padEnd(19)} ${row[3].padEnd(13)} ${row[4].padEnd(
-          13
-        )} ${row[5].padEnd(12)} ${row[6]}`,
+        `${row[0]}    ${row[1]}   ${row[2].padEnd(19)} ${row[3].padEnd(8)} ${row[4].padEnd(10)} ${row[5].padEnd(12)} ${row[6]}`,
         48,
         y
       );
     });
+
+    if (snap.dscrCopied) {
+      ctx.fillStyle = '#EAF0F7';
+      ctx.fillRect(48, 376, 470, 34);
+      ctx.fillStyle = '#2C4A6E';
+      ctx.font = '700 12px monospace';
+      ctx.fillText('CTRL+C COPIED: DSCR=1.34x | SPREAD=+265bps | FAC-7741', 62, 397);
+    }
+  } else if (snap.appId === 'loandesk') {
+    // Classic WinForms custom .exe chrome inside desktop viewport
+    ctx.fillStyle = '#2C4A6E';
+    ctx.fillRect(29, 99, 902, 32);
+    ctx.fillStyle = '#FFFFFF';
+    ctx.font = '700 12.5px monospace';
+    ctx.fillText('LoanDeskPro.exe v4.2 — Facility Underwriting #FAC-7741', 46, 119);
+    ctx.fillStyle = '#DCE6F2';
+    ctx.fillText('_   □   ×', 856, 119);
+
+    ctx.fillStyle = '#ECEAE3';
+    ctx.fillRect(29, 131, 902, 26);
+    ctx.fillStyle = '#4C4B46';
+    ctx.font = '500 11.5px sans-serif';
+    ctx.fillText('File   Facility   Covenants   Pricing   Underwrite   Export   Help', 46, 148);
+
+    // WinForms grouped panels
+    ctx.fillStyle = '#FAF9F6';
+    ctx.fillRect(52, 176, 405, 176);
+    ctx.strokeStyle = '#C2BEB2';
+    ctx.strokeRect(52, 176, 405, 176);
+    ctx.fillStyle = '#171715';
+    ctx.font = '700 12.5px monospace';
+    ctx.fillText('FACILITY DETAILS [WINFORMS UIA]', 68, 200);
+    ctx.font = '500 12.5px monospace';
+    ctx.fillStyle = '#4C4B46';
+    ctx.fillText('Facility ID:   FAC-7741', 68, 232);
+    ctx.fillText('Borrower:      Meridian Capital LLC', 68, 258);
+    ctx.fillText('Linked Batch:  WB-4092 (ACC-884120)', 68, 284);
+    ctx.fillText('Min DSCR:      1.25x  (Policy Tier 2)', 68, 310);
+
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fillRect(482, 176, 424, 176);
+    ctx.strokeStyle = snap.covenantStaged ? '#1D6F52' : '#C2BEB2';
+    ctx.strokeRect(482, 176, 424, 176);
+    ctx.fillStyle = '#171715';
+    ctx.font = '700 12.5px monospace';
+    ctx.fillText('COVENANT INPUTS (PASTE FROM EXCEL)', 498, 200);
+    ctx.font = '600 13px monospace';
+    ctx.fillStyle = snap.covenantPasted ? '#2C4A6E' : '#78766E';
+    ctx.fillText(
+      `DSCR Ratio:     ${snap.covenantPasted ? '1.34x (Ctrl+V)' : '— pending paste —'}`,
+      498,
+      238
+    );
+    ctx.fillText(
+      `Quoted Spread:  ${snap.covenantPasted ? '+265 bps (XLOOKUP)' : '— pending paste —'}`,
+      498,
+      268
+    );
+    ctx.fillStyle = snap.covenantStaged ? '#1D6F52' : '#B4690E';
+    ctx.fillText(
+      `Covenant Gate:  ${snap.covenantStaged ? 'PASS — STAGED FOR COMMITTEE' : 'AWAITING CALCULATION'}`,
+      498,
+      308
+    );
+
+    if (snap.covenantStaged) {
+      ctx.fillStyle = '#E6F4EE';
+      ctx.fillRect(52, 370, 854, 40);
+      ctx.strokeStyle = '#1D6F52';
+      ctx.strokeRect(52, 370, 854, 40);
+      ctx.fillStyle = '#1D6F52';
+      ctx.font = '700 13px monospace';
+      ctx.fillText(
+        'STAGED: Covenant Headroom +0.09x (+7.2%) · Queued for Underwriting Committee',
+        68,
+        395
+      );
+    }
   } else {
     ctx.fillStyle = '#ECEAE3';
-    ctx.fillRect(29, 103, 902, 34);
+    ctx.fillRect(29, 99, 902, 34);
     ctx.fillStyle = '#4C4B46';
     ctx.font = '500 12px monospace';
-    ctx.fillText('https://compliance.internal.bank/cases/maker-checker/new', 48, 125);
+    ctx.fillText('https://compliance.internal.bank/cases/maker-checker/new', 48, 121);
 
     ctx.fillStyle = '#171715';
     ctx.font = '700 18px sans-serif';
-    ctx.fillText('Maker-Checker Wire Exception Portal', 52, 174);
+    ctx.fillText('Maker-Checker Wire Exception Portal', 52, 170);
 
     ctx.fillStyle = '#4C4B46';
     ctx.font = '500 14px monospace';
-    ctx.fillText('Wire Batch Ref:   WB-4092 (ACC-884120)', 52, 216);
-    ctx.fillText('Discrepancy:      -$42,500.00 USD', 52, 246);
-    ctx.fillText('Risk Tier:        Tier 2 (> $25,000 Maker-Checker Approval)', 52, 276);
-    ctx.fillText('Approver Queue:   Treasury Operations Supervisor', 52, 306);
+    ctx.fillText('Wire Batch Ref:   WB-4092 (ACC-884120)', 52, 212);
+    ctx.fillText('Discrepancy:      -$42,500.00 USD', 52, 242);
+    ctx.fillText('Risk Tier:        Tier 2 (> $25,000 Maker-Checker Approval)', 52, 272);
+    ctx.fillText('Approver Queue:   Treasury Operations Supervisor', 52, 302);
 
     if (snap.complianceCaseId) {
       ctx.fillStyle = '#E6F4EE';
-      ctx.fillRect(52, 340, 520, 54);
+      ctx.fillRect(52, 336, 520, 54);
       ctx.strokeStyle = '#1D6F52';
-      ctx.strokeRect(52, 340, 520, 54);
+      ctx.strokeRect(52, 336, 520, 54);
       ctx.fillStyle = '#1D6F52';
       ctx.font = '700 15px monospace';
       ctx.fillText(
         `CASE CREATED: ${snap.complianceCaseId} — AWAITING CHECKER SIGN-OFF`,
         68,
-        373
+        369
       );
     }
   }
 
   // Bottom action stamp bar
   ctx.fillStyle = '#181816';
-  ctx.fillRect(28, 466, 904, 48);
+  ctx.fillRect(28, 448, 904, 42);
   ctx.fillStyle = '#D9381E';
-  ctx.fillRect(28, 466, 6, 48);
+  ctx.fillRect(28, 448, 6, 42);
   ctx.fillStyle = '#F6F5F1';
-  ctx.font = '600 13px sans-serif';
-  ctx.fillText(`CAPTURED ACTION: ${snap.actionLabel}`, 50, 495);
+  ctx.font = '600 12.5px sans-serif';
+  ctx.fillText(`CAPTURED ACTION: ${snap.actionLabel}`, 48, 474);
+
+  // Simulated OS Desktop Taskbar
+  ctx.fillStyle = '#1F201D';
+  ctx.fillRect(0, 502, 960, 38);
+  ctx.fillStyle = '#2E302C';
+  ctx.fillRect(14, 509, 64, 24);
+  ctx.fillStyle = '#F6F5F1';
+  ctx.font = '700 11px monospace';
+  ctx.fillText('START', 27, 525);
+
+  const taskbarApps: Array<{ id: OpsAppId; label: string; x: number; w: number }> = [
+    { id: 'outlook', label: 'Outlook', x: 92, w: 94 },
+    { id: 'corebank', label: 'CoreBank', x: 194, w: 100 },
+    { id: 'excel', label: 'Excel .xlsm', x: 302, w: 112 },
+    { id: 'loandesk', label: 'LoanDeskPro.exe', x: 422, w: 138 },
+    { id: 'compliance', label: 'Compliance', x: 568, w: 112 },
+  ];
+  for (const item of taskbarApps) {
+    const active = snap.appId === item.id;
+    ctx.fillStyle = active ? '#2C4A6E' : '#2A2B27';
+    ctx.fillRect(item.x, 508, item.w, 26);
+    if (active) {
+      ctx.fillStyle = '#D9381E';
+      ctx.fillRect(item.x, 532, item.w, 2);
+    }
+    ctx.fillStyle = active ? '#FFFFFF' : '#B6B3A8';
+    ctx.font = active ? '700 11px monospace' : '500 11px monospace';
+    ctx.fillText(item.label, item.x + 12, 525);
+  }
+  ctx.fillStyle = '#B6B3A8';
+  ctx.font = '500 11px monospace';
+  ctx.fillText('09:18 AM  12/25/2026', 804, 525);
 
   const dataUrl = canvas.toDataURL('image/jpeg', 0.84);
   return new Promise((resolve) => {
@@ -367,6 +504,10 @@ export function PracticeWorkspace({
 
   const [selectedExcelRow, setSelectedExcelRow] = useState<number>(4);
   const [varianceLogged, setVarianceLogged] = useState(false);
+  const [dscrCopied, setDscrCopied] = useState(false);
+
+  const [covenantPasted, setCovenantPasted] = useState(false);
+  const [covenantStaged, setCovenantStaged] = useState(false);
 
   const [complianceTier, setComplianceTier] = useState(
     'Tier 2 — > $25,000 Maker-Checker Required'
@@ -385,7 +526,11 @@ export function PracticeWorkspace({
       actionLabel: string,
       narrationSuggestion: string,
       milestoneKey?: string,
-      overrides?: Partial<SnapshotState>
+      overrides?: Partial<SnapshotState>,
+      meta?: Pick<
+        PracticeActionEvent,
+        'windowTitle' | 'processName' | 'uiControl' | 'hotkey'
+      >
     ) => {
       if (milestoneKey) {
         setCompletedMilestones((prev) =>
@@ -395,11 +540,17 @@ export function PracticeWorkspace({
 
       const snapState: SnapshotState = {
         appId,
-        appTitle: `${appName} — Enterprise Operations Workstation`,
+        appTitle:
+          appId === 'loandesk'
+            ? 'LoanDeskPro.exe v4.2 — Facility Underwriting #FAC-7741'
+            : `${appName} — Enterprise Operations Workstation`,
         actionLabel,
         copiedRef: overrides?.copiedRef ?? copiedRef,
         holdPlaced: overrides?.holdPlaced ?? holdPlaced,
         varianceLogged: overrides?.varianceLogged ?? varianceLogged,
+        dscrCopied: overrides?.dscrCopied ?? dscrCopied,
+        covenantPasted: overrides?.covenantPasted ?? covenantPasted,
+        covenantStaged: overrides?.covenantStaged ?? covenantStaged,
         complianceCaseId:
           overrides?.complianceCaseId !== undefined
             ? overrides.complianceCaseId
@@ -414,11 +565,18 @@ export function PracticeWorkspace({
         narrationSuggestion,
         snapshotDataUrl: dataUrl,
         snapshotBlob: blob,
+        windowTitle: meta?.windowTitle,
+        processName: meta?.processName,
+        uiControl: meta?.uiControl,
+        hotkey: meta?.hotkey,
       });
     },
     [
       complianceCaseId,
       copiedRef,
+      covenantPasted,
+      covenantStaged,
+      dscrCopied,
       escalationSent,
       holdPlaced,
       onActionCaptured,
@@ -771,8 +929,8 @@ export function PracticeWorkspace({
                 fx
               </span>
               <span>
-                =D{selectedExcelRow}-C{selectedExcelRow} &nbsp;·&nbsp;
-                Daily_Wire_Recon_Dec2026.xlsx
+                =XLOOKUP(B{selectedExcelRow},Rates!A:A,Rates!D:D) &nbsp;·&nbsp;
+                Pricing_Model_Q4.xlsm
               </span>
             </div>
 
@@ -784,9 +942,10 @@ export function PracticeWorkspace({
                     <th>A · Batch</th>
                     <th>B · Client</th>
                     <th>C · Expected</th>
-                    <th>D · Settled</th>
-                    <th>E · Variance</th>
-                    <th>F · Audit Status</th>
+                    <th>D · DSCR</th>
+                    <th>E · Spread</th>
+                    <th>F · Variance</th>
+                    <th>G · Audit Status</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -796,7 +955,8 @@ export function PracticeWorkspace({
                       batch: 'WB-4090',
                       client: 'Northstar Imports',
                       exp: '$128,400.00',
-                      set: '$128,400.00',
+                      dscr: '1.62x',
+                      spread: '+185 bps',
                       varText: '$0.00',
                       isBad: false,
                     },
@@ -805,7 +965,8 @@ export function PracticeWorkspace({
                       batch: 'WB-4091',
                       client: 'Apex Logistics',
                       exp: '$94,200.00',
-                      set: '$94,200.00',
+                      dscr: '1.48x',
+                      spread: '+210 bps',
                       varText: '$0.00',
                       isBad: false,
                     },
@@ -814,7 +975,8 @@ export function PracticeWorkspace({
                       batch: 'WB-4092',
                       client: 'Meridian Capital',
                       exp: '$425,000.00',
-                      set: '$382,500.00',
+                      dscr: '1.34x',
+                      spread: '+265 bps',
                       varText: '-$42,500.00',
                       isBad: true,
                     },
@@ -823,7 +985,8 @@ export function PracticeWorkspace({
                       batch: 'WB-4093',
                       client: 'Harborview Trust',
                       exp: '$61,800.00',
-                      set: '$61,800.00',
+                      dscr: '1.71x',
+                      spread: '+160 bps',
                       varText: '$0.00',
                       isBad: false,
                     },
@@ -846,8 +1009,14 @@ export function PracticeWorkspace({
                             'excel',
                             'Excel Reconciliation',
                             'Verified -$42,500.00 discrepancy on Row 4 (WB-4092)',
-                            'In the daily Excel Reconciliation workbook, I verify row 4 shows a negative $42,500 variance between expected and settled columns.',
-                            'excel'
+                            'In Pricing_Model_Q4.xlsm, I verify Row 4 uses XLOOKUP against the Rates tab and shows DSCR 1.34x, +265 bps spread, and -$42,500 variance.',
+                            'excel',
+                            undefined,
+                            {
+                              windowTitle: 'Pricing_Model_Q4.xlsm - Excel',
+                              processName: 'EXCEL.EXE',
+                              uiControl: `Cell E${item.row}`,
+                            }
                           );
                         }
                       }}
@@ -858,7 +1027,8 @@ export function PracticeWorkspace({
                       </td>
                       <td>{item.client}</td>
                       <td className="mono">{item.exp}</td>
-                      <td className="mono">{item.set}</td>
+                      <td className="mono">{item.dscr}</td>
+                      <td className="mono">{item.spread}</td>
                       <td
                         className="mono"
                         style={{
@@ -894,6 +1064,34 @@ export function PracticeWorkspace({
 
               <div className="ops-action-bar" style={{ marginTop: 12 }}>
                 <button
+                  id="ops-excel-copy-dscr"
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => {
+                    setDscrCopied(true);
+                    void emitAction(
+                      'excel',
+                      'Excel Reconciliation',
+                      'Copied DSCR 1.34x & Spread +265 bps (Ctrl+C)',
+                      'I press Ctrl+C in Pricing_Model_Q4.xlsm to copy the XLOOKUP DSCR (1.34x) and quoted spread (+265 bps) so I can paste them into LoanDeskPro.exe.',
+                      'excel',
+                      { dscrCopied: true },
+                      {
+                        windowTitle: 'Pricing_Model_Q4.xlsm - Excel',
+                        processName: 'EXCEL.EXE',
+                        uiControl: 'Range D4:E4',
+                        hotkey: 'Ctrl+C',
+                      }
+                    );
+                  }}
+                >
+                  <ClipboardCopy size={13} />
+                  {dscrCopied
+                    ? 'Copied DSCR/Spread (Ctrl+C)'
+                    : 'Copy DSCR / Spread (Ctrl+C)'}
+                </button>
+
+                <button
                   id="ops-excel-log-variance"
                   type="button"
                   className="btn btn-sm btn-primary"
@@ -905,7 +1103,12 @@ export function PracticeWorkspace({
                       'Logged variance audit note for WB-4092 in Excel sheet',
                       'I mark row 4 as logged for audit in Excel so EOD treasury close knows this variance is under active review.',
                       'excel',
-                      { varianceLogged: true }
+                      { varianceLogged: true },
+                      {
+                        windowTitle: 'Pricing_Model_Q4.xlsm - Excel',
+                        processName: 'EXCEL.EXE',
+                        uiControl: 'AuditStatusCell G4',
+                      }
                     );
                   }}
                 >
@@ -914,6 +1117,147 @@ export function PracticeWorkspace({
                     ? 'Variance Logged in Audit Column'
                     : 'Log Variance Audit Entry'}
                 </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {activeApp === 'loandesk' && (
+          <div>
+            <div className="ops-winforms-chrome">
+              <div className="ops-winforms-title">
+                <AppWindow size={13} />
+                <span>
+                  LoanDeskPro.exe v4.2 — Facility Underwriting #FAC-7741
+                </span>
+              </div>
+              <span className="ops-winforms-controls mono" aria-hidden="true">
+                _ &nbsp; □ &nbsp; ×
+              </span>
+            </div>
+            <div className="ops-winforms-menu">
+              <span>File</span>
+              <span>Facility</span>
+              <span>Covenants</span>
+              <span>Pricing</span>
+              <span>Underwrite</span>
+              <span>Help</span>
+            </div>
+
+            <div className="ops-compliance">
+              <div className="ops-form-grid">
+                <div className="field">
+                  <label className="field-label" htmlFor="ops-ld-facility">
+                    Facility &amp; Borrower (Read-Only)
+                  </label>
+                  <input
+                    id="ops-ld-facility"
+                    className="input mono"
+                    readOnly
+                    value="FAC-7741 · Meridian Capital LLC"
+                  />
+                </div>
+                <div className="field">
+                  <label className="field-label" htmlFor="ops-ld-policy">
+                    Minimum Covenant Floor
+                  </label>
+                  <input
+                    id="ops-ld-policy"
+                    className="input mono"
+                    readOnly
+                    value="DSCR ≥ 1.25x  (Tier-2 Credit Policy)"
+                  />
+                </div>
+                <div className="field">
+                  <label className="field-label" htmlFor="ops-ld-dscr">
+                    DSCR Ratio (From Excel)
+                  </label>
+                  <input
+                    id="ops-ld-dscr"
+                    className="input mono"
+                    readOnly
+                    value={covenantPasted ? '1.34x' : '— pending Ctrl+V paste —'}
+                  />
+                </div>
+                <div className="field">
+                  <label className="field-label" htmlFor="ops-ld-spread">
+                    Quoted Spread (bps)
+                  </label>
+                  <input
+                    id="ops-ld-spread"
+                    className="input mono"
+                    readOnly
+                    value={covenantPasted ? '+265 bps' : '— pending Ctrl+V paste —'}
+                  />
+                </div>
+              </div>
+
+              <div className="ops-action-bar">
+                <button
+                  id="ops-loandesk-paste"
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => {
+                    setCovenantPasted(true);
+                    void emitAction(
+                      'loandesk',
+                      'LoanDeskPro.exe',
+                      'Pasted DSCR 1.34x & Spread +265 bps into LoanDeskPro.exe (Ctrl+V)',
+                      'I switch to our custom WinForms client LoanDeskPro.exe for facility FAC-7741 and press Ctrl+V to paste the DSCR and spread copied from Excel.',
+                      'loandesk',
+                      { covenantPasted: true },
+                      {
+                        windowTitle:
+                          'LoanDeskPro.exe v4.2 — Facility Underwriting #FAC-7741',
+                        processName: 'LoanDeskPro.exe',
+                        uiControl: 'txtCovenantDscr',
+                        hotkey: 'Ctrl+V',
+                      }
+                    );
+                  }}
+                >
+                  <ClipboardPaste size={13} />
+                  {covenantPasted
+                    ? 'Pasted Covenant Figures (Ctrl+V)'
+                    : 'Paste Covenant Figures (Ctrl+V)'}
+                </button>
+
+                <button
+                  id="ops-loandesk-calculate"
+                  type="button"
+                  className={`btn btn-sm ${
+                    covenantStaged ? 'btn-ready' : 'btn-primary'
+                  }`}
+                  onClick={() => {
+                    setCovenantPasted(true);
+                    setCovenantStaged(true);
+                    void emitAction(
+                      'loandesk',
+                      'LoanDeskPro.exe',
+                      'Calculated covenant headroom (+0.09x) & staged FAC-7741',
+                      'I click Calculate Covenant & Stage in LoanDeskPro.exe. Since 1.34x clears the 1.25x floor, the facility is staged for the underwriting committee.',
+                      'loandesk',
+                      { covenantPasted: true, covenantStaged: true },
+                      {
+                        windowTitle:
+                          'LoanDeskPro.exe v4.2 — Facility Underwriting #FAC-7741',
+                        processName: 'LoanDeskPro.exe',
+                        uiControl: 'btnCalculateCovenantStage',
+                      }
+                    );
+                  }}
+                >
+                  <Calculator size={13} />
+                  {covenantStaged
+                    ? 'Covenant PASS · FAC-7741 Staged'
+                    : 'Calculate Covenant & Stage'}
+                </button>
+
+                {covenantStaged && (
+                  <span className="tag tag-ready mono">
+                    <CheckCircle2 size={12} /> HEADROOM +0.09x · STAGED
+                  </span>
+                )}
               </div>
             </div>
           </div>
@@ -1024,8 +1368,9 @@ export function PracticeWorkspace({
           {[
             { key: 'outlook', label: '1. Outlook Desktop' },
             { key: 'corebank', label: '2. CoreBank Ledger' },
-            { key: 'excel', label: '3. Excel Recon' },
-            { key: 'compliance', label: '4. Compliance Portal' },
+            { key: 'excel', label: '3. Excel (.xlsm)' },
+            { key: 'loandesk', label: '4. LoanDeskPro.exe' },
+            { key: 'compliance', label: '5. Compliance Portal' },
           ].map((item) => {
             const done = completedMilestones.includes(item.key);
             return (
@@ -1040,7 +1385,7 @@ export function PracticeWorkspace({
           })}
         </div>
         <span className="mono" style={{ fontSize: '0.68rem', color: 'var(--ink-muted)' }}>
-          {completedMilestones.length}/4 apps demonstrated
+          {completedMilestones.length}/5 apps demonstrated
         </span>
       </div>
     </div>

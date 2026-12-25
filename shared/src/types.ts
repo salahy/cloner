@@ -65,6 +65,10 @@ export interface StepMarker {
   label: string;
   note?: string;
   appContext?: string;
+  windowTitle?: string;
+  processName?: string;
+  uiControl?: string;
+  hotkey?: string;
   keyframeUrl?: string;
 }
 
@@ -91,6 +95,10 @@ export interface ObservedStep {
   visualObservation: string;
   voiceIntent: string;
   targetElement?: string;
+  windowTitle?: string;
+  processName?: string;
+  keyboardShortcut?: string;
+  excelContext?: string;
   inputValues?: string[];
   confidence: number;
   keyframeUrl?: string;
@@ -151,6 +159,15 @@ export interface DetectedApp {
   category: AppCategory;
   platform: PlatformType;
   suggestedCapability: AgentCapability;
+  isCustomApp?: boolean;
+  executableHint?: string;
+  automationStrategy?:
+    | 'api_connector'
+    | 'excel_com_graph'
+    | 'windows_uia'
+    | 'macos_ax'
+    | 'playwright_web'
+    | 'vision_rpa';
 }
 
 export type AmbiguityCategory =
@@ -663,7 +680,7 @@ export interface UpdateSettingsPayload {
 }
 
 export interface DemoPresetInfo {
-  id: 'bank_wire_ops' | 'kyc_email_onboarding' | 'mobile_expense_approval';
+  id: 'bank_wire_ops' | 'custom_desktop_excel_ops' | 'kyc_email_onboarding' | 'mobile_expense_approval';
   title: string;
   subtitle: string;
   platform: PlatformType;

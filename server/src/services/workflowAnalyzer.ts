@@ -30,6 +30,7 @@ interface AppMatcher {
   category: AppCategory;
   platform: PlatformType;
   suggestedCapability: AgentCapability;
+  automationStrategy: NonNullable<DetectedApp['automationStrategy']>;
 }
 
 const APP_CATALOG: AppMatcher[] = [
@@ -39,6 +40,7 @@ const APP_CATALOG: AppMatcher[] = [
     category: 'email',
     platform: 'desktop',
     suggestedCapability: 'email.read',
+    automationStrategy: 'windows_uia',
   },
   {
     name: 'Gmail',
@@ -46,6 +48,7 @@ const APP_CATALOG: AppMatcher[] = [
     category: 'email',
     platform: 'web',
     suggestedCapability: 'email.read',
+    automationStrategy: 'playwright_web',
   },
   {
     name: 'Email Client',
@@ -53,6 +56,7 @@ const APP_CATALOG: AppMatcher[] = [
     category: 'email',
     platform: 'cross-platform',
     suggestedCapability: 'email.read',
+    automationStrategy: 'api_connector',
   },
   {
     name: 'CoreBank Desktop',
@@ -68,6 +72,7 @@ const APP_CATALOG: AppMatcher[] = [
     category: 'desktop_app',
     platform: 'desktop',
     suggestedCapability: 'desktop.action',
+    automationStrategy: 'windows_uia',
   },
   {
     name: 'SAP / NetSuite ERP',
@@ -75,12 +80,13 @@ const APP_CATALOG: AppMatcher[] = [
     category: 'desktop_app',
     platform: 'desktop',
     suggestedCapability: 'desktop.action',
+    automationStrategy: 'windows_uia',
   },
   {
     name: 'Microsoft Excel',
     patterns: [
       /\bexcel\b/i,
-      /\b\.xlsx?\b/i,
+      /\b\.xls[xmb]?\b/i,
       /\bworkbook\b/i,
       /\breconciliation sheet\b/i,
       /\bpolicy ledger\b/i,
@@ -88,6 +94,7 @@ const APP_CATALOG: AppMatcher[] = [
     category: 'spreadsheet',
     platform: 'desktop',
     suggestedCapability: 'spreadsheet.ops',
+    automationStrategy: 'excel_com_graph',
   },
   {
     name: 'Google Sheets',
@@ -95,6 +102,7 @@ const APP_CATALOG: AppMatcher[] = [
     category: 'spreadsheet',
     platform: 'web',
     suggestedCapability: 'spreadsheet.ops',
+    automationStrategy: 'excel_com_graph',
   },
   {
     name: 'Spreadsheet / CSV',
@@ -102,6 +110,7 @@ const APP_CATALOG: AppMatcher[] = [
     category: 'spreadsheet',
     platform: 'desktop',
     suggestedCapability: 'spreadsheet.ops',
+    automationStrategy: 'excel_com_graph',
   },
   {
     name: 'Compliance & Sanctions Portal',
@@ -116,6 +125,7 @@ const APP_CATALOG: AppMatcher[] = [
     category: 'browser',
     platform: 'web',
     suggestedCapability: 'browser.automate',
+    automationStrategy: 'playwright_web',
   },
   {
     name: 'Mobile Approval App',
@@ -131,6 +141,7 @@ const APP_CATALOG: AppMatcher[] = [
     category: 'mobile_app',
     platform: 'mobile',
     suggestedCapability: 'mobile.action',
+    automationStrategy: 'vision_rpa',
   },
   {
     name: 'Salesforce / CRM',
@@ -138,6 +149,7 @@ const APP_CATALOG: AppMatcher[] = [
     category: 'crm',
     platform: 'web',
     suggestedCapability: 'http.request',
+    automationStrategy: 'api_connector',
   },
   {
     name: 'Jira / Ticketing',
@@ -145,6 +157,7 @@ const APP_CATALOG: AppMatcher[] = [
     category: 'crm',
     platform: 'web',
     suggestedCapability: 'http.request',
+    automationStrategy: 'api_connector',
   },
   {
     name: 'Slack / Microsoft Teams',
@@ -152,6 +165,90 @@ const APP_CATALOG: AppMatcher[] = [
     category: 'chat',
     platform: 'cross-platform',
     suggestedCapability: 'notify.user',
+    automationStrategy: 'api_connector',
+  },
+  {
+    name: 'Windows File Explorer / Finder',
+    patterns: [
+      /\b(?:windows\s+)?file\s+explorer\b/i,
+      /\bwindows\s+explorer\b/i,
+      /\bexplorer\.exe\b/i,
+      /\bfinder\b/i,
+      /\bfile\s+vault\b/i,
+    ],
+    category: 'files',
+    platform: 'desktop',
+    suggestedCapability: 'fs.read_write',
+    automationStrategy: 'windows_uia',
+  },
+  {
+    name: 'Terminal / PowerShell / CLI',
+    patterns: [
+      /\bpowershell\b/i,
+      /\bcommand\s+prompt\b/i,
+      /\bcmd\.exe\b/i,
+      /\bwindows\s+terminal\b/i,
+      /\bbash\s+terminal\b/i,
+      /\bcli\s+tool\b/i,
+    ],
+    category: 'desktop_app',
+    platform: 'desktop',
+    suggestedCapability: 'desktop.action',
+    automationStrategy: 'windows_uia',
+  },
+  {
+    name: 'Citrix / Remote Desktop (VDI)',
+    patterns: [
+      /\bcitrix\b/i,
+      /\bremote\s+desktop\b/i,
+      /\brdp\b/i,
+      /\bvdi\b/i,
+      /\bvmware\s+horizon\b/i,
+    ],
+    category: 'desktop_app',
+    platform: 'desktop',
+    suggestedCapability: 'desktop.action',
+    automationStrategy: 'vision_rpa',
+  },
+  {
+    name: 'Adobe Acrobat / PDF Viewer',
+    patterns: [
+      /\badobe\s+acrobat\b/i,
+      /\bacrobat\s+reader\b/i,
+      /\bpdf\s+viewer\b/i,
+      /\bfoxit\b/i,
+      /\bpdf\s+reader\b/i,
+    ],
+    category: 'files',
+    platform: 'desktop',
+    suggestedCapability: 'fs.read_write',
+    automationStrategy: 'windows_uia',
+  },
+  {
+    name: 'QuickBooks / Tally / Desktop Accounting',
+    patterns: [
+      /\bquickbooks\b/i,
+      /\btally\b/i,
+      /\bsage\s+50\b/i,
+      /\bdesktop\s+accounting\b/i,
+    ],
+    category: 'desktop_app',
+    platform: 'desktop',
+    suggestedCapability: 'desktop.action',
+    automationStrategy: 'windows_uia',
+  },
+  {
+    name: 'AutoCAD / Engineering Desktop',
+    patterns: [
+      /\bautocad\b/i,
+      /\bsolidworks\b/i,
+      /\bmatlab\b/i,
+      /\bengineering\s+desktop\b/i,
+    ],
+    category: 'desktop_app',
+    platform: 'desktop',
+    suggestedCapability: 'desktop.action',
+    automationStrategy: 'windows_uia',
   },
   {
     name: 'PDF / Document Vault',
@@ -165,6 +262,7 @@ const APP_CATALOG: AppMatcher[] = [
     category: 'files',
     platform: 'desktop',
     suggestedCapability: 'fs.read_write',
+    automationStrategy: 'windows_uia',
   },
   {
     name: 'Web Portal / Browser',
@@ -179,6 +277,7 @@ const APP_CATALOG: AppMatcher[] = [
     category: 'browser',
     platform: 'web',
     suggestedCapability: 'browser.automate',
+    automationStrategy: 'playwright_web',
   },
   {
     name: 'REST API / Webhook',
@@ -186,10 +285,223 @@ const APP_CATALOG: AppMatcher[] = [
     category: 'api',
     platform: 'web',
     suggestedCapability: 'http.request',
+    automationStrategy: 'api_connector',
   },
 ];
 
-function detectAppsFromText(text: string, fallbackPlatform: PlatformType): DetectedApp[] {
+const GENERIC_MARKER_LABELS = new Set([
+  'full desktop',
+  'full desktop (all apps)',
+  'app',
+  'active workspace',
+  'screen',
+  'workspace',
+  'desktop',
+  'screen capture',
+  'screen recording',
+  'keyframe',
+  'browser',
+]);
+
+const SKIPPED_STANDARD_EXES = new Set([
+  'excel.exe',
+  'outlook.exe',
+  'chrome.exe',
+  'msedge.exe',
+  'explorer.exe',
+  'firefox.exe',
+  'cmd.exe',
+  'powershell.exe',
+]);
+
+const SKIPPED_NL_APP_FIRST_WORDS = new Set([
+  'The',
+  'This',
+  'Next',
+  'First',
+  'New',
+  'Desktop',
+  'Mobile',
+  'Web',
+  'Local',
+  'Email',
+  'Excel',
+  'Browser',
+  'Our',
+  'My',
+  'An',
+  'Some',
+]);
+
+const MEDIA_EXT_RX = /\.(?:mp4|webm|mov|png|jpe?g|svg)$/i;
+const CUSTOM_EXE_RX = /\b([A-Za-z][A-Za-z0-9_-]{2,40}\.(?:exe|app|msi))\b/gi;
+const WORKBOOK_FILE_RX = /\b([A-Za-z0-9_-]{2,50}\.(?:xlsx|xlsm|xlsb|xls|csv))\b/gi;
+const NL_CUSTOM_APP_RX =
+  /(?:open|launch|switch(?:\s+over)?\s+to|go\s+into|in\s+our\s+(?:custom|internal|in-house|legacy))\s+(?:our\s+)?(?:custom\s+|internal\s+|in-house\s+)?([A-Z][A-Za-z0-9._-]*(?:\s+[A-Z0-9][A-Za-z0-9._-]*){0,2})\s+(?:desktop\s+app|app|application|client|software|program|tool|terminal|utility)\b/g;
+
+function normalizeAppDedupeKey(raw: string): string {
+  return raw
+    .toLowerCase()
+    .replace(/\.(?:exe|app|msi)$/i, '')
+    .replace(/\s+(?:desktop\s+)?(?:app|application|client|software|program|tool|terminal|utility)$/i, '')
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+}
+
+function isGenericOrMediaLabel(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length < 2) return true;
+  if (GENERIC_MARKER_LABELS.has(trimmed.toLowerCase())) return true;
+  if (MEDIA_EXT_RX.test(trimmed)) return true;
+  return false;
+}
+
+function matchesAnyCatalogApp(raw: string, catalogApps: DetectedApp[]): boolean {
+  const lower = raw.toLowerCase().trim();
+  const key = normalizeAppDedupeKey(raw);
+  if (APP_CATALOG.some((m) => m.patterns.some((rx) => rx.test(raw)))) {
+    return true;
+  }
+  return catalogApps.some((a) => {
+    const aLower = a.name.toLowerCase();
+    return aLower === lower || normalizeAppDedupeKey(a.name) === key;
+  });
+}
+
+export function discoverCustomApps(
+  session: RecordingSession,
+  catalogApps: DetectedApp[]
+): DetectedApp[] {
+  const discovered: DetectedApp[] = [];
+  const seenKeys = new Set<string>(
+    catalogApps
+      .filter((a) => !['Desktop Application', 'Web Application', 'Mobile Application'].includes(a.name))
+      .map((a) => normalizeAppDedupeKey(a.name))
+  );
+
+  const registerCustomApp = (rawName: string, executableHint?: string) => {
+    const clean = rawName.trim().replace(/[.,;:]+$/, '');
+    if (isGenericOrMediaLabel(clean)) return;
+    if (matchesAnyCatalogApp(clean, catalogApps)) return;
+
+    const exeMatch = executableHint ?? clean.match(/\b([A-Za-z][A-Za-z0-9_-]{2,40}\.(?:exe|app|msi))\b/i)?.[1];
+    if (exeMatch && SKIPPED_STANDARD_EXES.has(exeMatch.toLowerCase())) return;
+
+    const key = normalizeAppDedupeKey(exeMatch ?? clean);
+    if (!key) return;
+    if (seenKeys.has(key)) {
+      if (exeMatch) {
+        const existing = discovered.find(
+          (d) => normalizeAppDedupeKey(d.executableHint ?? d.name) === key
+        );
+        if (existing && !existing.executableHint) {
+          existing.executableHint = exeMatch;
+        }
+      }
+      return;
+    }
+
+    seenKeys.add(key);
+    discovered.push({
+      name: clean,
+      category: 'desktop_app',
+      platform: 'desktop',
+      suggestedCapability: 'desktop.action',
+      isCustomApp: true,
+      executableHint: exeMatch,
+      automationStrategy: 'windows_uia',
+    });
+  };
+
+  // 1. Inspect structured markers (appContext, processName, windowTitle)
+  for (const marker of session.markers) {
+    if (marker.appContext && !isGenericOrMediaLabel(marker.appContext)) {
+      const exeFromProc =
+        marker.processName && /\.(?:exe|app|msi)$/i.test(marker.processName)
+          ? marker.processName.trim()
+          : undefined;
+      registerCustomApp(marker.appContext, exeFromProc);
+    } else if (marker.processName && !isGenericOrMediaLabel(marker.processName)) {
+      registerCustomApp(marker.processName, marker.processName.trim());
+    }
+
+    if (marker.windowTitle) {
+      const wtMatches = marker.windowTitle.match(CUSTOM_EXE_RX) ?? [];
+      for (const exe of wtMatches) {
+        if (!SKIPPED_STANDARD_EXES.has(exe.toLowerCase())) {
+          registerCustomApp(exe, exe);
+        }
+      }
+    }
+  }
+
+  const allText = [
+    session.title,
+    session.description,
+    ...session.media.map((m) => m.label ?? ''),
+    ...session.markers.map(
+      (m) => `${m.label} ${m.note ?? ''} ${m.appContext ?? ''} ${m.windowTitle ?? ''} ${m.processName ?? ''}`
+    ),
+    ...session.transcript.map((t) => t.text),
+  ].join('\n');
+
+  // 2. Scan text for custom executables (*.exe, *.app, *.msi)
+  for (const match of allText.matchAll(CUSTOM_EXE_RX)) {
+    const exe = match[1];
+    if (exe && !SKIPPED_STANDARD_EXES.has(exe.toLowerCase())) {
+      registerCustomApp(exe, exe);
+    }
+  }
+
+  // 3. Scan text for Excel/CSV workbooks -> ensure Microsoft Excel is included
+  if (WORKBOOK_FILE_RX.test(allText)) {
+    WORKBOOK_FILE_RX.lastIndex = 0;
+    const hasExcel =
+      catalogApps.some((a) => a.name === 'Microsoft Excel') ||
+      discovered.some((a) => a.name === 'Microsoft Excel');
+    if (!hasExcel) {
+      discovered.unshift({
+        name: 'Microsoft Excel',
+        category: 'spreadsheet',
+        platform: 'desktop',
+        suggestedCapability: 'spreadsheet.ops',
+        automationStrategy: 'excel_com_graph',
+      });
+    }
+  }
+  WORKBOOK_FILE_RX.lastIndex = 0;
+
+  // 4. Scan transcript / description / title for natural-language custom app mentions
+  const speechAndMeta = [
+    session.title,
+    session.description,
+    ...session.transcript.map((t) => t.text),
+  ].join('\n');
+  for (const match of speechAndMeta.matchAll(NL_CUSTOM_APP_RX)) {
+    const rawCandidate = match[1]?.trim();
+    if (!rawCandidate) continue;
+    const firstWord = rawCandidate.split(/\s+/)[0] ?? '';
+    if (SKIPPED_NL_APP_FIRST_WORDS.has(firstWord)) continue;
+    if (rawCandidate.length < 3 || rawCandidate.length > 60) continue;
+
+    // Preserve descriptive suffix when the phrase uses "Desktop Client", "Client", etc.
+    const fullPhrase = match[0];
+    const suffixMatch = fullPhrase.match(/\b(Desktop\s+App|Client|Terminal|Utility)$/i);
+    const displayName =
+      suffixMatch && !rawCandidate.toLowerCase().includes(suffixMatch[1].toLowerCase())
+        ? `${rawCandidate} ${suffixMatch[1]}`
+        : rawCandidate;
+    registerCustomApp(displayName);
+  }
+
+  return discovered;
+}
+
+function detectAppsFromText(
+  text: string,
+  fallbackPlatform: PlatformType,
+  session?: RecordingSession
+): DetectedApp[] {
   const found: DetectedApp[] = [];
   const seenNames = new Set<string>();
 
@@ -216,6 +528,15 @@ function detectAppsFromText(text: string, fallbackPlatform: PlatformType): Detec
       ) {
         continue;
       }
+      // Avoid generic "PDF / Document Vault" when Adobe Acrobat or File Explorer already matched
+      if (
+        matcher.name === 'PDF / Document Vault' &&
+        (seenNames.has('Adobe Acrobat / PDF Viewer') ||
+          seenNames.has('Windows File Explorer / Finder')) &&
+        !/\b(pdf\s*vault|sharepoint|google drive)\b/i.test(text)
+      ) {
+        continue;
+      }
 
       seenNames.add(matcher.name);
       found.push({
@@ -223,14 +544,22 @@ function detectAppsFromText(text: string, fallbackPlatform: PlatformType): Detec
         category: matcher.category,
         platform: matcher.platform,
         suggestedCapability: matcher.suggestedCapability,
+        automationStrategy: matcher.automationStrategy,
       });
     }
   }
 
-  // If sending email is mentioned alongside email reading, ensure email.send capability awareness
-  if (
-    found.length === 0
-  ) {
+  // Merge open-world discovered custom apps when session metadata/markers are available
+  if (session) {
+    const customApps = discoverCustomApps(session, found);
+    for (const custom of customApps) {
+      if (!found.some((f) => f.name.toLowerCase() === custom.name.toLowerCase())) {
+        found.push(custom);
+      }
+    }
+  }
+
+  if (found.length === 0) {
     const defaultCap: AgentCapability =
       fallbackPlatform === 'mobile'
         ? 'mobile.action'
@@ -252,6 +581,12 @@ function detectAppsFromText(text: string, fallbackPlatform: PlatformType): Detec
             : 'desktop_app',
       platform: fallbackPlatform,
       suggestedCapability: defaultCap,
+      automationStrategy:
+        fallbackPlatform === 'mobile'
+          ? 'vision_rpa'
+          : fallbackPlatform === 'web'
+            ? 'playwright_web'
+            : 'windows_uia',
     });
   }
 
@@ -259,6 +594,22 @@ function detectAppsFromText(text: string, fallbackPlatform: PlatformType): Detec
 }
 
 function detectSingleAppName(text: string, knownApps: DetectedApp[], previousApp: string): string {
+  const lower = text.toLowerCase();
+
+  // Check discovered custom apps first so proprietary .exe / desktop names match accurately
+  for (const app of knownApps) {
+    if (!app.isCustomApp) continue;
+    const baseName = app.name.replace(/\.(?:exe|app|msi)$/i, '').toLowerCase();
+    const exeLower = app.executableHint?.toLowerCase();
+    if (
+      lower.includes(app.name.toLowerCase()) ||
+      (exeLower && lower.includes(exeLower)) ||
+      (baseName.length >= 4 && lower.includes(baseName))
+    ) {
+      return app.name;
+    }
+  }
+
   for (const matcher of APP_CATALOG) {
     if (matcher.patterns.some((rx) => rx.test(text))) {
       if (
@@ -361,10 +712,10 @@ function extractInlineValues(text: string): string[] {
   const emails = text.match(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g);
   if (emails) emails.forEach((e) => values.add(e));
 
-  const refs = text.match(/#[A-Z0-9-]{3,20}|\b(?:WR|EXC|KYC|EXP|INV|TXN|BATCH)-[A-Z0-9-]{2,16}\b/g);
+  const refs = text.match(/#[A-Z0-9-]{3,20}|\b(?:WR|EXC|KYC|EXP|INV|TXN|FAC|BATCH)-[A-Z0-9-]{2,16}\b/g);
   if (refs) refs.forEach((r) => values.add(r));
 
-  const files = text.match(/\b[\w.-]+\.(?:xlsx?|csv|pdf|docx?|json)\b/gi);
+  const files = text.match(/\b[\w.-]+\.(?:xlsx|xlsm|xlsb|xls|csv|pdf|docx?|json)\b/gi);
   if (files) files.forEach((f) => values.add(f));
 
   const urls = text.match(/https?:\/\/[^\s,)]+/gi);
@@ -525,7 +876,7 @@ function extractVariablesFromSession(
   // 3. Reference / Transaction / Case IDs
   const refMatches = Array.from(
     new Set(
-      fullText.match(/\b(?:WR|EXC|KYC|EXP|INV|TXN|CASE|BATCH)-[A-Z0-9-]{2,16}\b/gi) ?? []
+      fullText.match(/\b(?:WR|EXC|KYC|EXP|INV|TXN|FAC|CASE|BATCH)-[A-Z0-9-]{2,16}\b/gi) ?? []
     )
   );
   if (refMatches.length > 0) {
@@ -540,9 +891,24 @@ function extractVariablesFromSession(
     });
   }
 
-  // 4. Files (Excel, CSV, PDF)
+  // 4. Excel / CSV Workbooks & Documents
+  const workbookMatches = Array.from(
+    new Set(fullText.match(/\b([A-Za-z0-9_-]{2,50}\.(?:xlsx|xlsm|xlsb|xls|csv))\b/gi) ?? [])
+  );
+  if (workbookMatches.length > 0) {
+    addVar({
+      name: 'source_workbook',
+      label: 'Excel / CSV Source Workbook',
+      type: 'file',
+      description: 'Excel or CSV workbook referenced during modeling, formulas, or reconciliation.',
+      exampleValue: workbookMatches[0],
+      required: true,
+      source: 'visual',
+    });
+  }
+
   const fileMatches = Array.from(
-    new Set(fullText.match(/\b[\w.-]+\.(?:xlsx?|csv|pdf)\b/gi) ?? [])
+    new Set(fullText.match(/\b[\w.-]+\.(?:xlsx|xlsm|xlsb|xls|csv|pdf)\b/gi) ?? [])
   );
   if (fileMatches.length > 0) {
     addVar({
@@ -871,6 +1237,71 @@ function buildStepsLocally(
     const appName = explicitApp || detectSingleAppName(combinedText, detectedApps, lastApp);
     lastApp = appName;
 
+    const matchedApp = detectedApps.find(
+      (a) => a.name.toLowerCase() === appName.toLowerCase()
+    );
+    const windowTitle = cluster.marker?.windowTitle?.trim() || undefined;
+    const processName =
+      cluster.marker?.processName?.trim() || matchedApp?.executableHint || undefined;
+
+    const hotkeyRegex = /\b(?:Ctrl|Cmd|Alt|Shift)\s*\+\s*[A-Za-z0-9+]+|\bF(?:[1-9]|1[0-2])\b/gi;
+    const extractedHotkeys = Array.from(
+      new Set(
+        [
+          ...(cluster.marker?.hotkey?.trim() ? [cluster.marker.hotkey.trim()] : []),
+          ...(combinedText.match(hotkeyRegex) ?? []).map((h) => h.replace(/\s+/g, '')),
+        ]
+      )
+    );
+    const keyboardShortcut =
+      extractedHotkeys.length > 0 ? extractedHotkeys.join(', ') : undefined;
+
+    const isExcelStep =
+      matchedApp?.category === 'spreadsheet' ||
+      /\b(excel|sheet|workbook|\.xlsx|\.xlsm|\.xlsb|\.xls|\.csv|xlookup|vlookup|sumif|pivot|macro)\b/i.test(
+        `${appName} ${windowTitle ?? ''} ${combinedText}`
+      );
+    let excelContext: string | undefined;
+    if (isExcelStep) {
+      const ctxParts: string[] = [];
+      const wbMatch = `${windowTitle ?? ''} ${combinedText}`.match(
+        /\b([A-Za-z0-9_-]{2,50}\.(?:xlsm|xlsx|xlsb|xls|csv))\b/i
+      );
+      if (wbMatch?.[1]) ctxParts.push(`Workbook: ${wbMatch[1]}`);
+
+      const sheetMatch =
+        `${windowTitle ?? ''} ${combinedText}`.match(/\bSheet:\s*([A-Za-z0-9_-]{2,40})/i) ??
+        `${combinedText}`.match(/\bon\s+(?:the\s+)?([A-Za-z0-9_]{2,40})\s+sheet\b/i) ??
+        `${windowTitle ?? ''} ${combinedText}`.match(/\b([A-Za-z0-9_]{2,32})![A-Z]{1,3}(?:\d+|:[A-Z]{1,3})/);
+      if (sheetMatch?.[1]) ctxParts.push(`Sheet: ${sheetMatch[1].trim()}`);
+
+      const formulaMatches = Array.from(
+        new Set(
+          `${windowTitle ?? ''} ${combinedText}`.match(
+            /\b(?:VLOOKUP|XLOOKUP|SUMIFS?|INDEX|MATCH|PIVOT|MACRO)\b/gi
+          ) ?? []
+        )
+      );
+      if (formulaMatches.length > 0) {
+        ctxParts.push(`Formulas: ${formulaMatches.map((f) => f.toUpperCase()).join(', ')}`);
+      }
+
+      const cellMatches = Array.from(
+        new Set(
+          `${windowTitle ?? ''} ${combinedText}`.match(/\b[A-Z]{1,2}\d{1,4}(?::[A-Z]{1,2}\d{1,4})?\b/g) ?? []
+        )
+      )
+        .filter((ref) => !/^F(?:[1-9]|1[0-2])$/i.test(ref))
+        .slice(0, 4);
+      if (cellMatches.length > 0) {
+        ctxParts.push(`Cells: ${cellMatches.join(', ')}`);
+      }
+
+      if (ctxParts.length > 0) {
+        excelContext = ctxParts.join(' | ');
+      }
+    }
+
     const actionType = classifyActionType(combinedText, appName);
     const title = summarizeStepTitle(
       cluster.marker?.label || keyframeLabel || transcriptText || session.title,
@@ -911,7 +1342,11 @@ function buildStepsLocally(
       actionType,
       visualObservation,
       voiceIntent,
-      targetElement: inferTargetElement(combinedText, actionType, appName),
+      targetElement: cluster.marker?.uiControl?.trim() || inferTargetElement(combinedText, actionType, appName),
+      windowTitle,
+      processName,
+      keyboardShortcut,
+      excelContext,
       inputValues: inputValues.length > 0 ? inputValues : undefined,
       confidence,
       keyframeUrl,
@@ -942,11 +1377,14 @@ function analyzeSessionLocally(session: RecordingSession): WorkflowAnalysis {
     session.title,
     session.description,
     ...session.transcript.map((t) => t.text),
-    ...session.markers.map((m) => `${m.label} ${m.note ?? ''} ${m.appContext ?? ''}`),
+    ...session.markers.map(
+      (m) =>
+        `${m.label} ${m.note ?? ''} ${m.appContext ?? ''} ${m.windowTitle ?? ''} ${m.processName ?? ''} ${m.uiControl ?? ''} ${m.hotkey ?? ''}`
+    ),
     ...session.media.map((m) => m.label ?? ''),
   ].join('\n');
 
-  const detectedApps = detectAppsFromText(allText, session.platform);
+  const detectedApps = detectAppsFromText(allText, session.platform, session);
   const steps = buildStepsLocally(session, detectedApps);
   const detectedVariables = extractVariablesFromSession(session, steps, detectedApps);
   const ambiguities = detectAmbiguitiesFromSession(session, steps, detectedApps, detectedVariables);
@@ -1041,6 +1479,15 @@ const VALID_AMBIGUITY_CATS = new Set<AmbiguityCategory>([
   'identity',
 ]);
 
+const VALID_AUTOMATION_STRATEGIES = new Set<NonNullable<DetectedApp['automationStrategy']>>([
+  'api_connector',
+  'excel_com_graph',
+  'windows_uia',
+  'macos_ax',
+  'playwright_web',
+  'vision_rpa',
+]);
+
 function normalizeCloudAnalysis(
   raw: RawCloudAnalysisPayload,
   session: RecordingSession,
@@ -1066,6 +1513,10 @@ function normalizeCloudAnalysis(
             visualObservation: s.visualObservation?.trim() || 'Observed in screen recording.',
             voiceIntent: s.voiceIntent?.trim() || 'Explained by operator.',
             targetElement: s.targetElement?.trim() || undefined,
+            windowTitle: s.windowTitle?.trim() || undefined,
+            processName: s.processName?.trim() || undefined,
+            keyboardShortcut: s.keyboardShortcut?.trim() || undefined,
+            excelContext: s.excelContext?.trim() || undefined,
             inputValues: Array.isArray(s.inputValues)
               ? s.inputValues.map(String).filter(Boolean)
               : undefined,
@@ -1089,6 +1540,12 @@ function normalizeCloudAnalysis(
             category: (a.category ?? 'other') as AppCategory,
             platform: (a.platform ?? session.platform) as PlatformType,
             suggestedCapability: (a.suggestedCapability ?? 'desktop.action') as AgentCapability,
+            isCustomApp: typeof a.isCustomApp === 'boolean' ? a.isCustomApp : undefined,
+            executableHint: a.executableHint?.trim() || undefined,
+            automationStrategy:
+              a.automationStrategy && VALID_AUTOMATION_STRATEGIES.has(a.automationStrategy)
+                ? a.automationStrategy
+                : undefined,
           }))
       : localFallback.detectedApps;
 
@@ -1157,8 +1614,8 @@ export async function analyzeRecordingSession(
     return localAnalysis;
   }
 
-  // Load up to 6 raster keyframes for vision-capable providers
-  const keyframeAssets = session.media.filter((m) => m.kind === 'keyframe').slice(0, 6);
+  // Load up to 10 raster keyframes for vision-capable providers
+  const keyframeAssets = session.media.filter((m) => m.kind === 'keyframe').slice(0, 10);
   const images: MultimodalImageInput[] = [];
   for (const kf of keyframeAssets) {
     const img = readImageAssetForProvider(
@@ -1186,8 +1643,12 @@ export async function analyzeRecordingSession(
     }
   }
 
-  const systemPrompt = `You are Cloner's Multimodal Workflow Analyst.
-You analyze screen recordings (keyframes), step markers, and voice narration across desktop apps, web portals, spreadsheets, email clients, and mobile apps to extract an exact structured workflow specification.
+  const systemPrompt = `You are Echoform's Full-Desktop Multimodal Workflow Analyst.
+You analyze full-desktop screen recordings (keyframes), step markers, and voice narration across ANY application — including custom/proprietary .exe, WinForms, .NET, Java, Electron, Citrix/VDI title bars, OS taskbar icons, active & background windows, Microsoft Excel formula bars/sheets/cell ranges/macros, menus, dialogs, keyboard hotkeys, web portals, email clients, and mobile apps.
+Explicitly inspect:
+1. OS taskbar, active and background window headers, and proprietary .exe / custom desktop title bars.
+2. Excel formula bars (e.g., XLOOKUP, VLOOKUP, SUMIFS, INDEX/MATCH, pivots, VBA macros), sheet tabs, cell/range references, and .xlsm/.xlsx/.xlsb workbook filenames.
+3. UI controls, menus, modal dialogs, and keyboard shortcuts (Ctrl+C, Ctrl+V, Alt+S, F2, etc.).
 Respond ONLY with a valid JSON object matching this exact schema:
 {
   "summary": "string (2-3 crisp sentences)",
@@ -1202,6 +1663,10 @@ Respond ONLY with a valid JSON object matching this exact schema:
       "visualObservation": "string",
       "voiceIntent": "string",
       "targetElement": "string",
+      "windowTitle": "string (optional active window title bar)",
+      "processName": "string (optional executable or process name)",
+      "keyboardShortcut": "string (optional e.g. Ctrl+C, Alt+S)",
+      "excelContext": "string (optional workbook, sheet name, cell range, formulas)",
       "inputValues": ["string"],
       "confidence": number
     }
@@ -1211,7 +1676,10 @@ Respond ONLY with a valid JSON object matching this exact schema:
       "name": "string",
       "category": "email | browser | desktop_app | mobile_app | spreadsheet | chat | crm | files | api | other",
       "platform": "desktop | mobile | web | cross-platform",
-      "suggestedCapability": "email.read | email.send | browser.automate | spreadsheet.ops | http.request | fs.read_write | desktop.action | mobile.action | llm.reason | notify.user | schedule.cron"
+      "suggestedCapability": "email.read | email.send | browser.automate | spreadsheet.ops | http.request | fs.read_write | desktop.action | mobile.action | llm.reason | notify.user | schedule.cron",
+      "isCustomApp": boolean,
+      "executableHint": "string (optional e.g. LoanDeskPro.exe)",
+      "automationStrategy": "api_connector | excel_com_graph | windows_uia | macos_ax | playwright_web | vision_rpa"
     }
   ],
   "detectedVariables": [
@@ -1242,9 +1710,11 @@ Respond ONLY with a valid JSON object matching this exact schema:
   const markerLines = session.markers
     .map(
       (m) =>
-        `[${(m.timestampMs / 1000).toFixed(1)}s] (${m.appContext ?? 'App'}) ${m.label}${
-          m.note ? `: ${m.note}` : ''
-        }`
+        `[${(m.timestampMs / 1000).toFixed(1)}s] (${m.appContext ?? 'App'}${
+          m.processName ? ` / ${m.processName}` : ''
+        }${m.windowTitle ? ` — "${m.windowTitle}"` : ''}) ${m.label}${
+          m.hotkey ? ` [${m.hotkey}]` : ''
+        }${m.uiControl ? ` <${m.uiControl}>` : ''}${m.note ? `: ${m.note}` : ''}`
     )
     .join('\n');
 
@@ -1263,7 +1733,7 @@ ${transcriptLines || '(none)'}
 MEDIA ASSETS:
 ${session.media.map((m) => `- ${m.kind}: ${m.label ?? m.originalName} (${m.mimeType})`).join('\n') || '(none)'}
 
-Extract every observable step across applications, all dynamic variables, and concrete ambiguities that must be clarified before building an executable AI Agent.`;
+Extract every observable step across applications, all custom desktop executables/windows, Excel workbook/sheet/formula details, hotkeys, dynamic variables, and concrete ambiguities that must be clarified before building an executable AI Agent.`;
 
   const aiResult = await callStructuredAI<RawCloudAnalysisPayload>({
     settings,

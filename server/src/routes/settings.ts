@@ -1,6 +1,11 @@
 import { Router } from 'express';
 import { z } from 'zod';
 import type { ClonerDatabase } from '../db/database.js';
+import {
+  forbidAuditorRole,
+  requireAdminRole,
+  resolveVerifiedActor,
+} from '../services/actorContext.js';
 import { testProviderConnection } from '../services/aiProviders.js';
 
 const updateSettingsSchema = z.object({
@@ -34,6 +39,9 @@ export function createSettingsRouter(db: ClonerDatabase): Router {
 
   router.patch('/', (req, res, next) => {
     try {
+      const actor = resolveVerifiedActor(req, db);
+      requireAdminRole(actor, db, 'modify platform provider and SMTP settings');
+
       const parsed = updateSettingsSchema.safeParse(req.body ?? {});
       if (!parsed.success) {
         res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid settings payload' });
@@ -46,8 +54,11 @@ export function createSettingsRouter(db: ClonerDatabase): Router {
     }
   });
 
-  router.post('/test-provider', async (_req, res, next) => {
+  router.post('/test-provider', async (req, res, next) => {
     try {
+      const actor = resolveVerifiedActor(req, db);
+      forbidAuditorRole(actor, db, 'test AI provider connectivity');
+
       const settings = db.getInternalSettings();
       const result = await testProviderConnection(settings);
       res.json(result);

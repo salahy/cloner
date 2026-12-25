@@ -5,10 +5,12 @@ import os from 'node:os';
 import path from 'node:path';
 import type { Server } from 'node:http';
 import { DatabaseSync } from 'node:sqlite';
+import dns from 'node:dns';
 import { createApp } from '../app.js';
 import { ClonerDatabase } from '../db/database.js';
 import { decryptSecret, signWebhookPayload } from '../services/cryptoService.js';
-import { matchesCronExpression } from '../services/triggerEngine.js';
+import { assertSafeOutboundUrlAsync } from '../services/securityMiddleware.js';
+import { matchesCronExpression, tickScheduler } from '../services/triggerEngine.js';
 import type {
   AgentArchetypeTemplate,
   AgentChatMessage,
@@ -58,6 +60,12 @@ const ADMIN_HEADERS = {
   'X-Echoform-Actor-Role': 'admin',
 };
 
+const AUDITOR_HEADERS = {
+  'X-Echoform-Actor-Id': 'usr_auditor_test',
+  'X-Echoform-Actor-Name': 'Samira Auditor',
+  'X-Echoform-Actor-Role': 'auditor',
+};
+
 describe('Echoform Full Enterprise & Multi-Platform Pipeline Integration Tests', () => {
   let server: Server;
   let db: ClonerDatabase;
@@ -92,7 +100,7 @@ describe('Echoform Full Enterprise & Multi-Platform Pipeline Integration Tests',
       ...init,
       headers: {
         ...(init?.body instanceof FormData ? {} : { 'Content-Type': 'application/json' }),
-        ...(init?.headers ?? {}),
+        ...init?.headers,
       },
     });
     const text = await res.text();
@@ -117,6 +125,7 @@ describe('Echoform Full Enterprise & Multi-Platform Pipeline Integration Tests',
 
     const updated = await api<ProviderSettings>('/api/settings', {
       method: 'PATCH',
+      headers: ADMIN_HEADERS,
       body: JSON.stringify({
         geminiApiKey: 'test-secret-gemini-key-999',
         privacyMode: 'redacted_cloud',
@@ -130,6 +139,7 @@ describe('Echoform Full Enterprise & Multi-Platform Pipeline Integration Tests',
     // Reset back to local_only for deterministic local pipeline tests
     await api('/api/settings', {
       method: 'PATCH',
+      headers: ADMIN_HEADERS,
       body: JSON.stringify({ activeProvider: 'local', privacyMode: 'local_only' }),
     });
   });
@@ -1365,6 +1375,519 @@ describe('Echoform Full Enterprise & Multi-Platform Pipeline Integration Tests',
     expect(finalAudit.status).toBe(200);
     expect(finalAudit.data.valid).toBe(true);
     expect(finalAudit.data.totalEntries).toBeGreaterThanOrEqual(20);
+  });
+
+  // =========================================================================
+  // Step 2: Open-World Full-Desktop & Custom App Capture / Understanding
+  // =========================================================================
+
+  it('discovers custom desktop apps (.exe & WinForms), Excel formulas/workbooks, hotkeys, targeted interview questions, and Echoform standalone .mjs exports', async () => {
+    // 1. Verify custom_desktop_excel_ops preset is exposed
+    const presets = await api<DemoPresetInfo[]>('/api/sessions/demos/presets');
+    expect(presets.status).toBe(200);
+    expect(presets.data.map((p) => p.id)).toContain('custom_desktop_excel_ops');
+
+    // 2. Load custom_desktop_excel_ops demo session
+    const seeded = await api<RecordingSession>('/api/sessions/demos', {
+      method: 'POST',
+      headers: MAKER_HEADERS,
+      body: JSON.stringify({ presetId: 'custom_desktop_excel_ops' }),
+    });
+    expect(seeded.status).toBe(201);
+    const sid = seeded.data.id;
+    expect(seeded.data.platform).toBe('desktop');
+    expect(seeded.data.media.filter((m) => m.kind === 'keyframe').length).toBe(5);
+    expect(seeded.data.markers.length).toBe(5);
+    expect(seeded.data.markers[0].windowTitle).toContain('Pricing_Model_Q4.xlsm');
+    expect(seeded.data.markers[0].processName).toBe('EXCEL.EXE');
+    expect(seeded.data.markers[0].hotkey).toBe('Ctrl+C');
+    expect(seeded.data.markers[1].processName).toBe('LoanDeskPro.exe');
+    expect(seeded.data.markers[1].uiControl).toContain('Calculate Covenant');
+
+    // Verify SVG keyframe has OS taskbar + formula bar + Echoform branding and /uploads serves CSP sandbox
+    const excelKf = seeded.data.media.find((m) => m.kind === 'keyframe')!;
+    const kfResp = await fetch(`${baseUrl}${excelKf.url}`);
+    expect(kfResp.status).toBe(200);
+    expect(kfResp.headers.get('content-security-policy')).toContain('sandbox');
+    expect(kfResp.headers.get('x-content-type-options')).toBe('nosniff');
+    const svgText = await kfResp.text();
+    expect(svgText).toContain('XLOOKUP');
+    expect(svgText).toContain('Echoform Full-Desktop');
+    expect(svgText).toContain('LoanDeskPro.exe');
+
+    // 3. Analyze session -> verify custom apps, strategies, source_workbook, hotkeys, and excelContext
+    const analyzed = await api<{ session: RecordingSession; analysis: WorkflowAnalysis }>(
+      `/api/sessions/${sid}/analyze`,
+      { method: 'POST', headers: MAKER_HEADERS }
+    );
+    expect(analyzed.status).toBe(200);
+    const { analysis } = analyzed.data;
+
+    const excelApp = analysis.detectedApps.find((a) => a.name === 'Microsoft Excel');
+    expect(excelApp?.automationStrategy).toBe('excel_com_graph');
+
+    const loanDeskApp = analysis.detectedApps.find((a) =>
+      a.name.toLowerCase().includes('loandeskpro')
+    );
+    expect(loanDeskApp).toBeDefined();
+    expect(loanDeskApp?.isCustomApp).toBe(true);
+    expect(loanDeskApp?.executableHint).toBe('LoanDeskPro.exe');
+    expect(loanDeskApp?.automationStrategy).toBe('windows_uia');
+
+    const riskGridApp = analysis.detectedApps.find((a) =>
+      a.name.toLowerCase().includes('riskgrid')
+    );
+    expect(riskGridApp).toBeDefined();
+    expect(riskGridApp?.isCustomApp).toBe(true);
+
+    expect(
+      analysis.detectedApps.some((a) => a.name === 'Windows File Explorer / Finder')
+    ).toBe(true);
+
+    const workbookVar = analysis.detectedVariables.find((v) => v.name === 'source_workbook');
+    expect(workbookVar?.exampleValue).toBe('Pricing_Model_Q4.xlsm');
+
+    const excelStep = analysis.steps.find((s) => s.appName === 'Microsoft Excel');
+    expect(excelStep?.windowTitle).toContain('Pricing_Model_Q4.xlsm');
+    expect(excelStep?.keyboardShortcut).toContain('Ctrl+C');
+    expect(excelStep?.excelContext).toContain('XLOOKUP');
+    expect(excelStep?.excelContext).toContain('Pricing_Model_Q4.xlsm');
+
+    const customExeStep = analysis.steps.find((s) => s.appName === 'LoanDeskPro.exe');
+    expect(customExeStep?.processName).toBe('LoanDeskPro.exe');
+    expect(customExeStep?.keyboardShortcut).toContain('Ctrl+V');
+    expect(customExeStep?.targetElement).toContain('Calculate Covenant');
+
+    // 4. Generate Round 1 interview questions -> verify custom desktop & Excel questions
+    const interview = await api<{ questions: ClarificationQuestion[]; readinessPercent: number }>(
+      `/api/sessions/${sid}/interview/generate`,
+      { method: 'POST', headers: MAKER_HEADERS, body: JSON.stringify({}) }
+    );
+    expect(interview.status).toBe(200);
+    expect(
+      interview.data.questions.some((q) =>
+        q.question.toLowerCase().includes('custom desktop software')
+      )
+    ).toBe(true);
+    expect(
+      interview.data.questions.some((q) =>
+        q.question.toLowerCase().includes('excel workbook path')
+      )
+    ).toBe(true);
+
+    // 5. Synthesize agent -> verify desktop.action and spreadsheet.ops carry rich metadata
+    const synth = await api<{ agent: AgentSpec }>(
+      `/api/agents/synthesize/${sid}`,
+      {
+        method: 'POST',
+        headers: MAKER_HEADERS,
+        body: JSON.stringify({ customName: 'Credit Pricing Desktop Agent' }),
+      }
+    );
+    expect(synth.status).toBe(201);
+    const desktopStep = synth.data.agent.blueprint.find((b) => b.capability === 'desktop.action');
+    expect(desktopStep?.actionParams.processName).toBe('LoanDeskPro.exe');
+    expect(desktopStep?.actionParams.windowTitle).toContain('LoanDeskPro.exe');
+    expect(desktopStep?.actionParams.keyboardShortcut).toContain('Ctrl+V');
+    expect(desktopStep?.actionParams.automationStrategy).toBe('windows_uia');
+
+    const sheetStep = synth.data.agent.blueprint.find((b) => b.capability === 'spreadsheet.ops');
+    expect(sheetStep?.actionParams.excelContext).toContain('XLOOKUP');
+    expect(sheetStep?.actionParams.automationStrategy).toBe('excel_com_graph');
+
+    // 6. Export node_script -> verify Echoform branding + explicit capability handlers
+    const nodeExport = await api<ExportBundle>(
+      `/api/agents/${synth.data.agent.id}/export?format=node_script`
+    );
+    expect(nodeExport.status).toBe(200);
+    expect(nodeExport.data.content).toContain('Echoform Standalone Executable AI Agent');
+    expect(nodeExport.data.content).not.toContain('Cloner Standalone');
+    expect(nodeExport.data.content).toContain("case 'desktop.action':");
+    expect(nodeExport.data.content).toContain('pywinautoPayload');
+    expect(nodeExport.data.content).toContain("case 'spreadsheet.ops':");
+    expect(nodeExport.data.content).toContain("case 'mcp.call':");
+    expect(nodeExport.data.content).toContain("case 'knowledge.search':");
+    expect(nodeExport.data.content).toContain("case 'memory.ops':");
+    expect(nodeExport.data.content).toContain("case 'code.transform':");
+    expect(nodeExport.data.content).toContain("case 'agent.delegate':");
+
+    // 7. Verify natural-language custom app discovery & custom marker persistence API
+    const customSes = await api<RecordingSession>('/api/sessions', {
+      method: 'POST',
+      headers: MAKER_HEADERS,
+      body: JSON.stringify({
+        title: 'Treasury Legacy Tool Flow',
+        description: 'Open our custom TreasuryCalc Pro desktop app and export Q4_Budget.xlsm.',
+        platform: 'desktop',
+      }),
+    });
+    expect(customSes.status).toBe(201);
+    const markerRes = await api<{
+      windowTitle?: string;
+      processName?: string;
+      uiControl?: string;
+      hotkey?: string;
+    }>(`/api/sessions/${customSes.data.id}/markers`, {
+      method: 'POST',
+      headers: MAKER_HEADERS,
+      body: JSON.stringify({
+        timestampMs: 1200,
+        label: 'Opened custom window',
+        appContext: 'TreasuryCalc Pro',
+        windowTitle: 'TreasuryCalc Pro — Risk Sheet',
+        processName: 'TreasuryCalc.exe',
+        uiControl: 'btnRunModel',
+        hotkey: 'F5',
+      }),
+    });
+    expect(markerRes.status).toBe(201);
+    expect(markerRes.data.windowTitle).toBe('TreasuryCalc Pro — Risk Sheet');
+    expect(markerRes.data.processName).toBe('TreasuryCalc.exe');
+    expect(markerRes.data.uiControl).toBe('btnRunModel');
+    expect(markerRes.data.hotkey).toBe('F5');
+
+    const nlAnalysis = await api<{ analysis: WorkflowAnalysis }>(
+      `/api/sessions/${customSes.data.id}/analyze`,
+      { method: 'POST', headers: MAKER_HEADERS }
+    );
+    expect(nlAnalysis.status).toBe(200);
+    expect(
+      nlAnalysis.data.analysis.detectedApps.some(
+        (a) => a.isCustomApp && a.name.includes('TreasuryCalc')
+      )
+    ).toBe(true);
+    expect(
+      nlAnalysis.data.analysis.detectedApps.some((a) => a.name === 'Microsoft Excel')
+    ).toBe(true);
+  });
+
+  // =========================================================================
+  // Step 3: Critical Security, RBAC, SSRF, Uploads, Replay & Prod Cron Tests
+  // =========================================================================
+
+  it('enforces RBAC, strict PATCH validation, cookie identity locking, revoked cookie blocking, upload filters, webhook replay guard, SSRF DNS checks, CORS allowlist, and prod cron live mode', async () => {
+    // 1. Admin RBAC: Maker blocked (403) on settings & admin mutation endpoints
+    expect(
+      (
+        await api('/api/settings', {
+          method: 'PATCH',
+          headers: MAKER_HEADERS,
+          body: JSON.stringify({ privacyMode: 'standard_cloud' }),
+        })
+      ).status
+    ).toBe(403);
+    expect(
+      (
+        await api('/api/admin/connectors', {
+          method: 'POST',
+          headers: MAKER_HEADERS,
+          body: JSON.stringify({
+            name: 'Unauthorized Conn',
+            vendor: 'Test',
+            category: 'mcp_custom',
+            description: 'Should be blocked',
+            capabilities: ['mcp.call'],
+            riskTier: 'READ_ONLY',
+            authType: 'mcp_bearer',
+            endpointUrl: '/api/mcp/demo',
+            vaultSecretPath: 'vault://test',
+          }),
+        })
+      ).status
+    ).toBe(403);
+    expect(
+      (
+        await api('/api/admin/policies/pol_maker_checker_wire', {
+          method: 'PATCH',
+          headers: MAKER_HEADERS,
+          body: JSON.stringify({ enabled: false }),
+        })
+      ).status
+    ).toBe(403);
+    expect(
+      (
+        await api('/api/admin/security', {
+          method: 'PATCH',
+          headers: MAKER_HEADERS,
+          body: JSON.stringify({ fourEyesEnforced: false }),
+        })
+      ).status
+    ).toBe(403);
+
+    // 2. Auditor read-only enforcement across mutating routes (403)
+    expect(
+      (
+        await api('/api/sessions', {
+          method: 'POST',
+          headers: AUDITOR_HEADERS,
+          body: JSON.stringify({ title: 'Blocked', platform: 'desktop' }),
+        })
+      ).status
+    ).toBe(403);
+    expect(
+      (
+        await api('/api/agents/create-universal', {
+          method: 'POST',
+          headers: AUDITOR_HEADERS,
+          body: JSON.stringify({ archetype: 'mcp_specialist', name: 'Blocked' }),
+        })
+      ).status
+    ).toBe(403);
+    expect(
+      (
+        await api('/api/admin/connectors/conn_mcp_swift/mcp-call', {
+          method: 'POST',
+          headers: AUDITOR_HEADERS,
+          body: JSON.stringify({ toolName: 'swift_parse_mt103', args: { wireRef: 'WR-88412' } }),
+        })
+      ).status
+    ).toBe(403);
+    expect(
+      (
+        await api('/api/sandbox-systems/reset', {
+          method: 'POST',
+          headers: AUDITOR_HEADERS,
+        })
+      ).status
+    ).toBe(403);
+    expect(
+      (
+        await api('/api/settings/test-provider', {
+          method: 'POST',
+          headers: AUDITOR_HEADERS,
+        })
+      ).status
+    ).toBe(403);
+
+    // 3. PATCH /api/agents/:id strictly rejects protected lifecycle fields (environment, approvedBy)
+    const testAgent = (
+      await api<AgentSpec>('/api/agents/create-universal', {
+        method: 'POST',
+        headers: MAKER_HEADERS,
+        body: JSON.stringify({ archetype: 'workflow_ops', name: 'Promotion Bypass Test Agent' }),
+      })
+    ).data;
+    const bypassPatch = await api<{ error: string }>(`/api/agents/${testAgent.id}`, {
+      method: 'PATCH',
+      headers: MAKER_HEADERS,
+      body: JSON.stringify({ environment: 'production' }),
+    });
+    expect(bypassPatch.status).toBe(400);
+    const unchanged = await api<AgentSpec>(`/api/agents/${testAgent.id}`);
+    expect(unchanged.data.environment).toBe('draft');
+
+    // 4. Cookie-authenticated Maker CANNOT spoof approverRole/approverName in approval body
+    const makerLogin = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        email: 'maya.chen@meridianbank.internal',
+        password: 'EchoformDemo2026!',
+      }),
+    });
+    expect(makerLogin.status).toBe(200);
+    const makerCookie = (makerLogin.headers.get('set-cookie') ?? '').split(';')[0];
+
+    const pausedRun = (
+      await api<AgentRun>(`/api/agents/${testAgent.id}/runs`, {
+        method: 'POST',
+        headers: { Cookie: makerCookie },
+        body: JSON.stringify({ mode: 'dry_run', inputs: {} }),
+      })
+    ).data;
+    expect(pausedRun.status).toBe('awaiting_approval');
+
+    const spoofApprove = await api<{ error: string }>(
+      `/api/agents/${testAgent.id}/runs/${pausedRun.id}/approve`,
+      {
+        method: 'POST',
+        headers: { Cookie: makerCookie },
+        body: JSON.stringify({
+          approved: true,
+          approverRole: 'checker',
+          approverName: 'David Alvarez',
+        }),
+      }
+    );
+    expect(spoofApprove.status).toBe(403);
+    expect(spoofApprove.data.error).toContain('Four-Eyes');
+
+    // 5. Enforced auth mode blocks /api/mcp/demo without cookie AND blocks deactivated user cookie
+    const tempUser = db.createUser({
+      email: 'revoked.user@meridianbank.internal',
+      name: 'Revoked User',
+      passwordHash: db.getUserByEmail('maya.chen@meridianbank.internal')!.passwordHash,
+      role: 'checker',
+      title: 'Former Checker',
+      department: 'Ops',
+      active: true,
+    });
+    const tempLogin = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        email: 'revoked.user@meridianbank.internal',
+        password: 'EchoformDemo2026!',
+      }),
+    });
+    const tempCookie = (tempLogin.headers.get('set-cookie') ?? '').split(';')[0];
+    // Deactivate user directly in SQLite after cookie issuance
+    (db as unknown as { db: DatabaseSync }).db
+      .prepare('UPDATE users SET active = 0 WHERE id = ?')
+      .run(tempUser.id);
+
+    const prevMode = process.env.ECHOFORM_AUTH_MODE;
+    process.env.ECHOFORM_AUTH_MODE = 'enforced';
+    try {
+      const mcpNoAuth = await api('/api/mcp/demo', {
+        method: 'POST',
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
+      });
+      expect(mcpNoAuth.status).toBe(401);
+
+      const revokedCookieRes = await api('/api/agents', {
+        headers: { Cookie: tempCookie },
+      });
+      expect(revokedCookieRes.status).toBe(401);
+    } finally {
+      if (prevMode === undefined) delete process.env.ECHOFORM_AUTH_MODE;
+      else process.env.ECHOFORM_AUTH_MODE = prevMode;
+    }
+
+    // 6. Upload extension allowlist blocks dangerous .html/.exe files
+    const mediaSes = (
+      await api<RecordingSession>('/api/sessions', {
+        method: 'POST',
+        headers: MAKER_HEADERS,
+        body: JSON.stringify({ title: 'Upload Filter Test', platform: 'desktop' }),
+      })
+    ).data;
+    const badMediaForm = new FormData();
+    badMediaForm.append('file', new Blob(['<script>alert(1)</script>'], { type: 'text/html' }), 'evil.html');
+    const badMediaRes = await api(`/api/sessions/${mediaSes.id}/media`, {
+      method: 'POST',
+      headers: MAKER_HEADERS,
+      body: badMediaForm,
+    });
+    expect(badMediaRes.status).toBe(400);
+    expect(JSON.stringify(badMediaRes.data)).toContain('Unsupported media file extension');
+
+    // Generate 1 question to test interview audio upload filter
+    const qs = (
+      await api<{ questions: ClarificationQuestion[] }>(
+        `/api/sessions/${mediaSes.id}/interview/generate`,
+        { method: 'POST', headers: MAKER_HEADERS, body: JSON.stringify({}) }
+      )
+    ).data.questions;
+    const badAudioForm = new FormData();
+    badAudioForm.append('audio', new Blob(['MZ'], { type: 'application/octet-stream' }), 'payload.exe');
+    const badAudioRes = await api(`/api/sessions/${mediaSes.id}/interview/${qs[0].id}/voice`, {
+      method: 'POST',
+      headers: MAKER_HEADERS,
+      body: badAudioForm,
+    });
+    expect(badAudioRes.status).toBe(400);
+    expect(JSON.stringify(badAudioRes.data)).toContain('Unsupported audio file extension');
+
+    // 7. Webhook replay protection & stale timestamp window rejection
+    const hookAgent = (
+      await api<AgentSpec>('/api/agents/create-universal', {
+        method: 'POST',
+        headers: MAKER_HEADERS,
+        body: JSON.stringify({ archetype: 'mcp_specialist', name: 'Replay Protected Hook Agent' }),
+      })
+    ).data;
+    const hookCfg = (
+      await api<WebhookConfigInfo & { plainSecret: string }>(
+        `/api/agents/${hookAgent.id}/webhook`,
+        {
+          method: 'POST',
+          headers: ADMIN_HEADERS,
+          body: JSON.stringify({ enabled: true, rotateSecret: true }),
+        }
+      )
+    ).data;
+
+    const replayBody = JSON.stringify({ mode: 'dry_run', inputs: { reference_id: 'WR-88412' } });
+    const replaySig = signWebhookPayload(hookCfg.plainSecret, replayBody);
+    const staleTs = String(Math.floor(Date.now() / 1000) - 600);
+    const staleRes = await api<{ error: string }>(`/api/webhooks/${hookAgent.id}`, {
+      method: 'POST',
+      headers: { 'X-Echoform-Signature': replaySig, 'X-Echoform-Timestamp': staleTs },
+      body: replayBody,
+    });
+    expect(staleRes.status).toBe(401);
+    expect(staleRes.data.error).toContain('timestamp');
+
+    const freshTs = String(Math.floor(Date.now() / 1000));
+    const firstHook = await api(`/api/webhooks/${hookAgent.id}`, {
+      method: 'POST',
+      headers: { 'X-Echoform-Signature': replaySig, 'X-Echoform-Timestamp': freshTs },
+      body: replayBody,
+    });
+    expect(firstHook.status).toBe(201);
+
+    const replayAttempt = await api<{ error: string }>(`/api/webhooks/${hookAgent.id}`, {
+      method: 'POST',
+      headers: { 'X-Echoform-Signature': replaySig, 'X-Echoform-Timestamp': freshTs },
+      body: replayBody,
+    });
+    expect(replayAttempt.status).toBe(401);
+    expect(replayAttempt.data.error).toContain('replay');
+
+    // 8. Async SSRF Guard blocks IPv4-mapped IPv6 and DNS rebinding to RFC1918/metadata IPs
+    await expect(assertSafeOutboundUrlAsync('http://[::ffff:127.0.0.1]/secret')).rejects.toThrow(
+      'SSRF Guard'
+    );
+    await expect(
+      assertSafeOutboundUrlAsync('http://[::ffff:169.254.169.254]/latest/meta-data/')
+    ).rejects.toThrow('SSRF Guard');
+
+    const originalLookup = dns.promises.lookup;
+    (dns.promises as { lookup: unknown }).lookup = async () => [
+      { address: '10.0.0.5', family: 4 },
+    ];
+    try {
+      await expect(assertSafeOutboundUrlAsync('https://rebind.attacker.example/api')).rejects.toThrow(
+        'SSRF Guard'
+      );
+    } finally {
+      (dns.promises as { lookup: unknown }).lookup = originalLookup;
+    }
+
+    // 9. CORS allows localhost in dev and omits Allow-Origin for untrusted origins
+    const okCors = await fetch(`${baseUrl}/api/health`, {
+      headers: { Origin: 'http://localhost:5173' },
+    });
+    expect(okCors.headers.get('access-control-allow-origin')).toBe('http://localhost:5173');
+
+    const badCors = await fetch(`${baseUrl}/api/health`, {
+      headers: { Origin: 'https://evil.attacker.example' },
+    });
+    expect(badCors.headers.get('access-control-allow-origin')).toBeNull();
+
+    // 10. tickScheduler runs production-promoted agents in 'live' mode
+    const cronAgent = (
+      await api<AgentSpec>('/api/agents/create-universal', {
+        method: 'POST',
+        headers: MAKER_HEADERS,
+        body: JSON.stringify({ archetype: 'mcp_specialist', name: 'Prod Cron Live Agent' }),
+      })
+    ).data;
+    db.updateAgent(cronAgent.id, {
+      status: 'active',
+      environment: 'production',
+      trigger: { type: 'schedule', description: 'Every minute', cronExpression: '* * * * *', enabled: true },
+    });
+    const firedIds = await tickScheduler(db, new Date(2026, 11, 25, 11, 30, 0));
+    expect(firedIds).toContain(cronAgent.id);
+    const cronRuns = db.listAgentRuns(cronAgent.id);
+    expect(cronRuns[0]?.mode).toBe('live');
+
+    // Final audit chain check
+    const auditAfterSec = await api<AuditVerificationResult>('/api/admin/audit/verify');
+    expect(auditAfterSec.status).toBe(200);
+    expect(auditAfterSec.data.valid).toBe(true);
   });
 });
 

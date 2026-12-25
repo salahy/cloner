@@ -6,11 +6,12 @@
   "main": "main.js",
   "scripts": {
     "start": "electron .",
-    "capture": "ECHOFORM_APP=capture electron .",
-    "workforce": "ECHOFORM_APP=workforce electron .",
-    "dev": "ECHOFORM_DEV=1 ECHOFORM_APP=capture electron .",
-    "dev:capture": "ECHOFORM_DEV=1 ECHOFORM_APP=capture electron .",
-    "dev:workforce": "ECHOFORM_DEV=1 ECHOFORM_APP=workforce electron .",
+    "capture": "electron . --app=capture",
+    "workforce": "electron . --app=workforce",
+    "dev": "electron . --dev --app=capture",
+    "dev:capture": "electron . --dev --app=capture",
+    "dev:workforce": "electron . --dev --app=workforce",
+    "worker": "electron . --app=workforce --worker",
     "pack": "electron-builder --dir",
     "dist": "electron-builder",
     "dist:mac": "electron-builder --mac",
@@ -33,6 +34,10 @@
       "package.json"
     ],
     "extraResources": [
+      {
+        "from": "../shared/dist",
+        "to": "shared/dist"
+      },
       {
         "from": "../server/dist",
         "to": "server/dist"

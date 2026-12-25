@@ -45,7 +45,7 @@ function buildInputJsonSchema(agent: AgentSpec): Record<string, unknown> {
 
 function generateJsonExport(agent: AgentSpec): ExportBundle {
   const payload = {
-    schema: 'https://cloner.local/schemas/agent-spec-v1.json',
+    schema: 'https://echoform.local/schemas/agent-spec-v1.json',
     exportedAt: new Date().toISOString(),
     agent,
   };
@@ -68,7 +68,7 @@ function generateNodeScriptExport(agent: AgentSpec): ExportBundle {
 
   const content = `#!/usr/bin/env node
 /**
- * Cloner Standalone Executable AI Agent
+ * Echoform Standalone Executable AI Agent
  * Name: ${agent.name} (${agent.codename})
  * Tagline: ${agent.tagline}
  * Platform: ${agent.targetPlatform}
@@ -81,6 +81,7 @@ function generateNodeScriptExport(agent: AgentSpec): ExportBundle {
  */
 
 import readline from 'node:readline/promises';
+import vm from 'node:vm';
 import { stdin as inputStream, stdout as outputStream } from 'node:process';
 
 export const AGENT_SPEC = ${JSON.stringify(
@@ -151,12 +152,13 @@ async function promptApproval(rl, step, resolvedParams) {
   return /^y(es)?$/i.test(answer.trim());
 }
 
-async function executeCapability(step, params, mode) {
+async function executeCapability(step, params, mode, runtimeState) {
   switch (step.capability) {
     case 'http.request': {
       if (mode === 'live' && typeof params.url === 'string' && /^https?:\\/\\//.test(params.url)) {
         const res = await fetch(params.url, {
           method: params.method || 'POST',
+          redirect: 'error',
           headers: params.headers || { 'Content-Type': 'application/json' },
           body: params.method === 'GET' ? undefined : JSON.stringify(params.body || {}),
         });
@@ -165,14 +167,97 @@ async function executeCapability(step, params, mode) {
       }
       return { simulated: true, method: params.method || 'POST', url: params.url };
     }
+    case 'desktop.action': {
+      return {
+        mode,
+        driver: 'windows_uia / pywinauto',
+        automationStrategy: params.automationStrategy || 'windows_uia',
+        appName: params.appName,
+        processName: params.processName || null,
+        windowTitle: params.windowTitle || null,
+        targetElement: params.targetElement || null,
+        keyboardShortcut: params.keyboardShortcut || null,
+        lookupValue: params.lookupValue || null,
+        pywinautoPayload: {
+          connect: params.processName
+            ? { path: params.processName, title_re: params.windowTitle || '.*' }
+            : { title_re: params.windowTitle || params.appName || '.*' },
+          control: params.targetElement || null,
+          send_keys: params.keyboardShortcut || null,
+        },
+        status: mode === 'live' ? 'DISPATCH_TO_DESKTOP_WORKER' : 'DRY_RUN_UIA_PREVIEW',
+      };
+    }
     case 'spreadsheet.ops': {
       const observed = Number(params.observedAmount || 0);
       const threshold = Number(params.thresholdAmount || 10000);
       return {
+        mode,
         workbook: params.workbook,
+        appName: params.appName || 'Microsoft Excel',
+        automationStrategy: params.automationStrategy || 'excel_com_graph',
+        excelContext: params.excelContext || null,
+        windowTitle: params.windowTitle || null,
+        keyboardShortcut: params.keyboardShortcut || null,
         evaluatedVariance: observed,
         threshold,
         escalationRequired: Math.abs(observed) >= threshold,
+        executionMode: mode === 'live' ? 'COM_OR_GRAPH_EXECUTE' : 'DRY_RUN_PREVIEW',
+      };
+    }
+    case 'mcp.call': {
+      const endpointUrl = params.endpointUrl || process.env.ECHOFORM_MCP_URL || '/api/mcp/demo';
+      const rpcPayload = {
+        jsonrpc: '2.0',
+        id: Date.now(),
+        method: 'tools/call',
+        params: { name: params.toolName, arguments: params.args || {} },
+      };
+      if (mode === 'live' && /^https?:\\/\\//.test(endpointUrl)) {
+        const res = await fetch(endpointUrl, {
+          method: 'POST',
+          redirect: 'error',
+          headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+          body: JSON.stringify(rpcPayload),
+        });
+        return { status: res.status, mcpResponse: await res.json() };
+      }
+      return { mode, endpointUrl, toolName: params.toolName, rpcPayload, status: 'DRY_RUN_MCP_PREVIEW' };
+    }
+    case 'knowledge.search': {
+      return {
+        mode,
+        query: params.query || '',
+        topK: Number(params.topK || 3),
+        status: 'KNOWLEDGE_BASE_QUERY_READY',
+        hits: [],
+      };
+    }
+    case 'memory.ops': {
+      const op = params.operation || 'read';
+      if (op === 'write' && params.key) {
+        runtimeState.memory[params.key] = params.value;
+      }
+      return {
+        mode,
+        operation: op,
+        key: params.key || null,
+        value: op === 'read' ? runtimeState.memory[params.key] ?? null : params.value ?? null,
+        memoryKeys: Object.keys(runtimeState.memory),
+      };
+    }
+    case 'code.transform': {
+      const code = String(params.code || 'return inputs;');
+      const sandbox = vm.createContext({ inputs: runtimeState.inputs, params, Math, JSON, Number, String, Array, Object });
+      const result = vm.runInContext(\`(() => { \${code} })()\`, sandbox, { timeout: 500 });
+      return { mode, runtime: 'node:vm', result };
+    }
+    case 'agent.delegate': {
+      return {
+        mode,
+        targetAgentId: params.targetAgentId || null,
+        objective: params.objective || step.title,
+        status: mode === 'live' ? 'READY_FOR_ORCHESTRATOR_DISPATCH' : 'DRY_RUN_DELEGATION_PREVIEW',
       };
     }
     case 'email.send': {
@@ -194,9 +279,10 @@ export async function runAgent(options = {}) {
   const inputs = { ...DEFAULT_INPUTS, ...(options.inputs || {}) };
   const autoApprove = Boolean(options.autoApprove);
   const auditLog = [];
+  const runtimeState = { inputs, memory: {} };
   const rl = autoApprove ? null : readline.createInterface({ input: inputStream, output: outputStream });
 
-  console.log(\`\\n[Cloner Agent] Starting "\${AGENT_SPEC.name}" in \${mode.toUpperCase()} mode...\`);
+  console.log(\`\\n[Echoform Agent] Starting "\${AGENT_SPEC.name}" in \${mode.toUpperCase()} mode...\`);
 
   try {
     for (const step of AGENT_SPEC.blueprint) {
@@ -210,7 +296,7 @@ export async function runAgent(options = {}) {
         }
       }
 
-      const output = await executeCapability(step, resolvedParams, mode);
+      const output = await executeCapability(step, resolvedParams, mode, runtimeState);
       auditLog.push({
         step: step.order,
         title: step.title,
@@ -221,7 +307,7 @@ export async function runAgent(options = {}) {
       });
       console.log(\`[OK] Step \${step.order}/\${AGENT_SPEC.blueprint.length}: \${step.title}\`);
     }
-    console.log(\`\\n[Cloner Agent] "\${AGENT_SPEC.name}" finished successfully.\`);
+    console.log(\`\\n[Echoform Agent] "\${AGENT_SPEC.name}" finished successfully.\`);
     return { status: 'completed', auditLog };
   } finally {
     if (rl) rl.close();
@@ -249,7 +335,7 @@ function generateMcpToolExport(agent: AgentSpec): ExportBundle {
   const mcpManifest = {
     mcpVersion: '2024-11-05',
     server: {
-      name: `cloner-${agent.codename}`,
+      name: `echoform-${agent.codename}`,
       version: `${agent.version}.0.0`,
       description: agent.description,
     },
@@ -442,7 +528,7 @@ ${edgeCaseRows}
 ${agent.successCriteria.map((c) => `- [ ] ${c}`).join('\n')}
 
 ---
-*Generated by Cloner AI Agent Studio on ${new Date().toISOString()}*
+*Generated by Echoform AI Agent Studio on ${new Date().toISOString()}*
 `;
 
   return {

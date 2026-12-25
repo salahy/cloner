@@ -157,11 +157,13 @@ export async function tickScheduler(
 
     try {
       const settings = db.getInternalSettings();
+      const runMode: 'dry_run' | 'live' =
+        agent.environment === 'production' ? 'live' : 'dry_run';
       const run = await startAgentRun(
         db,
         agent,
         {
-          mode: 'dry_run',
+          mode: runMode,
           inputs: buildDefaultInputsForAgent(agent),
         },
         settings,
@@ -275,6 +277,27 @@ export async function fireScheduledAgentNow(
   return run;
 }
 
+const WEBHOOK_REPLAY_TTL_MS = 60_000;
+const WEBHOOK_MAX_CACHE_ENTRIES = 500;
+const recentWebhookSignatures = new Map<string, number>();
+
+function pruneWebhookReplayCache(nowMs: number): void {
+  for (const [key, expiresAt] of recentWebhookSignatures.entries()) {
+    if (expiresAt <= nowMs) {
+      recentWebhookSignatures.delete(key);
+    }
+  }
+  if (recentWebhookSignatures.size > WEBHOOK_MAX_CACHE_ENTRIES) {
+    const excess = recentWebhookSignatures.size - WEBHOOK_MAX_CACHE_ENTRIES;
+    let removed = 0;
+    for (const key of recentWebhookSignatures.keys()) {
+      recentWebhookSignatures.delete(key);
+      removed += 1;
+      if (removed >= excess) break;
+    }
+  }
+}
+
 /**
  * Verifies an inbound HMAC-SHA256 `X-Echoform-Signature` header against the agent's
  * AES-256-GCM decrypted webhook secret and fires a real AgentRun on match.
@@ -284,7 +307,9 @@ export async function verifyAndTriggerWebhook(
   agentId: string,
   rawBody: string | Buffer,
   parsedBody: Record<string, unknown>,
-  signatureHeader: string | undefined
+  signatureHeader: string | undefined,
+  timestampHeader?: string,
+  options?: { allowReplay?: boolean }
 ): Promise<{ run: AgentRun; verifiedSignature: string }> {
   const agent = db.getAgent(agentId);
   if (!agent) {
@@ -310,6 +335,30 @@ export async function verifyAndTriggerWebhook(
     throw new HttpError(403, 'Inbound webhook is not enabled or configured for this agent.');
   }
 
+  if (timestampHeader !== undefined && timestampHeader.trim().length > 0) {
+    const rawNum = Number(timestampHeader.trim());
+    const tsMs = Number.isFinite(rawNum)
+      ? rawNum < 1e12
+        ? rawNum * 1000
+        : rawNum
+      : Number.NaN;
+    if (!Number.isFinite(tsMs) || Math.abs(Date.now() - tsMs) > 300_000) {
+      appendAudit(db, {
+        actorId: WEBHOOK_ACTOR.id,
+        actorName: WEBHOOK_ACTOR.name,
+        actorRole: WEBHOOK_ACTOR.role,
+        appSource: 'runtime',
+        action: 'webhook.timestamp_rejected',
+        resourceType: 'agent',
+        resourceId: agentId,
+        summary: `Rejected inbound webhook for "${agent.name}" — timestamp outside ±300s freshness window.`,
+        outcome: 'blocked',
+        metadata: { agentId, timestampHeader: timestampHeader.slice(0, 32) },
+      });
+      throw new HttpError(401, 'Webhook timestamp expired or out of window.');
+    }
+  }
+
   const valid = verifyWebhookSignature(secret, rawBody, signatureHeader);
   if (!valid || !signatureHeader) {
     appendAudit(db, {
@@ -328,6 +377,31 @@ export async function verifyAndTriggerWebhook(
       },
     });
     throw new HttpError(401, 'Invalid webhook HMAC-SHA256 signature.');
+  }
+
+  if (!options?.allowReplay) {
+    const nowMs = Date.now();
+    if (recentWebhookSignatures.size > WEBHOOK_MAX_CACHE_ENTRIES) {
+      pruneWebhookReplayCache(nowMs);
+    }
+    const replayKey = `${agentId}:${signatureHeader.trim().toLowerCase()}`;
+    const existingExpiry = recentWebhookSignatures.get(replayKey);
+    if (existingExpiry !== undefined && existingExpiry > nowMs) {
+      appendAudit(db, {
+        actorId: WEBHOOK_ACTOR.id,
+        actorName: WEBHOOK_ACTOR.name,
+        actorRole: WEBHOOK_ACTOR.role,
+        appSource: 'runtime',
+        action: 'webhook.replay_blocked',
+        resourceType: 'agent',
+        resourceId: agentId,
+        summary: `Rejected duplicate replayed webhook delivery for "${agent.name}".`,
+        outcome: 'blocked',
+        metadata: { agentId, signaturePrefix: signatureHeader.slice(0, 18) },
+      });
+      throw new HttpError(401, 'Duplicate webhook replay detected.');
+    }
+    recentWebhookSignatures.set(replayKey, nowMs + WEBHOOK_REPLAY_TTL_MS);
   }
 
   const mode: 'dry_run' | 'live' = parsedBody.mode === 'live' ? 'live' : 'dry_run';

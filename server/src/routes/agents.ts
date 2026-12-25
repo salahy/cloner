@@ -2,7 +2,7 @@ import { Router } from 'express';
 import { z } from 'zod';
 import type { ExportBundle } from '@cloner/shared';
 import type { ClonerDatabase } from '../db/database.js';
-import { extractActorContext } from '../services/actorContext.js';
+import { forbidAuditorRole, resolveVerifiedActor } from '../services/actorContext.js';
 import { appendAudit } from '../services/auditService.js';
 import { analyzeRecordingSession } from '../services/workflowAnalyzer.js';
 import { synthesizeAgentFromSession } from '../services/agentSynthesizer.js';
@@ -44,6 +44,50 @@ const createUniversalAgentSchema = z.object({
   targetPlatform: z.enum(['desktop', 'mobile', 'web', 'cross-platform']).optional(),
   delegateAgentId: z.string().trim().max(120).optional(),
 });
+
+const updateAgentSchema = z
+  .object({
+    name: z.string().trim().min(1).max(120).optional(),
+    tagline: z.string().trim().max(300).optional(),
+    description: z.string().max(4000).optional(),
+    status: z.enum(['draft', 'active', 'paused']).optional(),
+    persona: z
+      .object({
+        role: z.string().max(200).optional(),
+        tone: z.string().max(200).optional(),
+        communicationStyle: z.string().max(500).optional(),
+      })
+      .strict()
+      .optional(),
+    systemPrompt: z.string().max(20_000).optional(),
+    trigger: z
+      .object({
+        type: z
+          .enum(['manual', 'schedule', 'email_received', 'webhook', 'app_event', 'file_watch'])
+          .optional(),
+        description: z.string().max(1000).optional(),
+        cronExpression: z.string().max(120).optional(),
+        enabled: z.boolean().optional(),
+      })
+      .strict()
+      .optional(),
+    inputs: z.array(z.record(z.unknown())).optional(),
+    tools: z.array(z.record(z.unknown())).optional(),
+    blueprint: z.array(z.record(z.unknown())).optional(),
+    guardrails: z.array(z.string().max(2000)).optional(),
+    edgeCaseRules: z
+      .array(
+        z
+          .object({
+            condition: z.string().max(1000),
+            action: z.string().max(2000),
+          })
+          .strict()
+      )
+      .optional(),
+    successCriteria: z.array(z.string().max(2000)).optional(),
+  })
+  .strict();
 
 const promoteAgentSchema = z.object({
   targetEnvironment: z.enum(['draft', 'staging', 'production']),
@@ -118,6 +162,9 @@ export function createAgentsRouter(db: ClonerDatabase): Router {
   // POST /api/agents/create-universal
   router.post('/create-universal', (req, res, next) => {
     try {
+      const actor = resolveVerifiedActor(req, db);
+      forbidAuditorRole(actor, db, 'create agents');
+
       const parsed = createUniversalAgentSchema.safeParse(req.body ?? {});
       if (!parsed.success) {
         res.status(400).json({
@@ -126,7 +173,6 @@ export function createAgentsRouter(db: ClonerDatabase): Router {
         return;
       }
 
-      const actor = extractActorContext(req);
       const created = createUniversalAgent(db, parsed.data, actor);
       res.status(201).json(created);
     } catch (err) {
@@ -137,6 +183,9 @@ export function createAgentsRouter(db: ClonerDatabase): Router {
   // POST /api/agents/synthesize/:sessionId
   router.post('/synthesize/:sessionId', async (req, res, next) => {
     try {
+      const actor = resolveVerifiedActor(req, db);
+      forbidAuditorRole(actor, db, 'synthesize agents');
+
       const sessionId = paramStr(req.params.sessionId);
       const session = db.getSession(sessionId);
       if (!session) {
@@ -150,7 +199,6 @@ export function createAgentsRouter(db: ClonerDatabase): Router {
         return;
       }
 
-      const actor = extractActorContext(req);
       const settings = db.getInternalSettings();
       let analysis = session.analysis;
       if (!analysis) {
@@ -228,15 +276,27 @@ export function createAgentsRouter(db: ClonerDatabase): Router {
     }
   });
 
-  // PATCH /api/agents/:agentId
+  // PATCH /api/agents/:agentId (strictly excludes environment/approvedBy/createdBy/id)
   router.patch('/:agentId', (req, res, next) => {
     try {
+      const actor = resolveVerifiedActor(req, db);
+      forbidAuditorRole(actor, db, 'update agent definitions');
+
       const agentId = paramStr(req.params.agentId);
-      if (!req.body || typeof req.body !== 'object') {
-        res.status(400).json({ error: 'Invalid agent update payload' });
+      const parsed = updateAgentSchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        res.status(400).json({
+          error:
+            parsed.error.issues[0]?.message ??
+            'Invalid agent update payload (protected lifecycle fields cannot be modified via PATCH)',
+        });
         return;
       }
-      const updated = db.updateAgent(agentId, req.body);
+
+      const updated = db.updateAgent(
+        agentId,
+        parsed.data as unknown as Partial<import('@cloner/shared').AgentSpec>
+      );
       if (!updated) {
         res.status(404).json({ error: 'Agent not found' });
         return;
@@ -250,6 +310,9 @@ export function createAgentsRouter(db: ClonerDatabase): Router {
   // POST /api/agents/:agentId/promote
   router.post('/:agentId/promote', (req, res, next) => {
     try {
+      const actor = resolveVerifiedActor(req, db);
+      forbidAuditorRole(actor, db, 'promote agents across lifecycle environments');
+
       const agentId = paramStr(req.params.agentId);
       const agent = db.getAgent(agentId);
       if (!agent) {
@@ -265,7 +328,6 @@ export function createAgentsRouter(db: ClonerDatabase): Router {
         return;
       }
 
-      const actor = extractActorContext(req);
       const targetEnv = parsed.data.targetEnvironment;
       const securityConfig = db.getSecurityConfig();
       const promoPolicy = db.getPolicy('pol_prod_promotion');
@@ -334,6 +396,9 @@ export function createAgentsRouter(db: ClonerDatabase): Router {
   // DELETE /api/agents/:agentId
   router.delete('/:agentId', (req, res, next) => {
     try {
+      const actor = resolveVerifiedActor(req, db);
+      forbidAuditorRole(actor, db, 'delete agents');
+
       const deleted = db.deleteAgent(paramStr(req.params.agentId));
       if (!deleted) {
         res.status(404).json({ error: 'Agent not found' });
@@ -350,6 +415,9 @@ export function createAgentsRouter(db: ClonerDatabase): Router {
   // POST /api/agents/:agentId/runs
   router.post('/:agentId/runs', async (req, res, next) => {
     try {
+      const actor = resolveVerifiedActor(req, db);
+      forbidAuditorRole(actor, db, 'execute agent runs');
+
       const agent = db.getAgent(paramStr(req.params.agentId));
       if (!agent) {
         res.status(404).json({ error: 'Agent not found' });
@@ -360,7 +428,6 @@ export function createAgentsRouter(db: ClonerDatabase): Router {
         res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid run payload' });
         return;
       }
-      const actor = extractActorContext(req);
       const settings = db.getInternalSettings();
       const run = await startAgentRun(db, agent, parsed.data, settings, actor);
       res.status(201).json(run);
@@ -386,6 +453,9 @@ export function createAgentsRouter(db: ClonerDatabase): Router {
   // POST /api/agents/:agentId/runs/:runId/approve
   router.post('/:agentId/runs/:runId/approve', async (req, res, next) => {
     try {
+      const actor = resolveVerifiedActor(req, db);
+      forbidAuditorRole(actor, db, 'approve or reject dual-control checkpoints');
+
       const agent = db.getAgent(paramStr(req.params.agentId));
       if (!agent) {
         res.status(404).json({ error: 'Agent not found' });
@@ -397,7 +467,6 @@ export function createAgentsRouter(db: ClonerDatabase): Router {
         return;
       }
       const runId = paramStr(req.params.runId);
-      const actor = extractActorContext(req);
       const settings = db.getInternalSettings();
 
       try {
@@ -458,6 +527,9 @@ export function createAgentsRouter(db: ClonerDatabase): Router {
   // POST /api/agents/:agentId/knowledge
   router.post('/:agentId/knowledge', (req, res, next) => {
     try {
+      const actor = resolveVerifiedActor(req, db);
+      forbidAuditorRole(actor, db, 'add knowledge documents');
+
       const agentId = paramStr(req.params.agentId);
       if (!db.getAgent(agentId)) {
         res.status(404).json({ error: 'Agent not found' });
@@ -470,7 +542,6 @@ export function createAgentsRouter(db: ClonerDatabase): Router {
         });
         return;
       }
-      const actor = extractActorContext(req);
       const doc = addKnowledgeDocument(db, agentId, parsed.data, actor);
       res.status(201).json(doc);
     } catch (err) {
@@ -481,6 +552,9 @@ export function createAgentsRouter(db: ClonerDatabase): Router {
   // DELETE /api/agents/:agentId/knowledge/:docId
   router.delete('/:agentId/knowledge/:docId', (req, res, next) => {
     try {
+      const actor = resolveVerifiedActor(req, db);
+      forbidAuditorRole(actor, db, 'delete knowledge documents');
+
       const agentId = paramStr(req.params.agentId);
       const docId = paramStr(req.params.docId);
       if (!db.deleteKnowledgeDoc(agentId, docId)) {
@@ -512,6 +586,9 @@ export function createAgentsRouter(db: ClonerDatabase): Router {
   // POST /api/agents/:agentId/memory
   router.post('/:agentId/memory', (req, res, next) => {
     try {
+      const actor = resolveVerifiedActor(req, db);
+      forbidAuditorRole(actor, db, 'update agent memory');
+
       const agentId = paramStr(req.params.agentId);
       const agent = db.getAgent(agentId);
       if (!agent) {
@@ -525,7 +602,6 @@ export function createAgentsRouter(db: ClonerDatabase): Router {
         });
         return;
       }
-      const actor = extractActorContext(req);
       const item = db.upsertAgentMemory({
         agentId,
         key: parsed.data.key,
@@ -556,6 +632,9 @@ export function createAgentsRouter(db: ClonerDatabase): Router {
   // DELETE /api/agents/:agentId/memory/:memoryId
   router.delete('/:agentId/memory/:memoryId', (req, res, next) => {
     try {
+      const actor = resolveVerifiedActor(req, db);
+      forbidAuditorRole(actor, db, 'delete agent memory items');
+
       const agentId = paramStr(req.params.agentId);
       const memoryId = paramStr(req.params.memoryId);
       if (!db.deleteAgentMemory(agentId, memoryId)) {
@@ -587,6 +666,9 @@ export function createAgentsRouter(db: ClonerDatabase): Router {
   // POST /api/agents/:agentId/chat
   router.post('/:agentId/chat', async (req, res, next) => {
     try {
+      const actor = resolveVerifiedActor(req, db);
+      forbidAuditorRole(actor, db, 'send agent chat messages');
+
       const agentId = paramStr(req.params.agentId);
       const agent = db.getAgent(agentId);
       if (!agent) {
@@ -601,7 +683,6 @@ export function createAgentsRouter(db: ClonerDatabase): Router {
         return;
       }
 
-      const actor = extractActorContext(req);
       const settings = db.getInternalSettings();
       const result = await chatWithAgent(
         db,
@@ -621,6 +702,9 @@ export function createAgentsRouter(db: ClonerDatabase): Router {
   // DELETE /api/agents/:agentId/chat
   router.delete('/:agentId/chat', (req, res, next) => {
     try {
+      const actor = resolveVerifiedActor(req, db);
+      forbidAuditorRole(actor, db, 'clear agent chat history');
+
       const agentId = paramStr(req.params.agentId);
       if (!db.getAgent(agentId)) {
         res.status(404).json({ error: 'Agent not found' });
@@ -652,6 +736,9 @@ export function createAgentsRouter(db: ClonerDatabase): Router {
   // POST /api/agents/:agentId/webhook
   router.post('/:agentId/webhook', (req, res, next) => {
     try {
+      const actor = resolveVerifiedActor(req, db);
+      forbidAuditorRole(actor, db, 'configure agent webhooks');
+
       const agentId = paramStr(req.params.agentId);
       const agent = db.getAgent(agentId);
       if (!agent) {
@@ -677,7 +764,6 @@ export function createAgentsRouter(db: ClonerDatabase): Router {
         plainSecret,
       });
 
-      const actor = extractActorContext(req);
       appendAudit(db, {
         actorId: actor.id,
         actorName: actor.name,
@@ -702,6 +788,9 @@ export function createAgentsRouter(db: ClonerDatabase): Router {
   // POST /api/agents/:agentId/webhook/test
   router.post('/:agentId/webhook/test', async (req, res, next) => {
     try {
+      const actor = resolveVerifiedActor(req, db);
+      forbidAuditorRole(actor, db, 'fire webhook test events');
+
       const agentId = paramStr(req.params.agentId);
       const agent = db.getAgent(agentId);
       if (!agent) {
@@ -726,15 +815,24 @@ export function createAgentsRouter(db: ClonerDatabase): Router {
         return;
       }
 
+      const tsSec = String(Math.floor(Date.now() / 1000));
       const payloadObj: Record<string, unknown> = {
         mode: parsed.data.mode ?? 'dry_run',
         inputs: parsed.data.body ?? {},
+        testTimestamp: Date.now(),
       };
       const rawJson = JSON.stringify(payloadObj);
       const signature = signWebhookPayload(secret, rawJson);
 
       try {
-        const result = await verifyAndTriggerWebhook(db, agentId, rawJson, payloadObj, signature);
+        const result = await verifyAndTriggerWebhook(
+          db,
+          agentId,
+          rawJson,
+          payloadObj,
+          signature,
+          tsSec
+        );
         res.json(result);
       } catch (err) {
         if (err instanceof HttpError) {
@@ -751,12 +849,14 @@ export function createAgentsRouter(db: ClonerDatabase): Router {
   // POST /api/agents/:agentId/trigger-now
   router.post('/:agentId/trigger-now', async (req, res, next) => {
     try {
+      const actor = resolveVerifiedActor(req, db);
+      forbidAuditorRole(actor, db, 'trigger scheduled agent runs');
+
       const agent = db.getAgent(paramStr(req.params.agentId));
       if (!agent) {
         res.status(404).json({ error: 'Agent not found' });
         return;
       }
-      const actor = extractActorContext(req);
       const run = await fireScheduledAgentNow(db, agent, actor);
       res.status(201).json(run);
     } catch (err) {

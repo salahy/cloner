@@ -7,6 +7,8 @@ import {
   Bot,
   CheckCircle2,
   Inbox,
+  Lock,
+  LogIn,
   Maximize2,
   Minimize2,
   Monitor,
@@ -17,6 +19,7 @@ import {
   ShieldCheck,
   Sparkles,
 } from 'lucide-react';
+import type { FormEvent } from 'react';
 import type {
   ActiveOperator,
   AgentSpec,
@@ -70,6 +73,8 @@ export interface ClonerDesktopSource {
 export interface ClonerActiveWindowInfo {
   appName: string;
   windowTitle: string;
+  processName?: string;
+  uiControl?: string;
   platform: string;
   timestamp: number;
   isSensitiveWindow?: boolean;
@@ -173,6 +178,15 @@ export function App() {
   const [settings, setSettings] = useState<ProviderSettings | null>(null);
   const [loadingLists, setLoadingLists] = useState(true);
 
+  // Enterprise auth gate (only enforced when backend authMode === 'enforced')
+  const [authGate, setAuthGate] = useState<
+    'checking' | 'login_required' | 'ready'
+  >('checking');
+  const [loginEmail, setLoginEmail] = useState('');
+  const [loginPassword, setLoginPassword] = useState('');
+  const [loginError, setLoginError] = useState<string | null>(null);
+  const [loginBusy, setLoginBusy] = useState(false);
+
   // Workforce Handoff Intake interactive states
   const [forgingSessionId, setForgingSessionId] = useState<string | null>(null);
   const [launchingScenario, setLaunchingScenario] = useState(false);
@@ -260,56 +274,138 @@ export function App() {
     }
   }, []);
 
-  // Load initial Echoform workspace & enterprise admin state on mount
+  const loadWorkspaceState = useCallback(async (isCancelled?: () => boolean) => {
+    setLoadingLists(true);
+    const [
+      sessionsRes,
+      agentsRes,
+      connectorsRes,
+      policiesRes,
+      securityRes,
+      approvalsRes,
+      presetsRes,
+      settingsRes,
+    ] = await Promise.allSettled([
+      api.listSessions(),
+      api.listAgents(),
+      api.listConnectors(),
+      api.listPolicies(),
+      api.getSecurityConfig(),
+      api.listPendingApprovals(),
+      api.listDemoPresets(),
+      api.getSettings(),
+    ]);
+
+    if (isCancelled?.()) return;
+
+    if (sessionsRes.status === 'fulfilled') setSessions(sessionsRes.value);
+    if (agentsRes.status === 'fulfilled') setAgents(agentsRes.value);
+    if (connectorsRes.status === 'fulfilled') {
+      setConnectors(connectorsRes.value);
+    }
+    if (policiesRes.status === 'fulfilled') setPolicies(policiesRes.value);
+    if (securityRes.status === 'fulfilled') {
+      setSecurityConfig(securityRes.value);
+    }
+    if (approvalsRes.status === 'fulfilled') {
+      setPendingApprovals(approvalsRes.value);
+    }
+    if (presetsRes.status === 'fulfilled') setDemoPresets(presetsRes.value);
+    if (settingsRes.status === 'fulfilled') setSettings(settingsRes.value);
+
+    setLoadingLists(false);
+  }, []);
+
+  const handleAuthenticatedOperator = useCallback((user: AuthUser) => {
+    const nextOp: ActiveOperator = {
+      id: user.id,
+      name: user.name,
+      email: user.email,
+      role: user.role,
+      title: user.title,
+      department: user.department,
+    };
+    setActiveOperator(nextOp);
+    setActiveOperatorState(nextOp);
+  }, []);
+
+  // Load initial Echoform auth state FIRST; gate workspace API calls when authMode === 'enforced'
   useEffect(() => {
     let cancelled = false;
     async function bootstrap() {
       setLoadingLists(true);
-      const [
-        sessionsRes,
-        agentsRes,
-        connectorsRes,
-        policiesRes,
-        securityRes,
-        approvalsRes,
-        presetsRes,
-        settingsRes,
-      ] = await Promise.allSettled([
-        api.listSessions(),
-        api.listAgents(),
-        api.listConnectors(),
-        api.listPolicies(),
-        api.getSecurityConfig(),
-        api.listPendingApprovals(),
-        api.listDemoPresets(),
-        api.getSettings(),
-      ]);
+      try {
+        const authRes = await api.getAuthMe();
+        if (cancelled) return;
 
-      if (cancelled) return;
+        if (authRes.user) {
+          handleAuthenticatedOperator(authRes.user);
+        }
 
-      if (sessionsRes.status === 'fulfilled') setSessions(sessionsRes.value);
-      if (agentsRes.status === 'fulfilled') setAgents(agentsRes.value);
-      if (connectorsRes.status === 'fulfilled') {
-        setConnectors(connectorsRes.value);
+        if (authRes.authMode === 'enforced' && !authRes.authenticated) {
+          setAuthGate('login_required');
+          setLoadingLists(false);
+          return;
+        }
+      } catch {
+        if (cancelled) return;
+        // Seamless fallback when auth probe is unavailable (demo_hybrid/dev preview)
       }
-      if (policiesRes.status === 'fulfilled') setPolicies(policiesRes.value);
-      if (securityRes.status === 'fulfilled') {
-        setSecurityConfig(securityRes.value);
-      }
-      if (approvalsRes.status === 'fulfilled') {
-        setPendingApprovals(approvalsRes.value);
-      }
-      if (presetsRes.status === 'fulfilled') setDemoPresets(presetsRes.value);
-      if (settingsRes.status === 'fulfilled') setSettings(settingsRes.value);
 
-      setLoadingLists(false);
+      setAuthGate('ready');
+      await loadWorkspaceState(() => cancelled);
     }
 
     void bootstrap();
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [handleAuthenticatedOperator, loadWorkspaceState]);
+
+  const handleEnterpriseSignIn = useCallback(
+    async (e: FormEvent<HTMLFormElement>) => {
+      e.preventDefault();
+      if (loginBusy) return;
+      const email = loginEmail.trim();
+      if (!email || !loginPassword) {
+        setLoginError('Please enter your enterprise email and password.');
+        return;
+      }
+
+      setLoginBusy(true);
+      setLoginError(null);
+      try {
+        const res = await api.login({ email, password: loginPassword });
+        if (res.user) {
+          handleAuthenticatedOperator(res.user);
+        }
+        setLoginPassword('');
+        setAuthGate('ready');
+        await loadWorkspaceState();
+        showToast(
+          res.user
+            ? `Signed in as ${res.user.name} (${res.user.role.toUpperCase()}).`
+            : 'Signed in to Echoform.'
+        );
+      } catch (err) {
+        setLoginError(
+          err instanceof Error
+            ? err.message
+            : 'Sign-in failed. Verify your credentials and try again.'
+        );
+      } finally {
+        setLoginBusy(false);
+      }
+    },
+    [
+      handleAuthenticatedOperator,
+      loadWorkspaceState,
+      loginBusy,
+      loginEmail,
+      loginPassword,
+      showToast,
+    ]
+  );
 
   // Listen for native Electron Desktop global OS shortcuts
   useEffect(() => {
@@ -344,6 +440,8 @@ export function App() {
         const current = activeSessionRef.current;
         const appName = event.activeWindow?.appName;
         const windowTitle = event.activeWindow?.windowTitle;
+        const processName = event.activeWindow?.processName;
+        const uiControl = event.activeWindow?.uiControl;
 
         if (!current) {
           showToast(
@@ -364,6 +462,9 @@ export function App() {
             label,
             note: windowTitle || undefined,
             appContext: appName || undefined,
+            windowTitle: windowTitle || undefined,
+            processName: processName || undefined,
+            uiControl: uiControl || undefined,
           })
           .then(async () => {
             const refreshed = await api.getSession(current.id);
@@ -399,19 +500,6 @@ export function App() {
     },
     [showToast]
   );
-
-  const handleAuthenticatedOperator = useCallback((user: AuthUser) => {
-    const nextOp: ActiveOperator = {
-      id: user.id,
-      name: user.name,
-      email: user.email,
-      role: user.role,
-      title: user.title,
-      department: user.department,
-    };
-    setActiveOperator(nextOp);
-    setActiveOperatorState(nextOp);
-  }, []);
 
   const handleSwitchToChecker = useCallback(() => {
     const checker =
@@ -865,6 +953,144 @@ export function App() {
     ? { ...activeSession, stage: activeStage }
     : null;
 
+  if (authGate === 'checking') {
+    return (
+      <div className="auth-gate-screen" aria-busy="true">
+        <div className="auth-gate-card auth-gate-loading">
+          <span className="spinner" />
+          <span className="mono" style={{ fontSize: '0.78rem', color: 'var(--ink-secondary)' }}>
+            Verifying Echoform workspace session…
+          </span>
+        </div>
+      </div>
+    );
+  }
+
+  if (authGate === 'login_required') {
+    return (
+      <div className="auth-gate-screen" aria-label="Echoform Enterprise Sign-In">
+        <div className="auth-gate-card">
+          <div className="auth-gate-brand">
+            <div className="rail-emblem" aria-hidden="true">
+              <svg width="24" height="24" viewBox="0 0 64 64" fill="none">
+                <circle
+                  cx="32"
+                  cy="32"
+                  r="22.5"
+                  stroke="#F6F5F1"
+                  strokeOpacity="0.24"
+                  strokeWidth="2"
+                />
+                <path
+                  d="M17.5 18.5A20 20 0 0 0 17.5 45.5"
+                  stroke="#F6F5F1"
+                  strokeWidth="3.4"
+                  strokeLinecap="round"
+                />
+                <path
+                  d="M46.5 18.5A20 20 0 0 1 46.5 45.5"
+                  stroke="#F6F5F1"
+                  strokeWidth="3.4"
+                  strokeLinecap="round"
+                />
+                <circle
+                  cx="32"
+                  cy="32"
+                  r="12.5"
+                  stroke="#F6F5F1"
+                  strokeWidth="3"
+                />
+                <circle cx="32" cy="32" r="5.2" fill="#D9381E" />
+              </svg>
+            </div>
+            <div>
+              <div className="auth-gate-wordmark">Echoform</div>
+              <div className="auth-gate-kicker mono">
+                ENTERPRISE ACCESS GATE
+              </div>
+            </div>
+          </div>
+
+          <h1 className="auth-gate-title">Sign in to Echoform</h1>
+          <p className="auth-gate-subtitle">
+            Authentication is enforced on this workspace. Sign in with your
+            enterprise operator credentials to access Echoform Capture and
+            Workforce.
+          </p>
+
+          <form
+            className="auth-gate-form"
+            onSubmit={(e) => void handleEnterpriseSignIn(e)}
+          >
+            <div className="field">
+              <label className="field-label" htmlFor="auth-gate-email">
+                Work Email
+              </label>
+              <input
+                id="auth-gate-email"
+                type="email"
+                autoComplete="username"
+                className="input"
+                placeholder="operator@meridianbank.internal"
+                value={loginEmail}
+                onChange={(e) => setLoginEmail(e.target.value)}
+                required
+                autoFocus
+              />
+            </div>
+
+            <div className="field">
+              <label className="field-label" htmlFor="auth-gate-password">
+                Password
+              </label>
+              <input
+                id="auth-gate-password"
+                type="password"
+                autoComplete="current-password"
+                className="input"
+                placeholder="Enter your password"
+                value={loginPassword}
+                onChange={(e) => setLoginPassword(e.target.value)}
+                required
+              />
+            </div>
+
+            {loginError && (
+              <div className="auth-gate-error" role="alert">
+                <AlertCircle size={15} />
+                <span>{loginError}</span>
+              </div>
+            )}
+
+            <button
+              id="btn-auth-gate-signin"
+              type="submit"
+              className="btn btn-primary btn-lg auth-gate-submit"
+              disabled={loginBusy}
+            >
+              {loginBusy ? (
+                <>
+                  <span className="spinner" />
+                  <span>Signing In…</span>
+                </>
+              ) : (
+                <>
+                  <LogIn size={16} />
+                  <span>Sign In</span>
+                </>
+              )}
+            </button>
+          </form>
+
+          <div className="auth-gate-footer mono">
+            <Lock size={12} />
+            <span>Protected session · Four-Eyes RBAC enforced</span>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="app-shell">
       <StudioRail
@@ -996,6 +1222,7 @@ export function App() {
             <SettingsView
               settings={settings}
               isDesktopApp={isDesktopApp}
+              activeOperator={activeOperator}
               onSettingsUpdated={setSettings}
               onToast={showToast}
             />
@@ -1442,6 +1669,7 @@ export function App() {
             <SettingsView
               settings={settings}
               isDesktopApp={isDesktopApp}
+              activeOperator={activeOperator}
               onSettingsUpdated={setSettings}
               onToast={showToast}
             />

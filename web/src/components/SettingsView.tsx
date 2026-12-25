@@ -13,6 +13,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import type {
+  ActiveOperator,
   AIProviderId,
   ProviderSettings,
   UpdateSettingsPayload,
@@ -22,6 +23,7 @@ import { api } from '../api/client';
 export interface SettingsViewProps {
   settings: ProviderSettings | null;
   isDesktopApp: boolean;
+  activeOperator?: ActiveOperator;
   onSettingsUpdated: (settings: ProviderSettings) => void;
   onToast: (message: string, isError?: boolean) => void;
 }
@@ -120,6 +122,7 @@ interface SettingsDraft {
 export function SettingsView({
   settings,
   isDesktopApp,
+  activeOperator,
   onSettingsUpdated,
   onToast,
 }: SettingsViewProps) {
@@ -263,6 +266,21 @@ export function SettingsView({
           </button>
         </div>
       </div>
+
+      {activeOperator && activeOperator.role !== 'admin' && (
+        <div
+          className="admin-role-notice"
+          role="note"
+          aria-live="polite"
+        >
+          <Shield size={14} />
+          <span>
+            <strong>Admin role required to save changes</strong> — Signed in as{' '}
+            {activeOperator.name} ({activeOperator.role.toUpperCase()}). Switch
+            to or sign in as an Admin account to update workspace settings.
+          </span>
+        </div>
+      )}
 
       <div className="settings-layout">
         {/* 1. AI Provider Engine */}

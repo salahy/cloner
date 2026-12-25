@@ -32,9 +32,17 @@ export function createWebhooksRouter(db: ClonerDatabase): Router {
       const signature =
         req.header('X-Echoform-Signature')?.trim() ??
         req.header('X-Hub-Signature-256')?.trim();
+      const timestampHeader = req.header('X-Echoform-Timestamp')?.trim();
 
       try {
-        const result = await verifyAndTriggerWebhook(db, agentId, rawBody, parsedBody, signature);
+        const result = await verifyAndTriggerWebhook(
+          db,
+          agentId,
+          rawBody,
+          parsedBody,
+          signature,
+          timestampHeader
+        );
         res.status(201).json({
           ok: true,
           run: result.run,

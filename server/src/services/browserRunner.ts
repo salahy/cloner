@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { assertSafeOutboundUrl } from './securityMiddleware.js';
+import { assertSafeOutboundUrl, assertSafeOutboundUrlAsync } from './securityMiddleware.js';
 
 export interface BrowserRunOptions {
   url: string;
@@ -83,6 +83,7 @@ function extractDomFromHtml(html: string, baseUrl: string): {
 async function tryPlaywrightExecution(
   targetUrl: string,
   timeoutMs: number,
+  allowedDomains?: string[],
   uploadsDir?: string
 ): Promise<Omit<BrowserRunResult, 'latencyMs'> | null> {
   try {
@@ -92,6 +93,14 @@ async function tryPlaywrightExecution(
       chromium?: {
         launch: (opts: { headless: boolean }) => Promise<{
           newPage: () => Promise<{
+            route: (
+              pattern: string,
+              handler: (route: {
+                request: () => { url: () => string };
+                continue: () => Promise<void>;
+                abort: (errorCode?: string) => Promise<void>;
+              }) => Promise<void> | void
+            ) => Promise<void>;
             goto: (url: string, opts: { waitUntil: string; timeout: number }) => Promise<{ status: () => number } | null>;
             title: () => Promise<string>;
             url: () => string;
@@ -110,6 +119,19 @@ async function tryPlaywrightExecution(
     const browser = await pw.chromium.launch({ headless: true });
     try {
       const page = await browser.newPage();
+      await page.route('**/*', async (route) => {
+        const reqUrl = route.request().url();
+        try {
+          assertSafeOutboundUrl(reqUrl, {
+            allowLocalhostForDemo: false,
+            allowedDomains,
+          });
+          await route.continue();
+        } catch {
+          await route.abort('blockedbyclient');
+        }
+      });
+
       const response = await page.goto(targetUrl, {
         waitUntil: 'domcontentloaded',
         timeout: timeoutMs,
@@ -163,25 +185,31 @@ async function tryPlaywrightExecution(
 
 /**
  * Executes a real headless browser / HTML DOM extraction step for external URLs.
- * - Enforces SSRF URL Guard and connector allowedDomains BEFORE any network access.
- * - Uses Playwright Chromium when available, otherwise falls back cleanly to safe HTTP DOM extraction.
+ * - Enforces async SSRF URL Guard (including DNS resolution) and domain allowlist BEFORE any network access.
+ * - Uses Playwright Chromium (with page.route SSRF guard) when available, otherwise falls back to manual-redirect HTTP DOM extraction.
  * - Never crashes in air-gapped / slim containers.
  */
 export async function runRealBrowserStep(options: BrowserRunOptions): Promise<BrowserRunResult> {
   const startMs = Date.now();
   const timeoutMs = options.timeoutMs ?? 8_000;
+  const allowedDomains =
+    options.allowedDomains && options.allowedDomains.length > 0
+      ? options.allowedDomains
+      : undefined;
 
-  // 1. Strict SSRF URL guard + domain allowlist check
-  const safeUrl = assertSafeOutboundUrl(options.url, {
+  // 1. Strict SSRF URL guard + DNS resolution + domain allowlist check
+  const safeUrl = await assertSafeOutboundUrlAsync(options.url, {
     allowLocalhostForDemo: false,
-    allowedDomains:
-      options.allowedDomains && options.allowedDomains.length > 0
-        ? options.allowedDomains
-        : undefined,
+    allowedDomains,
   });
 
   // 2. Attempt real Playwright headless Chromium first (if installed in container)
-  const pwResult = await tryPlaywrightExecution(safeUrl.toString(), timeoutMs, options.uploadsDir);
+  const pwResult = await tryPlaywrightExecution(
+    safeUrl.toString(),
+    timeoutMs,
+    allowedDomains,
+    options.uploadsDir
+  );
   if (pwResult) {
     return {
       ...pwResult,
@@ -189,30 +217,48 @@ export async function runRealBrowserStep(options: BrowserRunOptions): Promise<Br
     };
   }
 
-  // 3. Safe HTTP HTML/DOM extraction with 8s timeout
+  // 3. Safe HTTP HTML/DOM extraction with manual SSRF-validated redirects (up to 3 hops)
   try {
-    const res = await fetch(safeUrl.toString(), {
-      method: 'GET',
-      redirect: 'follow',
-      headers: {
-        'User-Agent': 'Echoform-BrowserAgent/3.0 (+https://echoform.local)',
-        Accept: 'text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8',
-      },
-      signal: AbortSignal.timeout(timeoutMs),
-    });
+    let currentUrl = safeUrl.toString();
+    let res: Response | null = null;
+    const maxRedirects = 3;
 
-    const finalUrl = res.url || safeUrl.toString();
-    // Validate redirect destination with SSRF guard as well!
-    if (finalUrl !== safeUrl.toString()) {
-      assertSafeOutboundUrl(finalUrl, {
-        allowLocalhostForDemo: false,
-        allowedDomains:
-          options.allowedDomains && options.allowedDomains.length > 0
-            ? options.allowedDomains
-            : undefined,
+    for (let hop = 0; hop <= maxRedirects; hop++) {
+      res = await fetch(currentUrl, {
+        method: 'GET',
+        redirect: 'manual',
+        headers: {
+          'User-Agent': 'Echoform-BrowserAgent/3.0 (+https://echoform.local)',
+          Accept: 'text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8',
+        },
+        signal: AbortSignal.timeout(timeoutMs),
       });
+
+      if (res.status >= 300 && res.status < 400) {
+        const location = res.headers.get('location');
+        if (!location) {
+          break;
+        }
+        if (hop >= maxRedirects) {
+          throw new Error(`SSRF Guard blocked excessive redirects (> ${maxRedirects} hops).`);
+        }
+        const resolvedNext = new URL(location, currentUrl).toString();
+        const safeNext = await assertSafeOutboundUrlAsync(resolvedNext, {
+          allowLocalhostForDemo: false,
+          allowedDomains,
+        });
+        currentUrl = safeNext.toString();
+        continue;
+      }
+
+      break;
     }
 
+    if (!res) {
+      throw new Error('No HTTP response received.');
+    }
+
+    const finalUrl = currentUrl;
     const rawBody = await res.text();
     const contentType = res.headers.get('content-type')?.toLowerCase() ?? '';
     if (contentType.includes('application/json')) {
