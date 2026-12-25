@@ -1,5 +1,4 @@
 import crypto from 'node:crypto';
-import vm from 'node:vm';
 import nodemailer from 'nodemailer';
 import type {
   AgentBlueprintStep,
@@ -21,11 +20,13 @@ import { appendAudit } from './auditService.js';
 import { runRealBrowserStep } from './browserRunner.js';
 import { searchKnowledge } from './knowledgeService.js';
 import { callMcpTool } from './mcpClient.js';
+import { runIsolatedTransform } from './sandboxWorker.js';
 import {
   assertSafeOutboundUrl,
   assertSafeOutboundUrlAsync,
   isSafeOutboundUrl,
 } from './securityMiddleware.js';
+import { resolveConnectorSecret } from './vaultResolver.js';
 
 export { HttpError };
 
@@ -1303,7 +1304,10 @@ async function executeStepCapability(
           ? (resolvedParams.args as Record<string, unknown>)
           : {};
 
-      const decryptedSecret = db.getConnectorDecryptedSecret(mcpConnector.id);
+      const decryptedSecret = await resolveConnectorSecret(
+        mcpConnector,
+        db.getConnectorDecryptedSecret(mcpConnector.id)
+      );
       const mcpResult = await callMcpTool(
         mcpConnector,
         toolName,
@@ -1463,32 +1467,18 @@ async function executeStepCapability(
           ? resolvedParams.code
           : `return { inputs: input, contextKeys: Object.keys(context), computedAt: new Date().toISOString() };`;
 
-      // Zero-host-reference VM isolation: parse inputs inside VM realm with codeGeneration disabled
-      const vmContext = vm.createContext(Object.create(null), {
-        codeGeneration: { strings: false, wasm: false },
+      const parsedOutput: unknown = await runIsolatedTransform({
+        userCode,
+        inputs: ctx.inputs ?? {},
+        stepOutputs: ctx.stepOutputs ?? {},
+        paramsData: resolvedParams.data ?? {},
+        stepId: step.id,
+        timeoutMs: 500,
       });
-      const inputJson = JSON.stringify(ctx.inputs ?? {});
-      const contextJson = JSON.stringify(ctx.stepOutputs ?? {});
-      const paramsJson = JSON.stringify(resolvedParams.data ?? {});
-      const wrappedSource = `"use strict";
-const input = JSON.parse(${JSON.stringify(inputJson)});
-const context = JSON.parse(${JSON.stringify(contextJson)});
-const params = JSON.parse(${JSON.stringify(paramsJson)});
-const __transformResult = (function() {
-${userCode}
-})();
-JSON.stringify(__transformResult === undefined ? null : __transformResult);`;
-
-      const script = new vm.Script(wrappedSource, {
-        filename: `echoform-sandbox-${step.id}.js`,
-      });
-      const serialized = script.runInContext(vmContext, { timeout: 500 });
-      const parsedOutput: unknown =
-        typeof serialized === 'string' ? JSON.parse(serialized) : null;
 
       const artifacts: RunArtifact[] = [
         {
-          label: 'Sandboxed Transform Output (node:vm)',
+          label: 'Sandboxed Transform Output (worker_threads 64MB + node:vm)',
           type: 'json',
           content: JSON.stringify(parsedOutput, null, 2),
         },
@@ -1513,7 +1503,7 @@ JSON.stringify(__transformResult === undefined ? null : __transformResult);`;
       }
 
       return {
-        outputSummary: `Executed sandboxed JavaScript transform (node:vm, 500ms cap, isolated globals) cleanly.`,
+        outputSummary: `Executed sandboxed JavaScript transform (node:worker_threads 64MB heap limit + zero-global node:vm, 500ms cap) cleanly.`,
         artifacts,
         contextPatch: {
           transform_output: parsedOutput,

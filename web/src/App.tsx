@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   AlertCircle,
@@ -51,16 +51,40 @@ import { PipelineHeader } from './components/PipelineHeader';
 import { CaptureStudio } from './components/CaptureStudio';
 import { UnderstandingView } from './components/UnderstandingView';
 import { InterviewView } from './components/InterviewView';
-import { AgentForgeView, type DossierTab } from './components/AgentForgeView';
+import type { DossierTab } from './components/AgentForgeView';
 import { SessionsLibrary } from './components/SessionsLibrary';
 import { AgentsRoster } from './components/AgentsRoster';
 import { SettingsView } from './components/SettingsView';
-import { ConnectorsAdminView } from './components/ConnectorsAdminView';
-import { GovernanceSecurityView } from './components/GovernanceSecurityView';
-import { ApprovalQueueView } from './components/ApprovalQueueView';
-import { LiveSystemsMonitor } from './components/LiveSystemsMonitor';
-import { AuditTrailView } from './components/AuditTrailView';
 import { UniversalAgentCreatorModal } from './components/UniversalAgentCreatorModal';
+
+const AgentForgeView = lazy(() =>
+  import('./components/AgentForgeView').then((m) => ({ default: m.AgentForgeView }))
+);
+const ConnectorsAdminView = lazy(() =>
+  import('./components/ConnectorsAdminView').then((m) => ({
+    default: m.ConnectorsAdminView,
+  }))
+);
+const GovernanceSecurityView = lazy(() =>
+  import('./components/GovernanceSecurityView').then((m) => ({
+    default: m.GovernanceSecurityView,
+  }))
+);
+const ApprovalQueueView = lazy(() =>
+  import('./components/ApprovalQueueView').then((m) => ({
+    default: m.ApprovalQueueView,
+  }))
+);
+const LiveSystemsMonitor = lazy(() =>
+  import('./components/LiveSystemsMonitor').then((m) => ({
+    default: m.LiveSystemsMonitor,
+  }))
+);
+const AuditTrailView = lazy(() =>
+  import('./components/AuditTrailView').then((m) => ({
+    default: m.AuditTrailView,
+  }))
+);
 
 export interface ClonerDesktopSource {
   id: string;
@@ -1163,6 +1187,16 @@ export function App() {
         )}
 
         <main className="app-workspace">
+          <Suspense
+            fallback={
+              <div className="panel">
+                <div className="empty-state">
+                  <span className="spinner" />
+                  <h3>Loading workspace module…</h3>
+                </div>
+              </div>
+            }
+          >
           {/* ============================================================== */}
           {/* APP 1: ECHOFORM CAPTURE                                        */}
           {/* ============================================================== */}
@@ -1674,6 +1708,7 @@ export function App() {
               onToast={showToast}
             />
           )}
+          </Suspense>
         </main>
       </div>
 

@@ -1889,5 +1889,86 @@ describe('Echoform Full Enterprise & Multi-Platform Pipeline Integration Tests',
     expect(auditAfterSec.status).toBe(200);
     expect(auditAfterSec.data.valid).toBe(true);
   });
+
+  it('isolates code.transform in a 64MB worker_threads heap sandbox and exposes OIDC SSO status', async () => {
+    // 1. OIDC status endpoint reports unconfigured cleanly when env vars are absent
+    const oidcStatus = await api<{ configured: boolean }>('/api/auth/oidc/status');
+    expect(oidcStatus.status).toBe(200);
+    expect(oidcStatus.data.configured).toBe(false);
+
+    // 2. Normal transform succeeds cleanly in isolated worker thread
+    const sandboxAgent = (
+      await api<AgentSpec>('/api/agents/create-universal', {
+        method: 'POST',
+        headers: MAKER_HEADERS,
+        body: JSON.stringify({
+          archetype: 'data_analyst',
+          name: 'Worker Sandbox Verifier',
+        }),
+      })
+    ).data;
+
+    const okBlueprint = [
+      {
+        id: 'step_ok_transform',
+        order: 1,
+        title: 'Compute KPI ratio',
+        capability: 'code.transform' as const,
+        description: 'Pure transform inside worker_threads',
+        actionParams: {
+          code: 'return { sum: Number(input.a || 0) + Number(input.b || 0) };',
+        },
+        requiresHumanApproval: false,
+        onError: 'abort' as const,
+        maxRetries: 0,
+      },
+    ];
+    db.updateAgent(sandboxAgent.id, { blueprint: okBlueprint });
+
+    const okRun = await api<AgentRun>(`/api/agents/${sandboxAgent.id}/runs`, {
+      method: 'POST',
+      headers: MAKER_HEADERS,
+      body: JSON.stringify({ mode: 'dry_run', inputs: { a: 19, b: 23 } }),
+    });
+    expect(okRun.status).toBe(201);
+    expect(okRun.data.status).toBe('completed');
+    expect(okRun.data.steps[0]?.artifacts?.[0]?.content).toContain('"sum": 42');
+    expect(okRun.data.steps[0]?.outputSummary).toContain('worker_threads');
+
+    // 3. Memory-bomb allocation fails safely inside the 64MB worker without crashing control plane
+    const oomBlueprint = [
+      {
+        id: 'step_oom_bomb',
+        order: 1,
+        title: 'Attempt 120MB heap bomb',
+        capability: 'code.transform' as const,
+        description: 'Verifies V8 worker heap termination',
+        actionParams: {
+          code: "const chunks = []; for (let i = 0; i < 40; i++) { chunks.push(new Array(500000).fill('x'.repeat(16))); } return { len: chunks.length };",
+        },
+        requiresHumanApproval: false,
+        onError: 'abort' as const,
+        maxRetries: 0,
+      },
+    ];
+    db.updateAgent(sandboxAgent.id, { blueprint: oomBlueprint });
+
+    const oomRun = await api<AgentRun>(`/api/agents/${sandboxAgent.id}/runs`, {
+      method: 'POST',
+      headers: MAKER_HEADERS,
+      body: JSON.stringify({ mode: 'dry_run', inputs: {} }),
+    });
+    expect(oomRun.status).toBe(201);
+    expect(oomRun.data.status).toBe('failed');
+    expect(oomRun.data.steps[0]?.outputSummary ?? oomRun.data.summary).toMatch(
+      /heap|memory|timed out|terminated|exited/i
+    );
+
+    // 4. Control plane remains fully responsive right after worker termination
+    const readyRes = await api<{ ok: boolean; status: string }>('/api/ready');
+    expect(readyRes.status).toBe(200);
+    expect(readyRes.data.ok).toBe(true);
+    expect(readyRes.data.status).toBe('ready');
+  });
 });
 

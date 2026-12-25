@@ -526,7 +526,7 @@ export function buildProductionReadinessReport(db: ClonerDatabase): ProductionRe
       label: 'Live MCP JSON-RPC 2.0 Runtime & Sandbox VM',
       status: mcpConnector?.enabled ? 'pass' : 'warn',
       detail: mcpConnector?.enabled
-        ? `Live MCP server (${mcpConnector.endpointUrl}) active alongside node:vm code.transform sandbox and multi-agent cycle-guarded delegation.`
+        ? `Live MCP server (${mcpConnector.endpointUrl}) active alongside 64MB worker_threads heap-isolated code.transform sandbox and multi-agent cycle-guarded delegation.`
         : 'Enable an MCP connector in Admin Portal to activate JSON-RPC 2.0 tool discovery.',
     },
     {

@@ -23,6 +23,7 @@ import {
   buildProductionReadinessReport,
   getSchedulerStatus,
 } from '../services/triggerEngine.js';
+import { resolveConnectorSecret } from '../services/vaultResolver.js';
 
 function paramStr(val: string | string[] | undefined): string {
   return Array.isArray(val) ? (val[0] ?? '') : (val ?? '');
@@ -82,7 +83,7 @@ const createConnectorSchema = z.object({
   rateLimitPerHour: z.number().int().min(1).max(100_000).optional(),
   enabled: z.boolean().optional(),
   secretValue: z.string().max(1000).optional(),
-  config: z.record(z.string()).optional(),
+  config: z.record(z.string(), z.string()).optional(),
 });
 
 const updateConnectorSchema = z.object({
@@ -96,12 +97,12 @@ const updateConnectorSchema = z.object({
   rateLimitPerHour: z.number().int().min(1).max(100_000).optional(),
   enabled: z.boolean().optional(),
   secretValue: z.string().max(1000).optional(),
-  config: z.record(z.string()).optional(),
+  config: z.record(z.string(), z.string()).optional(),
 });
 
 const mcpCallSchema = z.object({
   toolName: z.string().trim().min(1).max(120),
-  args: z.record(z.unknown()).default({}),
+  args: z.record(z.string(), z.unknown()).default({}),
 });
 
 const updatePolicySchema = z.object({
@@ -404,7 +405,10 @@ export function createAdminRouter(db: ClonerDatabase): Router {
         return;
       }
 
-      const secret = db.getConnectorDecryptedSecret(connector.id);
+      const secret = await resolveConnectorSecret(
+        connector,
+        db.getConnectorDecryptedSecret(connector.id)
+      );
       let discovery;
       try {
         discovery = await discoverMcpTools(
@@ -474,7 +478,10 @@ export function createAdminRouter(db: ClonerDatabase): Router {
         return;
       }
 
-      const secret = db.getConnectorDecryptedSecret(connector.id);
+      const secret = await resolveConnectorSecret(
+        connector,
+        db.getConnectorDecryptedSecret(connector.id)
+      );
       const result = await callMcpTool(
         connector,
         parsed.data.toolName,

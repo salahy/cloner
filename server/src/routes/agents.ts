@@ -71,9 +71,9 @@ const updateAgentSchema = z
       })
       .strict()
       .optional(),
-    inputs: z.array(z.record(z.unknown())).optional(),
-    tools: z.array(z.record(z.unknown())).optional(),
-    blueprint: z.array(z.record(z.unknown())).optional(),
+    inputs: z.array(z.record(z.string(), z.unknown())).optional(),
+    tools: z.array(z.record(z.string(), z.unknown())).optional(),
+    blueprint: z.array(z.record(z.string(), z.unknown())).optional(),
     guardrails: z.array(z.string().max(2000)).optional(),
     edgeCaseRules: z
       .array(
@@ -95,7 +95,7 @@ const promoteAgentSchema = z.object({
 
 const runAgentSchema = z.object({
   mode: z.enum(['dry_run', 'live']).default('dry_run'),
-  inputs: z.record(z.unknown()).default({}),
+  inputs: z.record(z.string(), z.unknown()).default({}),
 });
 
 const approveRunSchema = z.object({
@@ -129,7 +129,7 @@ const configureWebhookSchema = z.object({
 
 const testWebhookSchema = z.object({
   mode: z.enum(['dry_run', 'live']).optional(),
-  body: z.record(z.unknown()).default({}),
+  body: z.record(z.string(), z.unknown()).default({}),
 });
 
 const VALID_EXPORT_FORMATS = new Set<ExportBundle['format']>([

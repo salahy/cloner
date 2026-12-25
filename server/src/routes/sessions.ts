@@ -84,7 +84,7 @@ const stepMarkerSchema = z.object({
 const updateAnalysisSchema = z.object({
   summary: z.string().trim().min(1).optional(),
   goalStatement: z.string().trim().min(1).optional(),
-  steps: z.array(z.record(z.unknown())).optional(),
+  steps: z.array(z.record(z.string(), z.unknown())).optional(),
 });
 
 const VALID_MEDIA_KINDS = new Set<MediaKind>([

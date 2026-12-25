@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { Router, type Request, type Response } from 'express';
 import { z } from 'zod';
 import type { AuthSessionState, AuthUser, UserRole } from '@cloner/shared';
@@ -11,10 +12,15 @@ import {
 import { appendAudit } from '../services/auditService.js';
 import {
   getEncryptionStatus,
+  hashPassword,
   signSessionToken,
   verifyPassword,
 } from '../services/cryptoService.js';
-import { createRateLimiter } from '../services/securityMiddleware.js';
+import {
+  assertSafeOutboundUrlAsync,
+  createRateLimiter,
+  parseCookies,
+} from '../services/securityMiddleware.js';
 
 const loginSchema = z.object({
   email: z.string().trim().email(),
@@ -282,6 +288,316 @@ export function createAuthRouter(db: ClonerDatabase): Router {
       });
     }
     res.json({ ok: true });
+  });
+
+  // ==================== OIDC / Entra ID / Okta SSO ====================
+
+  const OIDC_STATE_COOKIE = 'echoform_oidc_state';
+
+  function getOidcConfig() {
+    const issuer = process.env.ECHOFORM_OIDC_ISSUER?.trim().replace(/\/+$/, '') ?? '';
+    const clientId = process.env.ECHOFORM_OIDC_CLIENT_ID?.trim() ?? '';
+    const clientSecret = process.env.ECHOFORM_OIDC_CLIENT_SECRET?.trim() ?? '';
+    const redirectUri = process.env.ECHOFORM_OIDC_REDIRECT_URI?.trim() ?? '';
+    const configured = Boolean(issuer && clientId && clientSecret && redirectUri);
+    return { issuer, clientId, clientSecret, redirectUri, configured };
+  }
+
+  function decodeIdTokenPayload(idToken: string): Record<string, unknown> | null {
+    const parts = idToken.split('.');
+    if (parts.length !== 3 || !parts[1]) return null;
+    try {
+      const json = Buffer.from(parts[1], 'base64url').toString('utf8');
+      const parsed = JSON.parse(json) as unknown;
+      return parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  // GET /api/auth/oidc/status
+  router.get('/oidc/status', (_req, res) => {
+    const cfg = getOidcConfig();
+    res.json({
+      configured: cfg.configured,
+      issuer: cfg.configured ? cfg.issuer : undefined,
+      redirectUri: cfg.configured ? cfg.redirectUri : undefined,
+    });
+  });
+
+  // GET /api/auth/oidc/start
+  router.get('/oidc/start', async (req, res, next) => {
+    try {
+      const cfg = getOidcConfig();
+      if (!cfg.configured) {
+        res.status(503).json({
+          error:
+            'OIDC SSO is not configured. Set ECHOFORM_OIDC_ISSUER, ECHOFORM_OIDC_CLIENT_ID, ECHOFORM_OIDC_CLIENT_SECRET, and ECHOFORM_OIDC_REDIRECT_URI.',
+        });
+        return;
+      }
+
+      const discoveryUrl = `${cfg.issuer}/.well-known/openid-configuration`;
+      await assertSafeOutboundUrlAsync(discoveryUrl, { allowLocalhostForDemo: false });
+      const discRes = await fetch(discoveryUrl, {
+        method: 'GET',
+        redirect: 'error',
+        headers: { Accept: 'application/json' },
+        signal: AbortSignal.timeout(5_000),
+      });
+      if (!discRes.ok) {
+        res.status(502).json({ error: `OIDC discovery failed (HTTP ${discRes.status}).` });
+        return;
+      }
+
+      const metadata = (await discRes.json()) as { authorization_endpoint?: string };
+      if (!metadata.authorization_endpoint) {
+        res.status(502).json({ error: 'OIDC discovery response missing authorization_endpoint.' });
+        return;
+      }
+      await assertSafeOutboundUrlAsync(metadata.authorization_endpoint, {
+        allowLocalhostForDemo: false,
+      });
+
+      const state = crypto.randomBytes(24).toString('base64url');
+      const isSecure =
+        req.secure ||
+        req.header('x-forwarded-proto')?.toLowerCase() === 'https' ||
+        process.env.NODE_ENV === 'production';
+      const cookieParts = [
+        `${OIDC_STATE_COOKIE}=${encodeURIComponent(state)}`,
+        'HttpOnly',
+        'SameSite=Lax',
+        'Path=/',
+        'Max-Age=300',
+      ];
+      if (isSecure) cookieParts.push('Secure');
+      res.append('Set-Cookie', cookieParts.join('; '));
+
+      const authUrl = new URL(metadata.authorization_endpoint);
+      authUrl.searchParams.set('response_type', 'code');
+      authUrl.searchParams.set('client_id', cfg.clientId);
+      authUrl.searchParams.set('redirect_uri', cfg.redirectUri);
+      authUrl.searchParams.set('scope', 'openid email profile');
+      authUrl.searchParams.set('state', state);
+
+      res.redirect(302, authUrl.toString());
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // GET /api/auth/oidc/callback
+  router.get('/oidc/callback', async (req, res, next) => {
+    try {
+      const cfg = getOidcConfig();
+      if (!cfg.configured) {
+        res.status(503).json({ error: 'OIDC SSO is not configured.' });
+        return;
+      }
+
+      const cookies = parseCookies(req.header('cookie'));
+      const expectedState = cookies[OIDC_STATE_COOKIE] ?? '';
+      const returnedState = typeof req.query.state === 'string' ? req.query.state : '';
+      const code = typeof req.query.code === 'string' ? req.query.code : '';
+
+      // Clear one-time state cookie immediately
+      res.append(
+        'Set-Cookie',
+        `${OIDC_STATE_COOKIE}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0`
+      );
+
+      if (!expectedState || !returnedState || !code) {
+        res.status(400).json({ error: 'Missing OIDC state or authorization code.' });
+        return;
+      }
+      const expectedBuf = Buffer.from(expectedState);
+      const returnedBuf = Buffer.from(returnedState);
+      if (
+        expectedBuf.length !== returnedBuf.length ||
+        !crypto.timingSafeEqual(expectedBuf, returnedBuf)
+      ) {
+        res.status(400).json({ error: 'Invalid OIDC state parameter.' });
+        return;
+      }
+
+      const discoveryUrl = `${cfg.issuer}/.well-known/openid-configuration`;
+      await assertSafeOutboundUrlAsync(discoveryUrl, { allowLocalhostForDemo: false });
+      const discRes = await fetch(discoveryUrl, {
+        method: 'GET',
+        redirect: 'error',
+        headers: { Accept: 'application/json' },
+        signal: AbortSignal.timeout(5_000),
+      });
+      if (!discRes.ok) {
+        res.status(502).json({ error: `OIDC discovery failed (HTTP ${discRes.status}).` });
+        return;
+      }
+
+      const metadata = (await discRes.json()) as {
+        token_endpoint?: string;
+        userinfo_endpoint?: string;
+      };
+      if (!metadata.token_endpoint) {
+        res.status(502).json({ error: 'OIDC discovery response missing token_endpoint.' });
+        return;
+      }
+      await assertSafeOutboundUrlAsync(metadata.token_endpoint, {
+        allowLocalhostForDemo: false,
+      });
+
+      const tokenRes = await fetch(metadata.token_endpoint, {
+        method: 'POST',
+        redirect: 'error',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded',
+          Accept: 'application/json',
+        },
+        body: new URLSearchParams({
+          grant_type: 'authorization_code',
+          code,
+          redirect_uri: cfg.redirectUri,
+          client_id: cfg.clientId,
+          client_secret: cfg.clientSecret,
+        }).toString(),
+        signal: AbortSignal.timeout(5_000),
+      });
+      if (!tokenRes.ok) {
+        res.status(401).json({ error: `OIDC token exchange failed (HTTP ${tokenRes.status}).` });
+        return;
+      }
+
+      const tokens = (await tokenRes.json()) as {
+        access_token?: string;
+        id_token?: string;
+      };
+
+      let email = '';
+      let displayName = '';
+
+      if (metadata.userinfo_endpoint && tokens.access_token) {
+        await assertSafeOutboundUrlAsync(metadata.userinfo_endpoint, {
+          allowLocalhostForDemo: false,
+        });
+        const userInfoRes = await fetch(metadata.userinfo_endpoint, {
+          method: 'GET',
+          redirect: 'error',
+          headers: {
+            Authorization: `Bearer ${tokens.access_token}`,
+            Accept: 'application/json',
+          },
+          signal: AbortSignal.timeout(5_000),
+        });
+        if (userInfoRes.ok) {
+          const profile = (await userInfoRes.json()) as {
+            email?: string;
+            preferred_username?: string;
+            name?: string;
+            email_verified?: boolean;
+          };
+          if (profile.email_verified === false) {
+            res.status(403).json({ error: 'OIDC account email is not verified.' });
+            return;
+          }
+          email = (profile.email ?? profile.preferred_username ?? '').trim().toLowerCase();
+          displayName = (profile.name ?? '').trim();
+        }
+      }
+
+      if (!email && tokens.id_token) {
+        const claims = decodeIdTokenPayload(tokens.id_token);
+        if (claims?.email_verified === false) {
+          res.status(403).json({ error: 'OIDC ID token email is not verified.' });
+          return;
+        }
+        const claimedEmail =
+          typeof claims?.email === 'string'
+            ? claims.email
+            : typeof claims?.preferred_username === 'string'
+            ? claims.preferred_username
+            : '';
+        email = claimedEmail.trim().toLowerCase();
+        if (typeof claims?.name === 'string') {
+          displayName = claims.name.trim();
+        }
+      }
+
+      if (!email || !email.includes('@')) {
+        res.status(400).json({ error: 'OIDC identity provider did not return an email address.' });
+        return;
+      }
+
+      const existing = db.getUserByEmail(email);
+      let user: AuthUser;
+      if (existing) {
+        if (!existing.active) {
+          res.status(403).json({ error: 'Your Echoform account is deactivated.' });
+          return;
+        }
+        user = db.updateUserLastLogin(existing.id) ?? {
+          id: existing.id,
+          email: existing.email,
+          name: existing.name,
+          role: existing.role,
+          title: existing.title,
+          department: existing.department,
+          active: existing.active,
+          createdAt: existing.createdAt,
+          lastLoginAt: new Date().toISOString(),
+        };
+      } else {
+        const created = db.createUser({
+          email,
+          name: displayName || email.split('@')[0] || 'SSO User',
+          passwordHash: hashPassword(crypto.randomBytes(32).toString('hex')),
+          role: 'maker',
+          title: 'SSO Provisioned Analyst',
+          department: 'Enterprise Operations',
+          active: true,
+        });
+        user = db.updateUserLastLogin(created.id) ?? created;
+      }
+
+      const token = signSessionToken(
+        {
+          sub: user.id,
+          email: user.email,
+          name: user.name,
+          role: user.role,
+        },
+        SESSION_MAX_AGE_SEC
+      );
+      const isSecure =
+        req.secure ||
+        req.header('x-forwarded-proto')?.toLowerCase() === 'https' ||
+        process.env.NODE_ENV === 'production';
+      const sessionCookieParts = [
+        `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
+        'HttpOnly',
+        'SameSite=Lax',
+        'Path=/',
+        `Max-Age=${SESSION_MAX_AGE_SEC}`,
+      ];
+      if (isSecure) sessionCookieParts.push('Secure');
+      res.append('Set-Cookie', sessionCookieParts.join('; '));
+
+      appendAudit(db, {
+        actorId: user.id,
+        actorName: user.name,
+        actorRole: user.role,
+        appSource: 'admin',
+        action: 'auth.oidc_login',
+        resourceType: 'security',
+        resourceId: user.id,
+        summary: `${user.name} (${user.role}) authenticated via OIDC SSO (${cfg.issuer}).`,
+        outcome: 'success',
+        metadata: { email: user.email, issuer: cfg.issuer, provisioned: !existing },
+      });
+
+      res.redirect(302, '/workforce');
+    } catch (err) {
+      next(err);
+    }
   });
 
   return router;

@@ -110,7 +110,7 @@ function executeSwiftParseMt103(
   const argWireRef = typeof args.wireRef === 'string' ? args.wireRef.trim() : '';
 
   const tag20 = rawMessage.match(/:20:([^\r\n]+)/)?.[1]?.trim();
-  const tag32A = rawMessage.match(/:32A:(\d{6})([A-Z]{3})([\d,\.]+)/);
+  const tag32A = rawMessage.match(/:32A:(\d{6})([A-Z]{3})([\d,.]+)/);
   const tag50 = rawMessage.match(/:50[AKF]?:([^\r\n]+)/)?.[1]?.trim();
   const tag59 = rawMessage.match(/:59[A]?:([^\r\n]+)/)?.[1]?.trim();
   const bicMatch = rawMessage.match(/\b([A-Z]{6}[A-Z0-9]{2}(?:[A-Z0-9]{3})?)\b/);

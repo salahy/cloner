@@ -528,13 +528,27 @@ async function pollDesktopWorkerJobsOnce() {
         `[Echoform Worker] Claimed job ${job.id} (${targetApp}: ${actionPreview})`
       );
 
+      const liveTelemetryEnabled = process.env.ECHOFORM_DESKTOP_WORKER_LIVE === '1';
+      let resultOutput = `[${WORKER_ID}] Simulated/acknowledged UIA execution for ${targetApp} (${actionPreview}) at ${new Date().toISOString()}.`;
+      if (liveTelemetryEnabled) {
+        const liveWindow = await getActiveWindowInfo();
+        resultOutput = JSON.stringify({
+          workerId: WORKER_ID,
+          mode: 'live_telemetry',
+          targetApp,
+          action: actionPreview,
+          timestamp: new Date().toISOString(),
+          activeWindow: liveWindow,
+        });
+      }
+
       await httpJsonRequest(
         `${PROD_URL}/api/worker/jobs/${encodeURIComponent(job.id)}/result`,
         'POST',
         {
           status: 'completed',
           workerId: WORKER_ID,
-          output: `[${WORKER_ID}] Simulated/acknowledged UIA execution for ${targetApp} (${actionPreview}) at ${new Date().toISOString()}.`,
+          output: resultOutput,
         }
       );
     }

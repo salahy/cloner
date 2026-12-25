@@ -39,6 +39,7 @@ const PUBLIC_API_PREFIXES = [
   '/api/auth/demo-switch',
   '/api/auth/logout',
   '/api/auth/me',
+  '/api/auth/oidc/',
   '/api/webhooks/',
 ];
 

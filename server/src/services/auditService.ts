@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import type { AuditLogEntry, AuditVerificationResult, UserRole } from '@cloner/shared';
 import type { ClonerDatabase } from '../db/database.js';
 import { createId } from '../db/database.js';
+import { assertSafeOutboundUrlAsync } from './securityMiddleware.js';
 
 export const GENESIS_AUDIT_HASH = 'GENESIS_0000000000000000';
 
@@ -86,7 +87,38 @@ export function appendAudit(db: ClonerDatabase, input: AppendAuditInput): AuditL
     entryHash,
   };
 
-  return db.insertAuditLog(entry);
+  const inserted = db.insertAuditLog(entry);
+  if (!process.env.VITEST && process.env.NODE_ENV !== 'test') {
+    void forwardAuditToSiem(db, inserted);
+  }
+  return inserted;
+}
+
+async function forwardAuditToSiem(db: ClonerDatabase, entry: AuditLogEntry): Promise<void> {
+  try {
+    const cfg = db.getSecurityConfig();
+    if (cfg.siemExportTarget === 'none') return;
+    const endpoint = cfg.siemEndpoint?.trim();
+    if (!endpoint || !endpoint.startsWith('https://')) return;
+
+    await assertSafeOutboundUrlAsync(endpoint, { allowLocalhostForDemo: false });
+    await fetch(endpoint, {
+      method: 'POST',
+      redirect: 'error',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Echoform-Siem-Target': cfg.siemExportTarget,
+      },
+      body: JSON.stringify({
+        source: 'echoform',
+        target: cfg.siemExportTarget,
+        event: entry,
+      }),
+      signal: AbortSignal.timeout(3_000),
+    });
+  } catch {
+    // Non-blocking: SIEM export outages must never interrupt control plane operations
+  }
 }
 
 export function verifyAuditChain(db: ClonerDatabase): AuditVerificationResult {
