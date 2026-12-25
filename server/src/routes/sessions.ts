@@ -11,6 +11,7 @@ import {
   resolveVerifiedActor,
 } from '../services/actorContext.js';
 import { appendAudit } from '../services/auditService.js';
+import { transcribeAudioWithProvider } from '../services/aiProviders.js';
 import { analyzeRecordingSession } from '../services/workflowAnalyzer.js';
 import { createDemoSession, DEMO_PRESETS } from '../services/demoSeeder.js';
 
@@ -544,7 +545,36 @@ export function createSessionsRouter(db: ClonerDatabase): Router {
 
       db.updateSession(sessionId, { status: 'analyzing' });
       const settings = db.getInternalSettings();
-      const analysis = await analyzeRecordingSession(session, settings, db.uploadsDir);
+
+      let activeSession = session;
+      if (activeSession.transcript.length === 0) {
+        const voiceAsset = activeSession.media.find((m) => m.kind === 'voice_audio');
+        if (voiceAsset) {
+          try {
+            const transcribed = await transcribeAudioWithProvider({
+              uploadsDir: db.uploadsDir,
+              filename: voiceAsset.filename,
+              mimeType: voiceAsset.mimeType,
+              settings,
+            });
+            if (transcribed && transcribed.text.trim().length > 0) {
+              db.addTranscriptSegments(sessionId, [
+                {
+                  startMs: 0,
+                  endMs: Math.max(3000, activeSession.durationMs || 8000),
+                  text: transcribed.text.trim(),
+                  source: transcribed.source,
+                },
+              ]);
+              activeSession = db.getSession(sessionId) ?? activeSession;
+            }
+          } catch {
+            // Non-blocking fallback: continue analysis with keyframes & OS window metadata
+          }
+        }
+      }
+
+      const analysis = await analyzeRecordingSession(activeSession, settings, db.uploadsDir);
       const savedAnalysis = db.saveAnalysis(analysis);
       const updatedSession = db.updateSession(sessionId, {
         stage: 'understand',

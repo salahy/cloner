@@ -21,6 +21,7 @@ function getCliArgValue(prefix) {
 const CLI_APP_ARG = getCliArgValue('--app=');
 const CLI_DEV = process.argv.includes('--dev');
 const CLI_WORKER = process.argv.includes('--worker');
+const CLI_LIVE_EXEC = process.argv.includes('--live-exec');
 
 const APP_MODE =
   (CLI_APP_ARG || process.env.ECHOFORM_APP || 'capture').toLowerCase() ===
@@ -33,6 +34,7 @@ const WORKER_MODE =
   CLI_WORKER ||
   process.env.ECHOFORM_WORKER === '1' ||
   APP_MODE === 'workforce';
+const WORKER_POLL_MS = 1500;
 const SERVER_PORT = Number(
   process.env.ECHOFORM_PORT || process.env.CLONER_PORT || 4100
 );
@@ -71,6 +73,8 @@ let normalBounds = null;
 let sensitiveWindowBlocklist = [...DEFAULT_SENSITIVE_BLOCKLIST];
 let workerPollTimer = null;
 let workerPollInFlight = false;
+let liveDesktopExecution =
+  CLI_LIVE_EXEC || process.env.ECHOFORM_DESKTOP_EXECUTE === '1';
 
 function matchSensitiveBlocklist(appName, windowTitle) {
   const haystack = `${appName || ''} ${windowTitle || ''}`.toLowerCase();
@@ -490,6 +494,242 @@ function httpJsonRequest(urlString, method = 'GET', bodyObj = null, timeoutMs = 
   });
 }
 
+function execPowerShellWithEnv(psScript, extraEnv = {}, timeoutMs = 6000) {
+  return new Promise((resolve, reject) => {
+    execFile(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-Command', psScript],
+      {
+        timeout: timeoutMs,
+        windowsHide: true,
+        env: { ...process.env, ...extraEnv },
+      },
+      (err, stdout, stderr) => {
+        if (err) {
+          reject(new Error(stderr ? String(stderr).trim() : err.message));
+          return;
+        }
+        resolve(String(stdout || '').trim());
+      }
+    );
+  });
+}
+
+function parseRpaSpec(actionScript) {
+  if (!actionScript || typeof actionScript !== 'string') {
+    return { executionMode: 'dry_run' };
+  }
+  const match = actionScript.match(/^#\s*ECHOFORM_RPA_SPEC:\s*(\{.*\})\s*$/m);
+  if (!match || !match[1]) {
+    return { executionMode: 'dry_run' };
+  }
+  try {
+    const parsed = JSON.parse(match[1]);
+    return parsed && typeof parsed === 'object' ? parsed : { executionMode: 'dry_run' };
+  } catch {
+    return { executionMode: 'dry_run' };
+  }
+}
+
+async function executeWin32DesktopAction(job, rpaSpec) {
+  const targetApp = String(rpaSpec.appName || job.targetApp || 'Desktop Application');
+  const targetWin = String(rpaSpec.windowTitle || '');
+  const blockedSpec = matchSensitiveBlocklist(targetApp, targetWin);
+  if (blockedSpec) {
+    return {
+      blocked: true,
+      mode: 'win32_live_uia',
+      reason: `Sensitive window blocklist matched "${blockedSpec}" — OS input aborted.`,
+    };
+  }
+
+  const activeNow = await getActiveWindowInfo();
+  if (activeNow && activeNow.isSensitiveWindow) {
+    return {
+      blocked: true,
+      mode: 'win32_live_uia',
+      reason: `Active window matched sensitive blocklist "${activeNow.matchedBlocklistRule || activeNow.appName}" — OS input aborted.`,
+    };
+  }
+
+  // All dynamic values are read strictly from child environment variables (zero string interpolation).
+  const psScript = `
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName UIAutomationClient -ErrorAction SilentlyContinue
+Add-Type -AssemblyName System.Windows.Forms -ErrorAction SilentlyContinue
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public class EchoformWin32 {
+  [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
+  [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X; public int Y; }
+  [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
+  [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT lpPoint);
+  [DllImport("user32.dll")] public static extern bool SetCursorPos(int X, int Y);
+  [DllImport("user32.dll")] public static extern void mouse_event(uint dwFlags, int dx, int dy, uint dwData, UIntPtr dwExtraInfo);
+}
+"@
+
+$targetApp = [string]($env:ECHOFORM_TARGET_APP)
+$targetProc = [string]($env:ECHOFORM_TARGET_PROC)
+$targetWin = [string]($env:ECHOFORM_TARGET_WIN)
+$targetEl = [string]($env:ECHOFORM_TARGET_EL)
+$hotkey = [string]($env:ECHOFORM_HOTKEY)
+$lookupVal = [string]($env:ECHOFORM_VALUE)
+
+$procToken = ($targetProc -replace '\\.exe$', '').Trim()
+$appToken = ($targetApp -split ' ')[0].Trim()
+$candidates = Get-Process | Where-Object { $_.MainWindowHandle -ne 0 }
+$match = $null
+if ($procToken) {
+  $match = $candidates | Where-Object { $_.ProcessName -like "*$procToken*" } | Select-Object -First 1
+}
+if (-not $match -and $targetWin) {
+  $match = $candidates | Where-Object { $_.MainWindowTitle -like "*$targetWin*" } | Select-Object -First 1
+}
+if (-not $match -and $appToken) {
+  $match = $candidates | Where-Object { $_.ProcessName -like "*$appToken*" -or $_.MainWindowTitle -like "*$appToken*" } | Select-Object -First 1
+}
+
+if (-not $match) {
+  @{
+    mode = 'win32_live_uia'
+    windowFocused = $false
+    processName = ''
+    uiaMatched = $false
+    invokedVia = 'none'
+    reason = "No running window matched $targetApp"
+  } | ConvertTo-Json -Compress
+  exit 0
+}
+
+$hwnd = $match.MainWindowHandle
+[void][EchoformWin32]::ShowWindow($hwnd, 9)
+[void][EchoformWin32]::SetForegroundWindow($hwnd)
+Start-Sleep -Milliseconds 90
+
+$rect = New-Object EchoformWin32+RECT
+[void][EchoformWin32]::GetWindowRect($hwnd, [ref]$rect)
+$tx = [int](($rect.Left + $rect.Right) / 2)
+$ty = [int](($rect.Top + $rect.Bottom) / 2)
+$uiaMatched = $false
+$matchedElement = $null
+
+if ($targetEl) {
+  try {
+    $root = [System.Windows.Automation.AutomationElement]::FromHandle($hwnd)
+    if ($root) {
+      $nameCond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::NameProperty, $targetEl)
+      $matchedElement = $root.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $nameCond)
+      if (-not $matchedElement) {
+        $idCond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::AutomationIdProperty, $targetEl)
+        $matchedElement = $root.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $idCond)
+      }
+      if ($matchedElement) {
+        $uiaMatched = $true
+        $b = $matchedElement.Current.BoundingRectangle
+        if (-not [double]::IsInfinity($b.Width) -and $b.Width -gt 0 -and $b.Height -gt 0) {
+          $tx = [int]($b.Left + ($b.Width / 2))
+          $ty = [int]($b.Top + ($b.Height / 2))
+        }
+      }
+    }
+  } catch {
+    $uiaMatched = $false
+  }
+}
+
+$startPt = New-Object EchoformWin32+POINT
+[void][EchoformWin32]::GetCursorPos([ref]$startPt)
+$steps = 16
+for ($i = 1; $i -le $steps; $i++) {
+  $t = $i / [double]$steps
+  $eased = 1 - [Math]::Pow(1 - $t, 3)
+  $nx = [int]($startPt.X + (($tx - $startPt.X) * $eased))
+  $ny = [int]($startPt.Y + (($ty - $startPt.Y) * $eased))
+  [void][EchoformWin32]::SetCursorPos($nx, $ny)
+  Start-Sleep -Milliseconds 14
+}
+
+$invokedVia = 'mouse_click'
+if ($matchedElement) {
+  try {
+    $invPat = $null
+    if ($matchedElement.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$invPat)) {
+      $invPat.Invoke()
+      $invokedVia = 'uia_invoke_pattern'
+    } else {
+      [EchoformWin32]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)
+      Start-Sleep -Milliseconds 25
+      [EchoformWin32]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
+    }
+  } catch {
+    [EchoformWin32]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)
+    Start-Sleep -Milliseconds 25
+    [EchoformWin32]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
+  }
+} else {
+  [EchoformWin32]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)
+  Start-Sleep -Milliseconds 25
+  [EchoformWin32]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
+}
+
+$keysSent = ''
+if ($hotkey) {
+  $norm = $hotkey.Trim().ToLower()
+  $sendCode = switch ($norm) {
+    'ctrl+c' { '^c' }
+    'ctrl+v' { '^v' }
+    'ctrl+s' { '^s' }
+    'enter'  { '{ENTER}' }
+    'tab'    { '{TAB}' }
+    default  { '' }
+  }
+  if ($sendCode) {
+    [System.Windows.Forms.SendKeys]::SendWait($sendCode)
+    $keysSent = $hotkey.Trim()
+  }
+}
+if ($lookupVal) {
+  $escaped = ($lookupVal -replace '([+^%~(){}\\[\\]])', '{$1}')
+  [System.Windows.Forms.SendKeys]::SendWait($escaped)
+  $keysSent = if ($keysSent) { "$keysSent + value" } else { 'typed_value' }
+}
+
+@{
+  mode = 'win32_live_uia'
+  windowFocused = $true
+  processName = $match.ProcessName
+  uiaMatched = $uiaMatched
+  cursorFrom = @($startPt.X, $startPt.Y)
+  cursorTo = @($tx, $ty)
+  invokedVia = $invokedVia
+  keysSent = $keysSent
+} | ConvertTo-Json -Compress
+`;
+
+  const rawOut = await execPowerShellWithEnv(
+    psScript,
+    {
+      ECHOFORM_TARGET_APP: targetApp,
+      ECHOFORM_TARGET_PROC: String(rpaSpec.processName || ''),
+      ECHOFORM_TARGET_WIN: targetWin,
+      ECHOFORM_TARGET_EL: String(rpaSpec.targetElement || ''),
+      ECHOFORM_HOTKEY: String(rpaSpec.hotkey || ''),
+      ECHOFORM_VALUE: String(rpaSpec.lookupValue || ''),
+    },
+    6000
+  );
+
+  try {
+    return JSON.parse(rawOut);
+  } catch {
+    return { mode: 'win32_live_uia', rawOutput: rawOut };
+  }
+}
+
 async function pollDesktopWorkerJobsOnce() {
   if (workerPollInFlight) return;
   workerPollInFlight = true;
@@ -520,21 +760,51 @@ async function pollDesktopWorkerJobsOnce() {
         continue;
       }
 
-      const targetApp = job.targetApp || 'Desktop Application';
-      const actionPreview = job.actionScript
-        ? String(job.actionScript).slice(0, 120)
-        : 'uia.execute';
+      const rpaSpec = parseRpaSpec(job.actionScript);
+      const executionMode = rpaSpec.executionMode === 'live' ? 'live' : 'dry_run';
+      const targetApp = job.targetApp || rpaSpec.appName || 'Desktop Application';
+      const actionPreview = rpaSpec.action
+        ? String(rpaSpec.action).slice(0, 120)
+        : job.actionScript
+          ? String(job.actionScript).slice(0, 120)
+          : 'uia.execute';
       console.log(
-        `[Echoform Worker] Claimed job ${job.id} (${targetApp}: ${actionPreview})`
+        `[Echoform Worker] Claimed job ${job.id} (${executionMode}, ${targetApp}: ${actionPreview})`
       );
 
-      const liveTelemetryEnabled = process.env.ECHOFORM_DESKTOP_WORKER_LIVE === '1';
-      let resultOutput = `[${WORKER_ID}] Simulated/acknowledged UIA execution for ${targetApp} (${actionPreview}) at ${new Date().toISOString()}.`;
-      if (liveTelemetryEnabled) {
+      let finalStatus = 'completed';
+      let resultOutput = `[${WORKER_ID}] Simulated/acknowledged UIA execution (executionMode=${executionMode}) for ${targetApp} (${actionPreview}) at ${new Date().toISOString()}.`;
+
+      if (process.platform === 'win32' && liveDesktopExecution && executionMode === 'live') {
+        try {
+          const execRes = await executeWin32DesktopAction(job, rpaSpec);
+          if (execRes && execRes.blocked) {
+            finalStatus = 'failed';
+          }
+          resultOutput = JSON.stringify({
+            workerId: WORKER_ID,
+            targetApp,
+            action: actionPreview,
+            timestamp: new Date().toISOString(),
+            ...execRes,
+          });
+        } catch (err) {
+          finalStatus = 'failed';
+          resultOutput = JSON.stringify({
+            workerId: WORKER_ID,
+            mode: 'win32_live_uia',
+            targetApp,
+            action: actionPreview,
+            timestamp: new Date().toISOString(),
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+      } else if (process.env.ECHOFORM_DESKTOP_WORKER_LIVE === '1') {
         const liveWindow = await getActiveWindowInfo();
         resultOutput = JSON.stringify({
           workerId: WORKER_ID,
           mode: 'live_telemetry',
+          executionMode,
           targetApp,
           action: actionPreview,
           timestamp: new Date().toISOString(),
@@ -546,7 +816,7 @@ async function pollDesktopWorkerJobsOnce() {
         `${PROD_URL}/api/worker/jobs/${encodeURIComponent(job.id)}/result`,
         'POST',
         {
-          status: 'completed',
+          status: finalStatus,
           workerId: WORKER_ID,
           output: resultOutput,
         }
@@ -562,12 +832,12 @@ async function pollDesktopWorkerJobsOnce() {
 function startDesktopWorkerPoller() {
   if (!WORKER_MODE || workerPollTimer !== null) return;
   console.log(
-    `[Echoform Worker] Starting background desktop worker poller (${WORKER_ID}) every 5s`
+    `[Echoform Worker] Starting background desktop worker poller (${WORKER_ID}) every ${WORKER_POLL_MS}ms (liveDesktopExecution=${liveDesktopExecution})`
   );
   void pollDesktopWorkerJobsOnce();
   workerPollTimer = setInterval(() => {
     void pollDesktopWorkerJobsOnce();
-  }, 5000);
+  }, WORKER_POLL_MS);
 }
 
 function stopDesktopWorkerPoller() {
@@ -659,6 +929,22 @@ function registerIpcHandlers() {
 
   ipcMain.handle('echoform:set-blocklist', setBlocklistHandler);
   ipcMain.handle('cloner:set-blocklist', setBlocklistHandler);
+
+  ipcMain.handle('echoform:get-worker-config', () => ({
+    workerMode: WORKER_MODE,
+    workerId: WORKER_ID,
+    liveDesktopExecution,
+    platform: process.platform,
+    emergencyStopHotkey: 'Ctrl+Shift+X',
+  }));
+
+  ipcMain.handle('echoform:set-live-execution', (_event, enabled) => {
+    liveDesktopExecution = Boolean(enabled);
+    console.log(
+      `[Echoform Worker] Live desktop Win32/UIA execution set to ${liveDesktopExecution}`
+    );
+    return { ok: true, liveDesktopExecution };
+  });
 }
 
 function registerGlobalShortcuts() {
@@ -680,6 +966,17 @@ function registerGlobalShortcuts() {
       activeWindow,
     };
     mainWindow.webContents.send('echoform:shortcut', payload);
+  });
+
+  // Emergency kill-switch: immediately disables live OS mouse/UIA execution
+  globalShortcut.register('CommandOrControl+Shift+X', () => {
+    liveDesktopExecution = false;
+    console.warn('[Echoform Worker] EMERGENCY STOP triggered via Ctrl+Shift+X — liveDesktopExecution disabled.');
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('echoform:shortcut', {
+        action: 'emergency-stop-worker',
+      });
+    }
   });
 }
 

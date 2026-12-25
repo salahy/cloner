@@ -12,6 +12,7 @@
     "dev:capture": "electron . --dev --app=capture",
     "dev:workforce": "electron . --dev --app=workforce",
     "worker": "electron . --app=workforce --worker",
+    "workforce:live": "electron . --app=workforce --worker --live-exec",
     "pack": "electron-builder --dir",
     "dist": "electron-builder",
     "dist:mac": "electron-builder --mac",

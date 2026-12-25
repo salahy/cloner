@@ -47,7 +47,19 @@ const desktopBridge = {
     ipcRenderer.invoke('echoform:set-blocklist', patterns),
 
   /**
-   * Subscribes to global OS shortcuts (Cmd/Ctrl+Shift+R and Cmd/Ctrl+Shift+M).
+   * Returns current desktop worker status, live execution toggle state,
+   * OS platform, and emergency stop hotkey (Ctrl+Shift+X).
+   */
+  getWorkerConfig: () => ipcRenderer.invoke('echoform:get-worker-config'),
+
+  /**
+   * Enables or disables opt-in live Windows Win32/UIA smooth-cursor execution.
+   */
+  setLiveExecution: (enable) =>
+    ipcRenderer.invoke('echoform:set-live-execution', Boolean(enable)),
+
+  /**
+   * Subscribes to global OS shortcuts (Cmd/Ctrl+Shift+R, M, and X emergency stop).
    * Returns an unsubscribe function.
    */
   onShortcut: (callback) => {

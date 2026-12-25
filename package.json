@@ -18,7 +18,8 @@
     "typecheck": "npm --workspace=shared run typecheck && npm --workspace=server run typecheck && npm --workspace=web run typecheck",
     "desktop": "cd desktop && npm start",
     "desktop:capture": "cd desktop && npm run capture",
-    "desktop:workforce": "cd desktop && npm run workforce"
+    "desktop:workforce": "cd desktop && npm run workforce",
+    "desktop:workforce:live": "cd desktop && npm run workforce:live"
   },
   "devDependencies": {
     "concurrently": "^9.1.2",

@@ -57,6 +57,7 @@ import type {
 } from '@cloner/shared';
 import { api } from '../api/client';
 import { VisualBlueprintGraph } from './VisualBlueprintGraph';
+import { VisualRunReplayStage } from './VisualRunReplayStage';
 import { AgentChatPanel } from './AgentChatPanel';
 import { AgentKnowledgeMemoryPanel } from './AgentKnowledgeMemoryPanel';
 import { AgentTriggersPanel } from './AgentTriggersPanel';
@@ -2189,6 +2190,14 @@ export function AgentForgeView({
                     </div>
                   </section>
                 )}
+
+                {/* Visual Fast-Cursor & UIA Execution Replay Stage */}
+                <VisualRunReplayStage
+                  agent={agent}
+                  run={activeRun}
+                  session={session}
+                  onToast={onToast}
+                />
 
                 {/* Execution Trace Panel */}
                 <section className="panel">

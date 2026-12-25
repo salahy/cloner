@@ -255,12 +255,27 @@ function formatEmailPreview(
 function buildDesktopAutomationScript(
   step: AgentBlueprintStep,
   params: Record<string, unknown>,
-  wire?: SandboxWireRecord | null
+  wire?: SandboxWireRecord | null,
+  executionMode: 'dry_run' | 'live' = 'dry_run'
 ): string {
   const appName = String(params.appName ?? 'CoreBank Desktop');
   const target = String(params.targetElement ?? 'Nostro Settlement Ledger');
   const lookup = wire?.wireRef ?? String(params.lookupValue ?? '');
-  return `# Cross-Platform Desktop UI Automation Plan (Echoform Runtime)
+  const rpaSpec = {
+    executionMode,
+    appName,
+    processName: typeof params.processName === 'string' ? params.processName : undefined,
+    windowTitle: typeof params.windowTitle === 'string' ? params.windowTitle : undefined,
+    targetElement: target,
+    action: String(params.action ?? step.title),
+    hotkey:
+      typeof (params.keyboardShortcut ?? params.hotkey) === 'string'
+        ? String(params.keyboardShortcut ?? params.hotkey)
+        : undefined,
+    lookupValue: lookup || undefined,
+  };
+  return `# ECHOFORM_RPA_SPEC: ${JSON.stringify(rpaSpec)}
+# Cross-Platform Desktop UI Automation Plan (Echoform Runtime)
 # Target App: ${appName}
 # Element: ${target}
 # Action: ${String(params.action ?? step.title)}
@@ -677,7 +692,7 @@ async function executeStepCapability(
               agent.codename,
               `Dual-control hold placed by ${agent.name} (${agent.codename}) in live execution.`
             ) ?? wire;
-          const script = buildDesktopAutomationScript(step, resolvedParams, updatedWire);
+          const script = buildDesktopAutomationScript(step, resolvedParams, updatedWire, 'live');
           return {
             outputSummary: `CoreBank Live Ledger Mutated: Verified wire ${updatedWire.wireRef} (${updatedWire.counterparty}, variance $${updatedWire.varianceAmount.toLocaleString('en-US')}) and placed HOLD ${updatedWire.holdReference ?? ''} (${wire.status} → ${updatedWire.status}).`,
             artifacts: [
@@ -722,7 +737,7 @@ async function executeStepCapability(
         }
 
         // Dry-run against real CoreBank record (non-mutating)
-        const script = buildDesktopAutomationScript(step, resolvedParams, wire);
+        const script = buildDesktopAutomationScript(step, resolvedParams, wire, 'dry_run');
         return {
           outputSummary: `Dry-Run CoreBank Inspection: Wire ${wire.wireRef} (${wire.counterparty}) shows variance $${wire.varianceAmount.toLocaleString('en-US')} (status: ${wire.status}). Would transition to HOLD_PLACED in Live Mode.`,
           artifacts: [
@@ -748,7 +763,7 @@ async function executeStepCapability(
       }
 
       // Non-CoreBank thick-client desktop app -> enqueue a real DesktopWorkerJob in SQLite!
-      const script = buildDesktopAutomationScript(step, resolvedParams);
+      const script = buildDesktopAutomationScript(step, resolvedParams, null, mode);
       const workerJob = db.createWorkerJob({
         agentId: agent.id,
         runId,

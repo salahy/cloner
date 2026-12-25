@@ -1116,6 +1116,9 @@ describe('Echoform Full Enterprise & Multi-Platform Pipeline Integration Tests',
     const queuedJob = jobs.data.find((j) => j.runId === rpaRun.id);
     expect(queuedJob).toBeDefined();
     expect(queuedJob?.status).toBe('queued');
+    expect(queuedJob?.actionScript).toContain('# ECHOFORM_RPA_SPEC:');
+    expect(queuedJob?.actionScript).toContain('"executionMode":"dry_run"');
+    expect(queuedJob?.actionScript).toContain('"appName":"SAP GUI Terminal"');
 
     const claimed = await api<DesktopWorkerJob>(`/api/worker/jobs/${queuedJob!.id}/claim`, {
       method: 'POST',
