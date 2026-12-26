@@ -13,7 +13,11 @@ import {
   startAgentRun,
 } from '../services/agentRunner.js';
 import { synthesizeAgentFromSession } from '../services/agentSynthesizer.js';
-import { callStructuredAI, transcribeAudioWithProvider } from '../services/aiProviders.js';
+import {
+  callStructuredAI,
+  normalizeWhisperLanguage,
+  transcribeAudioWithProvider,
+} from '../services/aiProviders.js';
 import { appendAudit, verifyAuditChain } from '../services/auditService.js';
 import { signWebhookPayload } from '../services/cryptoService.js';
 import {
@@ -1719,6 +1723,178 @@ describe('Backend Correctness & Reliability Hardening Suite', () => {
       if (prevAuditDays === undefined) delete process.env.ECHOFORM_RETENTION_AUDIT_ARCHIVE_DAYS;
       else process.env.ECHOFORM_RETENTION_AUDIT_ARCHIVE_DAYS = prevAuditDays;
       fs.rmSync(archiveDir, { recursive: true, force: true });
+    }
+  });
+
+  it('normalizes Arabic dialects and auto-detect cleanly for OpenAI Whisper and persists speechLanguage', async () => {
+    expect(normalizeWhisperLanguage('auto')).toBeUndefined();
+    expect(normalizeWhisperLanguage('AUTO')).toBeUndefined();
+    expect(normalizeWhisperLanguage('')).toBeUndefined();
+    expect(normalizeWhisperLanguage(undefined)).toBeUndefined();
+    expect(normalizeWhisperLanguage('ar-PS')).toBe('ar');
+    expect(normalizeWhisperLanguage('ar-JO')).toBe('ar');
+    expect(normalizeWhisperLanguage('ar-EG')).toBe('ar');
+    expect(normalizeWhisperLanguage('ar-SA')).toBe('ar');
+    expect(normalizeWhisperLanguage('en-US')).toBe('en');
+
+    const prevSettings = await db.getPublicSettings();
+    try {
+      const updated = await db.updateSettings({ speechLanguage: 'ar-PS' });
+      expect(updated.speechLanguage).toBe('ar-PS');
+      const autoUpdated = await db.updateSettings({ speechLanguage: 'auto' });
+      expect(autoUpdated.speechLanguage).toBe('auto');
+    } finally {
+      await db.updateSettings({ speechLanguage: prevSettings.speechLanguage });
+    }
+  });
+
+  it('executes connector-backed http.request with encrypted auth headers, JSON contextPatch, and allowedDomains check, plus timestamped Whisper segments', async () => {
+    const createdConn = await api<{ id: string; endpointUrl: string }>('/api/admin/connectors', {
+      method: 'POST',
+      headers: ADMIN_A_HEADERS,
+      body: JSON.stringify({
+        name: 'Payments Graph REST API',
+        vendor: 'Custom API',
+        category: 'core_banking',
+        description: 'Live REST API connector for moving emails and posting payments',
+        capabilities: ['http.request'],
+        riskTier: 'REVERSIBLE_WRITE',
+        authType: 'vault_api_key',
+        endpointUrl: 'https://93.184.216.34/v1',
+        vaultSecretPath: 'secret/data/echoform/apis/payments-graph',
+        allowedDomains: ['93.184.216.34'],
+        secretValue: 'top-secret-api-key-999',
+        config: { apiKeyHeader: 'X-Payments-Key' },
+      }),
+    });
+    expect(createdConn.status).toBe(201);
+    const connId = createdConn.data.id;
+
+    const agentRes = await api<AgentSpec>('/api/agents/create-universal', {
+      method: 'POST',
+      headers: MAKER_A_HEADERS,
+      body: JSON.stringify({
+        name: 'Majdi Mail Router Agent',
+        archetype: 'desktop_rpa',
+        description: 'Routes Majdi emails to Payments via REST API',
+      }),
+    });
+    expect(agentRes.status).toBe(201);
+    const agentId = agentRes.data.id;
+
+    await api(`/api/agents/${agentId}`, {
+      method: 'PATCH',
+      headers: MAKER_A_HEADERS,
+      body: JSON.stringify({
+        blueprint: [
+          {
+            id: 'bps_move_mail_api',
+            order: 1,
+            title: 'Move Majdi Email to Payments Folder via API',
+            description: 'Calls REST API with encrypted connector credentials',
+            capability: 'http.request',
+            connectorId: connId,
+            actionParams: {
+              method: 'POST',
+              path: '/messages/move',
+              body: { sender: 'Majdi', targetFolder: 'Payments' },
+            },
+            requiresHumanApproval: false,
+            onError: 'abort',
+            maxRetries: 0,
+          },
+        ],
+      }),
+    });
+
+    await api(`/api/agents/${agentId}/promote`, {
+      method: 'POST',
+      headers: CHECKER_B_HEADERS,
+      body: JSON.stringify({ targetEnvironment: 'production' }),
+    });
+
+    const origFetch = globalThis.fetch;
+    let capturedHeader = '';
+    let capturedUrl = '';
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const target =
+        typeof input === 'string'
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
+      if (target === 'https://93.184.216.34/v1/messages/move') {
+        capturedUrl = target;
+        const headersObj = (init?.headers ?? {}) as Record<string, string>;
+        capturedHeader = headersObj['X-Payments-Key'] ?? '';
+        return new Response(
+          JSON.stringify({ moved: true, folderId: 'fld_payments_01', count: 1 }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (target === 'https://api.openai.com/v1/audio/transcriptions') {
+        return new Response(
+          JSON.stringify({
+            text: 'افتح ايميل مجدي وببعته على فولدر payments',
+            segments: [
+              { start: 0.5, end: 3.8, text: 'افتح ايميل مجدي' },
+              { start: 4.1, end: 8.4, text: 'وببعته على فولدر payments' },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return origFetch(input, init);
+    }) as typeof fetch;
+
+    const tmpVoice = path.join(db.uploadsDir, 'whisper_ar_test.wav');
+    fs.writeFileSync(tmpVoice, Buffer.from('RIFF\x24\x00\x00\x00WAVEfmt ', 'binary'));
+
+    try {
+      const liveRun = (
+        await api<AgentRun>(`/api/agents/${agentId}/runs`, {
+          method: 'POST',
+          headers: MAKER_A_HEADERS,
+          body: JSON.stringify({ mode: 'live', inputs: {} }),
+        })
+      ).data;
+      expect(liveRun.status).toBe('completed');
+      expect(capturedUrl).toBe('https://93.184.216.34/v1/messages/move');
+      expect(capturedHeader).toBe('top-secret-api-key-999');
+      expect(liveRun.steps[0].outputSummary).toContain('Payments Graph REST API');
+      // Secret MUST never leak into persisted artifact content
+      expect(JSON.stringify(liveRun.steps[0].artifacts)).not.toContain('top-secret-api-key-999');
+      expect(JSON.stringify(liveRun.steps[0].artifacts)).toContain('X-Payments-Key (redacted)');
+
+      // Verify Arabic timestamped Whisper verbose_json transcription
+      const whisperRes = await transcribeAudioWithProvider({
+        uploadsDir: db.uploadsDir,
+        filename: 'whisper_ar_test.wav',
+        mimeType: 'audio/wav',
+        language: 'ar-PS',
+        settings: {
+          ...(await db.getInternalSettings()),
+          activeProvider: 'openai',
+          privacyMode: 'standard_cloud',
+          openaiApiKey: 'sk-test-whisper',
+        } as InternalSettings,
+      });
+      expect(whisperRes?.source).toBe('whisper');
+      expect(whisperRes?.text).toContain('مجدي');
+      expect(whisperRes?.segments).toHaveLength(2);
+      expect(whisperRes?.segments?.[0]).toEqual({
+        startMs: 500,
+        endMs: 3800,
+        text: 'افتح ايميل مجدي',
+      });
+      expect(whisperRes?.segments?.[1]).toEqual({
+        startMs: 4100,
+        endMs: 8400,
+        text: 'وببعته على فولدر payments',
+      });
+    } finally {
+      globalThis.fetch = origFetch;
+      fs.rmSync(tmpVoice, { force: true });
     }
   });
 });

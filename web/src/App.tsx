@@ -1674,9 +1674,15 @@ export function App() {
               {activeStage === 'understand' && activeSession && (
                 <UnderstandingView
                   session={activeSession}
+                  connectors={connectors}
+                  privacyMode={settings?.privacyMode}
                   onSessionUpdated={handleSessionUpdated}
                   onProceedToInterview={handleProceedToInterview}
                   onBackToCapture={() => setActiveStage('capture')}
+                  onOpenConnectors={() =>
+                    handleSwitchAppMode('workforce', 'connectors')
+                  }
+                  onOpenSettings={() => setActiveNav('capture_settings')}
                   onToast={showToast}
                 />
               )}
@@ -1774,6 +1780,8 @@ export function App() {
                   onAgentPromoted={handleAgentUpdated}
                   onSwitchToChecker={isDemoMode ? handleSwitchToChecker : undefined}
                   onOpenLiveSystems={handleOpenLiveSystems}
+                  onOpenConnectors={() => setActiveNav('connectors')}
+                  onConnectorsChanged={refreshEnterpriseState}
                   onRunMutated={refreshEnterpriseState}
                   onBackToInterview={
                     activeSession

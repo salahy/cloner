@@ -1,7 +1,9 @@
 import { useMemo, useRef, useState } from 'react';
 import type {
   AppCategory,
+  EnterpriseConnector,
   ObservedStep,
+  ProviderSettings,
   RecordingSession,
   StepActionType,
 } from '@cloner/shared';
@@ -28,22 +30,29 @@ import {
   MessageSquare,
   Mic,
   Monitor,
+  Plug,
   Plus,
   RefreshCw,
   Save,
+  Settings,
   Smartphone,
   Sparkles,
   Trash2,
   Volume2,
+  Webhook,
 } from 'lucide-react';
 import { api } from '../api/client';
 import '../styles/studio.css';
 
 export interface UnderstandingViewProps {
   session: RecordingSession;
+  connectors?: EnterpriseConnector[];
+  privacyMode?: ProviderSettings['privacyMode'];
   onSessionUpdated: (session: RecordingSession) => void;
   onProceedToInterview: () => void;
   onBackToCapture: () => void;
+  onOpenConnectors?: () => void;
+  onOpenSettings?: () => void;
   onToast: (message: string, isError?: boolean) => void;
 }
 
@@ -121,9 +130,13 @@ function formatAutomationStrategy(
 
 export function UnderstandingView({
   session,
+  connectors = [],
+  privacyMode,
   onSessionUpdated,
   onProceedToInterview,
   onBackToCapture,
+  onOpenConnectors,
+  onOpenSettings,
   onToast,
 }: UnderstandingViewProps) {
   const analysis = session.analysis;
@@ -603,8 +616,11 @@ export function UnderstandingView({
 
         {/* Dedicated Voice Audio Track Player (when recorded/uploaded) */}
         {voiceAsset && (
-          <div className="voice-player-bar">
+          <div className="voice-player-bar" title="Isolated microphone track used for OpenAI Whisper / Gemini transcription">
             <Volume2 size={16} color="var(--ink-secondary)" />
+            <span className="mono" style={{ fontSize: '0.68rem', color: 'var(--ink-muted)', flexShrink: 0 }}>
+              Voice Track
+            </span>
             <audio
               ref={audioRef}
               src={voiceAsset.url}
@@ -630,15 +646,42 @@ export function UnderstandingView({
           </div>
 
           {session.transcript.length === 0 ? (
-            <div
-              style={{
-                padding: '18px 20px',
-                fontSize: '0.8rem',
-                color: 'var(--ink-muted)',
-              }}
-            >
-              No spoken transcript segments recorded for this session.
-            </div>
+            <>
+              {(voiceAsset || videoAsset) &&
+                privacyMode &&
+                privacyMode !== 'standard_cloud' && (
+                  <div className="voice-privacy-hint" role="status">
+                    <div>
+                      <strong>Voice audio was captured, but cloud transcription is paused.</strong>{' '}
+                      Privacy Mode is currently <code className="mono">{privacyMode}</code>, which
+                      blocks raw audio from being sent to OpenAI Whisper / Gemini. Switch to{' '}
+                      <strong>Standard Cloud</strong> in Settings and click{' '}
+                      <strong>Re-analyze</strong> to transcribe Arabic or English speech.
+                    </div>
+                    {onOpenSettings && (
+                      <div>
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          onClick={onOpenSettings}
+                        >
+                          <Settings size={12} />
+                          Open AI & Privacy Settings
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
+              <div
+                style={{
+                  padding: '18px 20px',
+                  fontSize: '0.8rem',
+                  color: 'var(--ink-muted)',
+                }}
+              >
+                No spoken transcript segments recorded for this session.
+              </div>
+            </>
           ) : (
             <div className="synced-transcript-list">
               {session.transcript.map((seg) => {
@@ -748,14 +791,130 @@ export function UnderstandingView({
           </div>
         </section>
 
+        {/* Visual Workflow Flow Map */}
+        <section className="panel" aria-label="Visual workflow map">
+          <div className="panel-header">
+            <div>
+              <div className="panel-title">Visual Workflow Map</div>
+              <div className="panel-subtitle">
+                End-to-end flow extracted from your screen and voice — click any
+                node to jump the recording or switch steps to a direct API
+              </div>
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+              <span className="tag mono">{editableSteps.length} nodes</span>
+              {onOpenConnectors && (
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={onOpenConnectors}
+                >
+                  <Plug size={12} />
+                  API Connectors ({connectors.length})
+                </button>
+              )}
+            </div>
+          </div>
+          <div className="panel-body">
+            {editableSteps.length === 0 ? (
+              <div style={{ fontSize: '0.82rem', color: 'var(--ink-muted)' }}>
+                No workflow steps yet. Add a step or re-analyze to render the flow.
+              </div>
+            ) : (
+              <div className="wf-flow-track">
+                <div className="wf-flow-item">
+                  <div className="wf-flow-endpoint-pill">
+                    <span>START</span>
+                    <span style={{ fontSize: '0.62rem', color: 'var(--ink-muted)' }}>
+                      Trigger
+                    </span>
+                  </div>
+                  <span className="wf-flow-arrow" aria-hidden="true">
+                    <ArrowRight size={15} />
+                  </span>
+                </div>
+
+                {editableSteps.map((step, idx) => {
+                  const isActive = activeStepId === step.id;
+                  const isApi = step.actionType === 'api_call';
+                  const hasMeaningfulVoice =
+                    Boolean(step.voiceIntent) &&
+                    step.voiceIntent !== 'Explained by operator.';
+                  return (
+                    <div key={`flow-${step.id}`} className="wf-flow-item">
+                      <button
+                        type="button"
+                        className={`wf-flow-node ${isActive ? 'is-active' : ''} ${
+                          isApi ? 'is-api' : ''
+                        }`}
+                        onClick={() => seekToMs(step.timestampMs)}
+                      >
+                        <div className="wf-flow-node-top">
+                          <span className="step-index-badge">
+                            {String(idx + 1).padStart(2, '0')}
+                          </span>
+                          <span
+                            className={`tag ${isApi ? 'tag-ready' : 'tag-slate'}`}
+                            style={{ fontSize: '0.63rem' }}
+                          >
+                            {isApi ? 'API / HTTP' : formatCategoryLabel(step.actionType)}
+                          </span>
+                        </div>
+                        <div className="wf-flow-node-title">{step.title}</div>
+                        <div className="wf-flow-node-voice">
+                          {hasMeaningfulVoice
+                            ? step.voiceIntent
+                            : step.visualObservation}
+                        </div>
+                        <div className="wf-flow-node-foot">
+                          <span
+                            className="mono"
+                            style={{
+                              fontSize: '0.64rem',
+                              color: 'var(--ink-secondary)',
+                              overflow: 'hidden',
+                              textOverflow: 'ellipsis',
+                              whiteSpace: 'nowrap',
+                            }}
+                          >
+                            {step.appName}
+                          </span>
+                          <span
+                            className="mono"
+                            style={{ fontSize: '0.63rem', color: 'var(--ink-muted)' }}
+                          >
+                            {formatShortTs(step.timestampMs)}
+                          </span>
+                        </div>
+                      </button>
+                      <span className="wf-flow-arrow" aria-hidden="true">
+                        <ArrowRight size={15} />
+                      </span>
+                    </div>
+                  );
+                })}
+
+                <div className="wf-flow-item">
+                  <div className="wf-flow-endpoint-pill is-end">
+                    <span>AGENT</span>
+                    <span style={{ fontSize: '0.62rem', opacity: 0.8 }}>
+                      Executable
+                    </span>
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+        </section>
+
         {/* Detected Multi-Platform Apps Strip */}
         <section className="panel">
           <div className="panel-header">
             <div>
-              <div className="panel-title">Detected Multi-Platform Apps</div>
+              <div className="panel-title">Detected Multi-Platform Apps & APIs</div>
               <div className="panel-subtitle">
-                Desktop terminals, email clients, spreadsheets, web portals, and
-                mobile tools observed
+                Apps observed in your recording — connect a REST / Graph / MCP API
+                wherever available, or automate via Windows UIA
               </div>
             </div>
             <span className="tag mono">
@@ -774,6 +933,11 @@ export function UnderstandingView({
                   const strategyLabel = formatAutomationStrategy(
                     app.automationStrategy
                   );
+                  const matchingConnector = connectors.find(
+                    (c) =>
+                      c.capabilities.includes(app.suggestedCapability) ||
+                      c.name.toLowerCase().includes(app.name.toLowerCase().split(' ')[0] ?? '')
+                  );
                   return (
                     <div
                       key={`${app.name}-${app.suggestedCapability}`}
@@ -789,25 +953,41 @@ export function UnderstandingView({
                           {app.suggestedCapability}
                         </span>
                       </div>
-                      {(app.isCustomApp || app.executableHint || strategyLabel) && (
-                        <div className="detected-app-badges">
-                          {app.isCustomApp && (
-                            <span className="tag tag-amber">
-                              Custom Desktop App
-                            </span>
-                          )}
-                          {strategyLabel && (
-                            <span className="tag tag-ready">
-                              {strategyLabel}
-                            </span>
-                          )}
-                          {app.executableHint && (
-                            <span className="tag mono">
-                              {app.executableHint}
-                            </span>
-                          )}
-                        </div>
-                      )}
+                      <div className="detected-app-badges">
+                        {matchingConnector ? (
+                          <span className="tag tag-ready">
+                            <Plug size={10} />
+                            API: {matchingConnector.name}
+                          </span>
+                        ) : (
+                          onOpenConnectors && (
+                            <button
+                              type="button"
+                              className="btn btn-sm btn-ghost"
+                              style={{ padding: '2px 7px', fontSize: '0.66rem' }}
+                              onClick={onOpenConnectors}
+                            >
+                              <Plug size={10} />
+                              Connect API
+                            </button>
+                          )
+                        )}
+                        {app.isCustomApp && (
+                          <span className="tag tag-amber">
+                            Custom Desktop App
+                          </span>
+                        )}
+                        {strategyLabel && (
+                          <span className="tag tag-slate">
+                            {strategyLabel}
+                          </span>
+                        )}
+                        {app.executableHint && (
+                          <span className="tag mono">
+                            {app.executableHint}
+                          </span>
+                        )}
+                      </div>
                     </div>
                   );
                 })}
@@ -825,7 +1005,7 @@ export function UnderstandingView({
               </div>
               <div className="panel-subtitle">
                 Verify what Echoform saw on screen and understood from your voice —
-                edit or add any missing step
+                edit, switch any step to an API call, or add missing steps
               </div>
             </div>
 
@@ -926,6 +1106,23 @@ export function UnderstandingView({
                         >
                           {Math.round(step.confidence * 100)}%
                         </span>
+                        <button
+                          type="button"
+                          className={`btn btn-sm ${
+                            step.actionType === 'api_call' ? 'btn-ready' : 'btn-ghost'
+                          }`}
+                          style={{ padding: '3px 7px', fontSize: '0.67rem' }}
+                          title="Switch this step to execute via direct REST/Graph API instead of UI clicking"
+                          onClick={() => {
+                            if (step.actionType !== 'api_call') {
+                              updateStepField(step.id, 'actionType', 'api_call');
+                            }
+                            setEditingStepId(step.id);
+                          }}
+                        >
+                          <Webhook size={11} />
+                          {step.actionType === 'api_call' ? 'API' : 'Use API'}
+                        </button>
                         <button
                           type="button"
                           className="btn btn-ghost btn-sm"

@@ -1680,28 +1680,41 @@ function normalizeCloudAnalysis(
           }))
       : localFallback.detectedApps;
 
+  const usedVarNames = new Set<string>();
   const detectedVariables: DetectedVariable[] =
     Array.isArray(raw.detectedVariables) && raw.detectedVariables.length > 0
       ? raw.detectedVariables
           .filter((v) => v.name.trim().length > 0)
-          .map((v) => ({
-            name: v.name
+          .map((v, idx) => {
+            const rawAscii = v.name
               .trim()
               .toLowerCase()
-              .replace(/[^a-z0-9_]+/g, '_'),
-            label: v.label?.trim() || v.name.trim(),
-            type:
-              v.type && VALID_VAR_TYPES.has(v.type as DetectedVariable['type'])
-                ? (v.type as DetectedVariable['type'])
-                : 'string',
-            description: v.description?.trim() || 'Extracted workflow variable.',
-            exampleValue: v.exampleValue !== undefined ? String(v.exampleValue) : undefined,
-            required: v.required ?? true,
-            source:
-              v.source && VALID_VAR_SOURCES.has(v.source as DetectedVariable['source'])
-                ? (v.source as DetectedVariable['source'])
-                : 'voice',
-          }))
+              .replace(/[^a-z0-9_]+/g, '_')
+              .replace(/^_+|_+$/g, '');
+            const baseName = rawAscii.length > 0 ? rawAscii : `var_${idx + 1}`;
+            let uniqueName = baseName;
+            let suffix = 2;
+            while (usedVarNames.has(uniqueName)) {
+              uniqueName = `${baseName}_${suffix}`;
+              suffix += 1;
+            }
+            usedVarNames.add(uniqueName);
+            return {
+              name: uniqueName,
+              label: v.label?.trim() || v.name.trim(),
+              type:
+                v.type && VALID_VAR_TYPES.has(v.type as DetectedVariable['type'])
+                  ? (v.type as DetectedVariable['type'])
+                  : 'string',
+              description: v.description?.trim() || 'Extracted workflow variable.',
+              exampleValue: v.exampleValue !== undefined ? String(v.exampleValue) : undefined,
+              required: v.required ?? true,
+              source:
+                v.source && VALID_VAR_SOURCES.has(v.source as DetectedVariable['source'])
+                  ? (v.source as DetectedVariable['source'])
+                  : 'voice',
+            };
+          })
       : localFallback.detectedVariables;
 
   const ambiguities: AmbiguityItem[] =
@@ -1807,6 +1820,7 @@ Explicitly inspect:
 1. OS taskbar, active and background window headers, and proprietary .exe / custom desktop title bars.
 2. Excel formula bars (e.g., XLOOKUP, VLOOKUP, SUMIFS, INDEX/MATCH, pivots, VBA macros), sheet tabs, cell/range references, and .xlsm/.xlsx/.xlsb workbook filenames.
 3. UI controls, menus, modal dialogs, and keyboard shortcuts (Ctrl+C, Ctrl+V, Alt+S, F2, etc.).
+4. Multilingual & Arabic support + concrete specificity: Voice narration, markers, or screen text may be in Arabic (including Palestinian/Levantine, Gulf, Egyptian, or MSA), English, or mixed Arabic+English. Understand the spoken intent accurately regardless of language, read exact visible sender names, email subjects, folders (e.g., "Majdi", "Payments"), buttons, and values from keyframes, and combine them with the voice transcript so EVERY step has a concrete title, visualObservation, voiceIntent, targetElement, and inputValues — NEVER write generic placeholders like "Explained by operator." or "User navigates within Outlook." when voice or screen details exist. Keep JSON key/enum fields ("detectedVariables[].name" in ASCII snake_case, "actionType", "category", "platform", "suggestedCapability", "automationStrategy") in English and preserve exact on-screen window titles, executable names, and UI control labels verbatim.
 Respond ONLY with a valid JSON object matching this exact schema:
 {
   "summary": "string (2-3 crisp sentences)",

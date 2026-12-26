@@ -285,7 +285,7 @@ async function callOpenAIStructured<T>(
   const model = settings.openaiModel || 'gpt-4o';
 
   const content: Array<Record<string, unknown>> = [{ type: 'text', text: userPrompt }];
-  for (const img of images.slice(0, 6)) {
+  for (const img of images.slice(0, 8)) {
     if (img.label) {
       content.push({ type: 'text', text: `[Keyframe: ${img.label}]` });
     }
@@ -469,13 +469,28 @@ export async function callStructuredAI<T>(
   }
 }
 
+export function normalizeWhisperLanguage(language?: string): string | undefined {
+  const cleaned = language?.trim().toLowerCase();
+  if (!cleaned || cleaned === 'auto') {
+    return undefined;
+  }
+  const base = cleaned.split('-')[0];
+  return /^[a-z]{2,3}$/.test(base) ? base : undefined;
+}
+
+export interface TranscribedSegment {
+  startMs: number;
+  endMs: number;
+  text: string;
+}
+
 export async function transcribeAudioWithProvider(params: {
   settings: InternalSettings;
   uploadsDir: string;
   filename: string;
   mimeType: string;
   language?: string;
-}): Promise<{ text: string; source: 'whisper' | 'gemini' } | null> {
+}): Promise<{ text: string; source: 'whisper' | 'gemini'; segments?: TranscribedSegment[] } | null> {
   const { settings } = params;
   // Respect activeProvider='local' and never send raw audio in local_only or redacted_cloud modes.
   const { provider } = getEffectiveProvider(settings);
@@ -492,23 +507,53 @@ export async function transcribeAudioWithProvider(params: {
       const bytes = new Uint8Array(audio.buffer);
       form.append('file', new Blob([bytes], { type: audio.mimeType }), params.filename);
       form.append('model', 'whisper-1');
-      if (params.language) {
-        form.append('language', params.language.split('-')[0]);
+      form.append('response_format', 'verbose_json');
+      const whisperLanguage = normalizeWhisperLanguage(params.language);
+      if (whisperLanguage) {
+        form.append('language', whisperLanguage);
       }
 
       const res = await fetch('https://api.openai.com/v1/audio/transcriptions', {
         method: 'POST',
         headers: { Authorization: `Bearer ${settings.openaiApiKey}` },
         body: form,
-        signal: AbortSignal.timeout(30_000),
+        signal: AbortSignal.timeout(45_000),
       });
 
       if (res.ok) {
-        const json = (await res.json()) as { text?: string };
+        const json = (await res.json()) as {
+          text?: string;
+          segments?: Array<{ start?: number; end?: number; text?: string }>;
+        };
         const text = json.text?.trim();
+        const segments: TranscribedSegment[] = Array.isArray(json.segments)
+          ? json.segments
+              .map((seg) => {
+                const segText = typeof seg.text === 'string' ? seg.text.trim() : '';
+                const startMs =
+                  typeof seg.start === 'number' && Number.isFinite(seg.start)
+                    ? Math.max(0, Math.round(seg.start * 1000))
+                    : 0;
+                const endMs =
+                  typeof seg.end === 'number' && Number.isFinite(seg.end)
+                    ? Math.max(startMs + 500, Math.round(seg.end * 1000))
+                    : startMs + 2000;
+                return { startMs, endMs, text: segText };
+              })
+              .filter((s) => s.text.length > 0)
+          : [];
         if (text) {
-          return { text, source: 'whisper' };
+          return {
+            text,
+            source: 'whisper',
+            segments: segments.length > 0 ? segments : undefined,
+          };
         }
+      } else {
+        const errBody = await res.text().catch(() => '');
+        console.warn(
+          `[Cloner AI] OpenAI Whisper returned HTTP ${res.status} for ${params.filename}: ${errBody.slice(0, 260)}`
+        );
       }
     } catch (err) {
       console.warn('[Cloner AI] OpenAI Whisper transcription failed:', err);
@@ -531,7 +576,7 @@ export async function transcribeAudioWithProvider(params: {
               role: 'user',
               parts: [
                 {
-                  text: 'Transcribe this spoken audio accurately and verbatim. Return ONLY the plain transcript text with no extra commentary.',
+                  text: 'Transcribe this spoken audio accurately and verbatim in the original spoken language(s) (including Arabic, English, or mixed speech). Return ONLY the plain transcript text with no extra commentary.',
                 },
                 {
                   inlineData: {

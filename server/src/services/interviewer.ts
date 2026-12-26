@@ -476,6 +476,7 @@ export async function generateInterviewQuestions(
 
   const systemPrompt = `You are Echoform's Senior Workflow Architect interviewing an operations specialist who just recorded a multi-app workflow.
 Generate ${isFollowUp ? '2 to 3 targeted follow-up questions' : '5 to 6 crisp clarifying questions'} to remove every ambiguity before forging an executable AI Agent.
+Multilingual support: The recorded narration or step notes may be in Arabic (including Palestinian/Levantine, Gulf, Egyptian, or MSA), English, or mixed Arabic+English. Understand the spoken intent accurately, match the operator's language in "question", "whyAsking", and "suggestedOptions" (keeping exact on-screen app/control names verbatim), and keep "category" strictly in the English enum below.
 Respond ONLY with valid JSON:
 {
   "questions": [

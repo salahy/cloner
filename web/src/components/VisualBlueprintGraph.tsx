@@ -36,6 +36,7 @@ export interface VisualBlueprintGraphProps {
   connectors: EnterpriseConnector[];
   selectedStepId?: string;
   onSelectStep?: (step: AgentBlueprintStep) => void;
+  onConfigureStep?: (step: AgentBlueprintStep) => void;
 }
 
 function getTriggerMeta(trigger: AgentTrigger): {
@@ -221,6 +222,7 @@ export function VisualBlueprintGraph({
   connectors,
   selectedStepId,
   onSelectStep,
+  onConfigureStep,
 }: VisualBlueprintGraphProps) {
   const sortedSteps = useMemo(
     () => [...agent.blueprint].sort((a, b) => a.order - b.order),
@@ -321,13 +323,16 @@ export function VisualBlueprintGraph({
             const isSelected = selectedStepId === step.id;
             const hasCondition = Boolean(step.condition?.trim());
             const isLast = idx === sortedSteps.length - 1;
+            const isApiStep =
+              step.capability === 'http.request' || step.capability === 'mcp.call';
 
             return (
               <div key={step.id} className="bp-step-segment">
                 <div className="bp-spine-row">
-                  <button
+                  <div
                     id={`bp-step-node-${step.id}`}
-                    type="button"
+                    role="button"
+                    tabIndex={0}
                     aria-pressed={isSelected}
                     className={[
                       'bp-node',
@@ -338,6 +343,12 @@ export function VisualBlueprintGraph({
                       .filter(Boolean)
                       .join(' ')}
                     onClick={() => onSelectStep?.(step)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        onSelectStep?.(step);
+                      }
+                    }}
                   >
                     <div className="bp-node-head">
                       <div className="bp-node-title-wrap">
@@ -354,6 +365,20 @@ export function VisualBlueprintGraph({
                           <CapIcon size={11} strokeWidth={2} />
                           <span>{formatCapabilityLabel(step.capability)}</span>
                         </span>
+                        {onConfigureStep && (
+                          <button
+                            id={`btn-bp-connect-api-${step.id}`}
+                            type="button"
+                            className={`bp-configure-btn ${isApiStep && connector ? 'is-bound' : ''}`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onConfigureStep(step);
+                            }}
+                          >
+                            <Plug size={11} />
+                            <span>{isApiStep && connector ? 'Edit API' : 'Connect API'}</span>
+                          </button>
+                        )}
                       </div>
                     </div>
 
@@ -409,7 +434,7 @@ export function VisualBlueprintGraph({
                         )}
                       </div>
                     )}
-                  </button>
+                  </div>
                 </div>
 
                 {/* Policy Branch Split (when step has a condition) */}

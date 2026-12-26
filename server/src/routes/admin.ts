@@ -366,12 +366,42 @@ export function createAdminRouter(db: ClonerDatabase): Router {
           message = 'Missing Vault secret path or configured credential for connector authentication.';
         } else if (isPublicHttpProbeUrl(connector.endpointUrl)) {
           try {
-            const probe = await safePinnedHttpRequest(connector.endpointUrl, {
+            const probeHeaders: Record<string, string> = {};
+            const secret = await resolveConnectorSecret(
+              connector,
+              await db.getConnectorDecryptedSecret(connector.id)
+            );
+            if (secret && secret.trim().length > 0) {
+              const cleanSecret = secret.trim();
+              if (connector.authType === 'vault_oauth2' || connector.authType === 'mcp_bearer') {
+                probeHeaders.Authorization = cleanSecret.startsWith('Bearer ')
+                  ? cleanSecret
+                  : `Bearer ${cleanSecret}`;
+              } else if (connector.authType === 'vault_api_key') {
+                const headerName = connector.config?.apiKeyHeader?.trim() || 'X-API-Key';
+                probeHeaders[headerName] =
+                  headerName.toLowerCase() === 'authorization' &&
+                  !/^(Bearer|Basic)\s+/i.test(cleanSecret)
+                    ? `Bearer ${cleanSecret}`
+                    : cleanSecret;
+              }
+            }
+            let probe = await safePinnedHttpRequest(connector.endpointUrl, {
               method: 'HEAD',
+              headers: probeHeaders,
               timeoutMs: 3_000,
               maxResponseBytes: 4096,
               ssrf: { allowLocalhostForDemo: false },
             });
+            if (probe.status === 405) {
+              probe = await safePinnedHttpRequest(connector.endpointUrl, {
+                method: 'GET',
+                headers: probeHeaders,
+                timeoutMs: 3_000,
+                maxResponseBytes: 4096,
+                ssrf: { allowLocalhostForDemo: false },
+              });
+            }
             ok = probe.status < 500;
             status = ok ? 'connected' : 'degraded';
             message = `HTTP endpoint reachable (status ${probe.status}) with Vault path ${connector.vaultSecretPath}.`;

@@ -210,7 +210,11 @@ export function useVoiceAnswer(language = 'en-US'): UseVoiceAnswerResult {
         const recognition = new SpeechCtor();
         recognition.continuous = true;
         recognition.interimResults = true;
-        recognition.lang = language || 'en-US';
+        const normalizedLang = language?.trim();
+        recognition.lang =
+          !normalizedLang || normalizedLang.toLowerCase() === 'auto'
+            ? (typeof navigator !== 'undefined' && navigator.language) || 'en-US'
+            : normalizedLang;
 
         recognition.onresult = (event: SpeechRecognitionEventLike) => {
           let finalAddition = '';

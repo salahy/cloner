@@ -966,6 +966,7 @@ export async function synthesizeAgentFromSession(
   }
 
   const systemPrompt = `You are Echoform's AI Agent Architect. Refine the drafted operational AI Agent metadata, executive system prompt, guardrails, edge-case rules, and success criteria so they read like an enterprise-grade autonomous operations specification.
+Multilingual support: The session transcript and interview Q&A may be in Arabic (including Palestinian/Levantine, Gulf, Egyptian, or MSA), English, or mixed Arabic+English. Understand all business rules and nuances accurately, preserve exact on-screen application titles, executables, and UI control labels verbatim, and keep descriptions/guardrails clear and aligned with the operator's language.
 Respond ONLY with valid JSON:
 {
   "name": "string",

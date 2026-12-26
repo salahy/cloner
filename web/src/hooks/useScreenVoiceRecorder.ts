@@ -389,6 +389,7 @@ export function useScreenVoiceRecorder(
   const activeAppContextRef = useRef<string>('Full Desktop (All Apps)');
 
   const audioCtxRef = useRef<AudioContext | null>(null);
+  const muxedAudioCtxRef = useRef<AudioContext | null>(null);
   const analyserRef = useRef<AnalyserNode | null>(null);
   const rafRef = useRef<number | null>(null);
   const audioLevelsRef = useRef<number[]>(IDLE_LEVELS);
@@ -545,7 +546,11 @@ export function useScreenVoiceRecorder(
         const recognition = new SpeechCtor();
         recognition.continuous = true;
         recognition.interimResults = true;
-        recognition.lang = language || 'en-US';
+        const normalizedLang = language?.trim();
+        recognition.lang =
+          !normalizedLang || normalizedLang.toLowerCase() === 'auto'
+            ? (typeof navigator !== 'undefined' && navigator.language) || 'en-US'
+            : normalizedLang;
 
         recognition.onresult = (event: SpeechRecognitionEventLike) => {
           if (stateRef.current !== 'recording') return;
@@ -1035,6 +1040,10 @@ export function useScreenVoiceRecorder(
       micStreamRef.current.getTracks().forEach((track) => track.stop());
       micStreamRef.current = null;
     }
+    if (muxedAudioCtxRef.current) {
+      muxedAudioCtxRef.current.close().catch(() => {});
+      muxedAudioCtxRef.current = null;
+    }
     if (hiddenVideoRef.current) {
       hiddenVideoRef.current.pause();
       hiddenVideoRef.current.srcObject = null;
@@ -1461,7 +1470,7 @@ export function useScreenVoiceRecorder(
         };
       }
 
-      // Start screen MediaRecorder
+      // Start screen MediaRecorder (mux microphone audio into the video so playback includes your voice)
       try {
         const videoMime = pickSupportedMime([
           'video/webm;codecs=vp9,opus',
@@ -1480,9 +1489,36 @@ export function useScreenVoiceRecorder(
             streamChunkBytes
           );
         }
+
+        let recordingStream: MediaStream = displayStream;
+        const displayAudioTracks = displayStream.getAudioTracks();
+        const micAudioTracks = micStream?.getAudioTracks() ?? [];
+        if (micAudioTracks.length > 0 && typeof MediaStream !== 'undefined') {
+          try {
+            if (displayAudioTracks.length > 0 && typeof AudioContext !== 'undefined') {
+              const mixCtx = new AudioContext();
+              const dest = mixCtx.createMediaStreamDestination();
+              mixCtx.createMediaStreamSource(new MediaStream(displayAudioTracks)).connect(dest);
+              mixCtx.createMediaStreamSource(new MediaStream(micAudioTracks)).connect(dest);
+              muxedAudioCtxRef.current = mixCtx;
+              recordingStream = new MediaStream([
+                ...displayStream.getVideoTracks(),
+                ...dest.stream.getAudioTracks(),
+              ]);
+            } else {
+              recordingStream = new MediaStream([
+                ...displayStream.getVideoTracks(),
+                ...micAudioTracks,
+              ]);
+            }
+          } catch {
+            recordingStream = displayStream;
+          }
+        }
+
         const sRecorder = videoMime
-          ? new MediaRecorder(displayStream, { mimeType: videoMime })
-          : new MediaRecorder(displayStream);
+          ? new MediaRecorder(recordingStream, { mimeType: videoMime })
+          : new MediaRecorder(recordingStream);
 
         sRecorder.ondataavailable = (ev: BlobEvent) => {
           if (!ev.data || ev.data.size === 0) return;

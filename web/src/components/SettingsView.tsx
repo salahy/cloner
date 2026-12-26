@@ -95,10 +95,14 @@ const PRIVACY_MODES: Array<{
 ];
 
 const SPEECH_LANGUAGES = [
-  { code: 'en-US', label: 'English (United States)' },
-  { code: 'en-GB', label: 'English (United Kingdom)' },
+  { code: 'auto', label: 'Auto-detect (Arabic + English / Multilingual)' },
+  { code: 'ar-PS', label: 'Arabic (Palestine / Levant)' },
+  { code: 'ar-JO', label: 'Arabic (Jordan / Levant)' },
+  { code: 'ar-EG', label: 'Arabic (Egypt)' },
   { code: 'ar-SA', label: 'Arabic (Saudi Arabia)' },
   { code: 'ar-AE', label: 'Arabic (UAE)' },
+  { code: 'en-US', label: 'English (United States)' },
+  { code: 'en-GB', label: 'English (United Kingdom)' },
   { code: 'fr-FR', label: 'French (France)' },
   { code: 'de-DE', label: 'German (Germany)' },
   { code: 'es-ES', label: 'Spanish (Spain)' },
@@ -584,6 +588,11 @@ export function SettingsView({
                     </option>
                   ))}
                 </select>
+                <span className="field-hint">
+                  Use <strong>Auto-detect</strong> for mixed Arabic + English, or an Arabic dialect
+                  to lock OpenAI Whisper to Arabic. Requires <strong>Standard Cloud</strong> privacy
+                  mode for cloud voice transcription.
+                </span>
               </label>
             </div>
           </div>

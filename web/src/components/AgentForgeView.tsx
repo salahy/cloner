@@ -62,6 +62,7 @@ import { AgentChatPanel } from './AgentChatPanel';
 import { AgentKnowledgeMemoryPanel } from './AgentKnowledgeMemoryPanel';
 import { AgentTriggersPanel } from './AgentTriggersPanel';
 import { ErrorBoundary } from './ErrorBoundary';
+import { StepApiConfigModal } from './StepApiConfigModal';
 import { formatArchetypeLabel } from '../utils/archetypeLabels';
 import { normalizeScreenshotSrc } from '../utils/screenshotSecurity';
 import '../styles/forge.css';
@@ -93,6 +94,8 @@ export interface AgentForgeViewProps {
   onAgentPromoted?: (agent: AgentSpec) => void;
   onSwitchToChecker?: () => void;
   onOpenLiveSystems?: () => void;
+  onOpenConnectors?: () => void;
+  onConnectorsChanged?: () => Promise<void> | void;
   onRunMutated?: () => Promise<void> | void;
   onBackToInterview?: () => void;
   onToast: (message: string, isError?: boolean) => void;
@@ -467,6 +470,8 @@ export function AgentForgeView({
   onAgentPromoted,
   onSwitchToChecker,
   onOpenLiveSystems,
+  onOpenConnectors,
+  onConnectorsChanged,
   onRunMutated,
   onBackToInterview,
   onToast,
@@ -475,6 +480,7 @@ export function AgentForgeView({
   const [selectedBlueprintStepId, setSelectedBlueprintStepId] = useState<
     string | undefined
   >(undefined);
+  const [configuringStepId, setConfiguringStepId] = useState<string | null>(null);
   const [promoting, setPromoting] = useState(false);
   const [promotionError, setPromotionError] = useState<string | null>(null);
 
@@ -652,6 +658,71 @@ export function AgentForgeView({
     } catch {
       onToast('Clipboard access failed.', true);
     }
+  }
+
+  const configuringStep = useMemo(
+    () =>
+      configuringStepId
+        ? sortedBlueprint.find((s) => s.id === configuringStepId) ?? null
+        : null,
+    [configuringStepId, sortedBlueprint]
+  );
+
+  async function handleSaveStepConfig(
+    updatedStep: AgentBlueprintStep,
+    boundConnector?: EnterpriseConnector
+  ) {
+    const nextBlueprint = agent.blueprint.map((s) =>
+      s.id === updatedStep.id ? updatedStep : s
+    );
+    const nextTools = [...agent.tools];
+    if (boundConnector) {
+      const existingIdx = nextTools.findIndex(
+        (t) =>
+          t.connectorId === boundConnector.id ||
+          (t.capability === updatedStep.capability && !t.connectorId)
+      );
+      const toolEntry = {
+        id: existingIdx >= 0 ? nextTools[existingIdx].id : `tool_${boundConnector.id}`,
+        name: boundConnector.name,
+        capability: updatedStep.capability,
+        description:
+          boundConnector.description ||
+          `Bound ${updatedStep.capability} API connector (${boundConnector.endpointUrl})`,
+        connectorId: boundConnector.id,
+        configSchema:
+          existingIdx >= 0
+            ? nextTools[existingIdx].configSchema
+            : {
+                endpointUrl: boundConnector.endpointUrl,
+                authType: boundConnector.authType,
+              },
+        status:
+          boundConnector.status === 'connected' || boundConnector.status === 'sandbox_live'
+            ? ('ready' as const)
+            : ('needs_config' as const),
+        requiresApproval:
+          updatedStep.requiresHumanApproval ||
+          boundConnector.riskTier === 'HIGH_RISK_APPROVAL',
+      };
+      if (existingIdx >= 0) {
+        nextTools[existingIdx] = toolEntry;
+      } else {
+        nextTools.push(toolEntry);
+      }
+    }
+
+    const updatedAgent = await api.updateAgent(agent.id, {
+      blueprint: nextBlueprint,
+      tools: nextTools,
+    });
+    onAgentUpdated(updatedAgent);
+    setConfiguringStepId(null);
+    onToast(
+      boundConnector
+        ? `Bound step "${updatedStep.title}" to API "${boundConnector.name}".`
+        : `Updated workflow step "${updatedStep.title}".`
+    );
   }
 
   async function handleQuickStatusToggle(nextStatus: AgentSpec['status']) {
@@ -1448,6 +1519,7 @@ export function AgentForgeView({
                       connectors={connectors}
                       selectedStepId={selectedBlueprintStepId}
                       onSelectStep={handleSelectGraphStep}
+                      onConfigureStep={(step) => setConfiguringStepId(step.id)}
                     />
                   </div>
 
@@ -1461,6 +1533,10 @@ export function AgentForgeView({
                         step.actionParams ?? {}
                       );
                       const isSelected = selectedBlueprintStepId === step.id;
+                      const isApiBound =
+                        (step.capability === 'http.request' ||
+                          step.capability === 'mcp.call') &&
+                        Boolean(step.connectorId);
 
                       return (
                         <article
@@ -1480,10 +1556,24 @@ export function AgentForgeView({
                               <h3 className="blueprint-step-title">
                                 {step.title}
                               </h3>
-                              <span className={`tag ${capMeta.tagClass}`}>
-                                <CapabilityIcon capability={step.capability} />
-                                {capMeta.label}
-                              </span>
+                              <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                                <span className={`tag ${capMeta.tagClass}`}>
+                                  <CapabilityIcon capability={step.capability} />
+                                  {capMeta.label}
+                                </span>
+                                <button
+                                  id={`btn-step-connect-api-${step.id}`}
+                                  type="button"
+                                  className={`bp-configure-btn ${isApiBound ? 'is-bound' : ''}`}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setConfiguringStepId(step.id);
+                                  }}
+                                >
+                                  <Plug size={11} />
+                                  {isApiBound ? 'Edit API' : 'Connect API / Edit'}
+                                </button>
+                              </div>
                             </div>
 
                             <p className="blueprint-step-desc">
@@ -1641,7 +1731,19 @@ export function AgentForgeView({
               <section className="panel">
                 <div className="panel-header">
                   <h2 className="panel-title">Connected Apps & Tools</h2>
-                  <span className="tag">{agent.tools.length}</span>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                    <span className="tag">{agent.tools.length}</span>
+                    {onOpenConnectors && (
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        onClick={onOpenConnectors}
+                      >
+                        <Plug size={12} />
+                        Manage APIs
+                      </button>
+                    )}
+                  </div>
                 </div>
                 <div className="panel-body">
                   <div className="spec-list">
@@ -2614,6 +2716,17 @@ export function AgentForgeView({
             </div>
           </div>
         </div>
+      )}
+      {configuringStep && (
+        <StepApiConfigModal
+          step={configuringStep}
+          connectors={connectors}
+          agentEnvironment={currentEnv}
+          onClose={() => setConfiguringStepId(null)}
+          onSave={handleSaveStepConfig}
+          onConnectorsChanged={onConnectorsChanged}
+          onToast={onToast}
+        />
       )}
     </div>
   );

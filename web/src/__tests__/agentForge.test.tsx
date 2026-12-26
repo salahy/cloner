@@ -261,4 +261,94 @@ describe('AgentForgeView live execution safeguards & artifact rendering', () => 
     expect(safePngImg.getAttribute('src')).toBe(safePng);
     expect(safeUploadImg.getAttribute('src')).toBe('/uploads/sess_1/screen-1.png');
   });
+
+  it('connects a REST API directly onto a workflow step from the Visual Blueprint modal', async () => {
+    const user = userEvent.setup();
+    vi.spyOn(api, 'listAgentRuns').mockResolvedValue([]);
+    const createConnSpy = vi.spyOn(api, 'createConnector').mockResolvedValue({
+      id: 'conn_graph_mail',
+      slug: 'microsoft-graph-mail',
+      name: 'Microsoft Graph Mail',
+      vendor: 'Custom REST API',
+      category: 'core_banking',
+      description: 'Graph API for moving emails',
+      capabilities: ['http.request'],
+      riskTier: 'REVERSIBLE_WRITE',
+      authType: 'vault_api_key',
+      endpointUrl: 'https://graph.microsoft.com/v1.0',
+      vaultSecretPath: 'secret/data/echoform/apis/microsoft-graph-mail',
+      allowedDomains: ['graph.microsoft.com'],
+      rateLimitPerHour: 1000,
+      enabled: true,
+      status: 'connected',
+      hasSecretConfigured: true,
+      config: { apiKeyHeader: 'X-API-Key' },
+      createdAt: '2026-12-26T00:00:00Z',
+      updatedAt: '2026-12-26T00:00:00Z',
+    });
+    const updateAgentSpy = vi.spyOn(api, 'updateAgent').mockImplementation(
+      async (_id, payload) => ({
+        ...SAMPLE_AGENT,
+        blueprint: payload.blueprint ?? SAMPLE_AGENT.blueprint,
+        tools: payload.tools ?? SAMPLE_AGENT.tools,
+      })
+    );
+    const onAgentUpdated = vi.fn();
+
+    render(
+      <AgentForgeView
+        agent={SAMPLE_AGENT}
+        connectors={[]}
+        activeOperator={ADMIN_OP}
+        isDemoMode={false}
+        initialTab="overview"
+        onAgentUpdated={onAgentUpdated}
+        onToast={vi.fn()}
+      />
+    );
+
+    // Open Connect API modal directly from the workflow node
+    await user.click(document.getElementById('btn-bp-connect-api-step_1')!);
+    expect(document.getElementById('step-api-config-modal')).toBeInTheDocument();
+
+    // Switch step mode to Direct REST API and quick-connect a new API
+    await user.click(document.getElementById('tab-step-mode-http')!);
+    await user.click(document.getElementById('btn-toggle-quick-api')!);
+    await user.type(
+      document.getElementById('input-quick-api-name')!,
+      'Microsoft Graph Mail'
+    );
+    await user.type(
+      document.getElementById('input-quick-api-url')!,
+      'https://graph.microsoft.com/v1.0'
+    );
+    await user.type(
+      document.getElementById('input-quick-api-secret')!,
+      'graph-secret-token'
+    );
+    await user.click(document.getElementById('btn-save-quick-api')!);
+
+    await waitFor(() => {
+      expect(createConnSpy).toHaveBeenCalledTimes(1);
+    });
+
+    // Set endpoint path and save step back into the workflow blueprint
+    await user.type(
+      document.getElementById('input-http-url')!,
+      '/me/messages/{{{{message_id}}/move'
+    );
+    await user.click(document.getElementById('btn-save-step-api-config')!);
+
+    await waitFor(() => {
+      expect(updateAgentSpy).toHaveBeenCalledTimes(1);
+      expect(onAgentUpdated).toHaveBeenCalledTimes(1);
+    });
+
+    const savedPayload = updateAgentSpy.mock.calls[0][1];
+    expect(savedPayload.blueprint?.[0].capability).toBe('http.request');
+    expect(savedPayload.blueprint?.[0].connectorId).toBe('conn_graph_mail');
+    expect(savedPayload.blueprint?.[0].actionParams?.path).toBe(
+      '/me/messages/{{message_id}}/move'
+    );
+  });
 });

@@ -1393,7 +1393,37 @@ async function executeStepCapability(
     }
 
     case 'http.request': {
-      const url = String(resolvedParams.url ?? '').trim();
+      const requestedConnId =
+        typeof resolvedParams.connectorId === 'string' && resolvedParams.connectorId.trim()
+          ? resolvedParams.connectorId.trim()
+          : step.connectorId;
+      let boundConnector: EnterpriseConnector | undefined;
+      if (requestedConnId) {
+        boundConnector =
+          (await db.getConnector(requestedConnId)) ??
+          (await db.listConnectors()).find(
+            (c) => c.id === requestedConnId || c.slug === requestedConnId
+          );
+      } else if (connector && connector.capabilities.includes('http.request')) {
+        boundConnector = connector;
+      }
+
+      const rawUrlParam = String(resolvedParams.url ?? '').trim();
+      const rawPathParam = String(resolvedParams.path ?? '').trim();
+      let url = rawUrlParam;
+      if (
+        boundConnector &&
+        boundConnector.endpointUrl &&
+        !url.startsWith('http://') &&
+        !url.startsWith('https://') &&
+        !url.startsWith('sandbox://')
+      ) {
+        const base = boundConnector.endpointUrl.trim().replace(/\/+$/, '');
+        const suffix = (rawPathParam || url).replace(/^\/+/, '');
+        url = suffix ? `${base}/${suffix}` : base;
+      } else if (!url && boundConnector?.endpointUrl) {
+        url = boundConnector.endpointUrl.trim();
+      }
       const method = String(resolvedParams.method ?? 'POST').toUpperCase();
 
       if (url.startsWith('sandbox://')) {
@@ -1404,7 +1434,14 @@ async function executeStepCapability(
               label: 'Simulated Sandbox HTTP Specification',
               type: 'json',
               content: JSON.stringify(
-                { simulated: true, mode, method, url, payload: resolvedParams.body },
+                {
+                  simulated: true,
+                  mode,
+                  method,
+                  url,
+                  connector: boundConnector?.name ?? null,
+                  payload: resolvedParams.body,
+                },
                 null,
                 2
               ),
@@ -1424,7 +1461,14 @@ async function executeStepCapability(
               label: 'Dry-Run HTTP Request Specification',
               type: 'json',
               content: JSON.stringify(
-                { simulated: true, mode, method, url: '', payload: resolvedParams.body },
+                {
+                  simulated: true,
+                  mode,
+                  method,
+                  url: '',
+                  connector: boundConnector?.name ?? null,
+                  payload: resolvedParams.body,
+                },
                 null,
                 2
               ),
@@ -1436,52 +1480,146 @@ async function executeStepCapability(
       // Always enforce SSRF Guard synchronously for both dry_run and live!
       const validatedUrl = assertSafeOutboundUrl(url, { allowLocalhostForDemo: false });
 
+      if (boundConnector && boundConnector.allowedDomains.length > 0) {
+        const hostLower = validatedUrl.hostname.toLowerCase();
+        const domainAllowed = boundConnector.allowedDomains.some((d) => {
+          const clean = d.trim().toLowerCase();
+          return clean.length > 0 && (hostLower === clean || hostLower.endsWith(`.${clean}`));
+        });
+        if (!domainAllowed) {
+          throw new Error(
+            `Connector "${boundConnector.name}" domain allowlist blocked outbound host "${validatedUrl.hostname}".`
+          );
+        }
+      }
+
+      const baseHeaders: Record<string, string> = {};
+      if (resolvedParams.headers && typeof resolvedParams.headers === 'object') {
+        for (const [hk, hv] of Object.entries(resolvedParams.headers as Record<string, unknown>)) {
+          if (typeof hv === 'string' && hk.trim()) {
+            baseHeaders[hk.trim()] = hv;
+          }
+        }
+      }
+      if (!Object.keys(baseHeaders).some((k) => k.toLowerCase() === 'content-type')) {
+        baseHeaders['Content-Type'] = 'application/json';
+      }
+
+      let authInjectedMode: string = 'none';
+      if (boundConnector) {
+        const decryptedSecret = await resolveConnectorSecret(
+          boundConnector,
+          await db.getConnectorDecryptedSecret(boundConnector.id)
+        );
+        if (decryptedSecret && decryptedSecret.trim().length > 0) {
+          const cleanSecret = decryptedSecret.trim();
+          const hasAuthHeader = Object.keys(baseHeaders).some(
+            (k) => k.toLowerCase() === 'authorization'
+          );
+          if (boundConnector.authType === 'vault_oauth2' || boundConnector.authType === 'mcp_bearer') {
+            if (!hasAuthHeader) {
+              baseHeaders.Authorization = cleanSecret.startsWith('Bearer ')
+                ? cleanSecret
+                : `Bearer ${cleanSecret}`;
+            }
+            authInjectedMode = 'bearer_token (redacted)';
+          } else if (boundConnector.authType === 'vault_api_key') {
+            const headerName = boundConnector.config?.apiKeyHeader?.trim() || 'X-API-Key';
+            const alreadySet = Object.keys(baseHeaders).some(
+              (k) => k.toLowerCase() === headerName.toLowerCase()
+            );
+            if (!alreadySet) {
+              baseHeaders[headerName] =
+                headerName.toLowerCase() === 'authorization' &&
+                !/^(Bearer|Basic)\s+/i.test(cleanSecret)
+                  ? `Bearer ${cleanSecret}`
+                  : cleanSecret;
+            }
+            authInjectedMode = `${headerName} (redacted)`;
+          } else if (boundConnector.authType === 'smtp_basic') {
+            if (!hasAuthHeader) {
+              const encoded = cleanSecret.includes(':')
+                ? Buffer.from(cleanSecret, 'utf8').toString('base64')
+                : cleanSecret;
+              baseHeaders.Authorization = `Basic ${encoded}`;
+            }
+            authInjectedMode = 'basic_auth (redacted)';
+          }
+        }
+      }
+
       if (mode === 'live') {
         const safeUrl = await assertSafeOutboundUrlAsync(validatedUrl.toString(), {
           allowLocalhostForDemo: false,
         });
+        const bodyPayload =
+          method === 'GET' || method === 'HEAD'
+            ? undefined
+            : typeof resolvedParams.body === 'string'
+              ? resolvedParams.body
+              : JSON.stringify(resolvedParams.body ?? {});
+
         const res = await fetch(safeUrl.toString(), {
           method,
           redirect: 'error',
-          headers: (resolvedParams.headers as Record<string, string>) ?? {
-            'Content-Type': 'application/json',
-          },
-          body:
-            method === 'GET' || method === 'HEAD'
-              ? undefined
-              : JSON.stringify(resolvedParams.body ?? {}),
+          headers: baseHeaders,
+          body: bodyPayload,
           signal: AbortSignal.timeout(10_000),
         });
         const responseText = await res.text().catch(() => '');
         if (!res.ok) {
           throw new Error(
-            `Live HTTP ${method} ${url} failed with HTTP ${res.status} ${res.statusText}: ${responseText.slice(
+            `Live HTTP ${method} ${safeUrl.toString()} failed with HTTP ${res.status} ${res.statusText}: ${responseText.slice(
               0,
               300
             )}`
           );
         }
+
+        const patch: Record<string, unknown> = {
+          http_status: res.status,
+          http_response_preview: responseText.slice(0, 500),
+        };
+        try {
+          const parsedJson = JSON.parse(responseText) as unknown;
+          if (parsedJson && typeof parsedJson === 'object' && !Array.isArray(parsedJson)) {
+            let exported = 0;
+            for (const [jk, jv] of Object.entries(parsedJson as Record<string, unknown>)) {
+              if (exported >= 20) break;
+              if (
+                (typeof jv === 'string' || typeof jv === 'number' || typeof jv === 'boolean') &&
+                /^[A-Za-z0-9_]{1,48}$/.test(jk)
+              ) {
+                patch[`api_${jk}`] = jv;
+                exported += 1;
+              }
+            }
+          }
+        } catch {
+          // Non-JSON response body is fine
+        }
+
         return {
-          outputSummary: `Live HTTP ${method} ${url} succeeded with status ${res.status}.`,
+          outputSummary: `Live HTTP ${method} ${safeUrl.toString()}${
+            boundConnector ? ` via ${boundConnector.name}` : ''
+          } succeeded with status ${res.status}.`,
           artifacts: [
             {
-              label: `HTTP ${res.status} Response`,
+              label: `HTTP ${res.status} Response${boundConnector ? ` — ${boundConnector.name}` : ''}`,
               type: 'http_response',
-              content: `HTTP ${res.status} ${res.statusText}\nURL: ${url}\n\n${responseText.slice(
-                0,
-                2000
-              )}`,
+              content: `HTTP ${res.status} ${res.statusText}\nURL: ${safeUrl.toString()}\nConnector: ${
+                boundConnector?.name ?? 'Direct HTTP'
+              }\nAuth: ${authInjectedMode}\n\n${responseText.slice(0, 2000)}`,
             },
           ],
-          contextPatch: {
-            http_status: res.status,
-            http_response_preview: responseText.slice(0, 500),
-          },
+          contextPatch: patch,
         };
       }
 
       return {
-        outputSummary: `[DRY-RUN / SIMULATED] Verified SSRF-safe HTTP ${method} target ${validatedUrl.toString()} (no outbound request sent).`,
+        outputSummary: `[DRY-RUN / SIMULATED] Verified SSRF-safe HTTP ${method} target ${validatedUrl.toString()}${
+          boundConnector ? ` via ${boundConnector.name} (${authInjectedMode})` : ''
+        } (no outbound request sent).`,
         artifacts: [
           {
             label: 'Dry-Run HTTP Request Specification',
@@ -1492,6 +1630,8 @@ async function executeStepCapability(
                 mode,
                 method,
                 url: validatedUrl.toString(),
+                connector: boundConnector?.name ?? null,
+                auth: authInjectedMode,
                 payload: resolvedParams.body,
               },
               null,

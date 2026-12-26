@@ -1278,24 +1278,37 @@ export function createSessionsRouter(db: ClonerDatabase): Router {
 
       let activeSession = session;
       if (activeSession.transcript.length === 0) {
-        const voiceAsset = activeSession.media.find((m) => m.kind === 'voice_audio');
+        const voiceAsset =
+          activeSession.media.find((m) => m.kind === 'voice_audio') ??
+          activeSession.media.find((m) => m.kind === 'combined_recording') ??
+          activeSession.media.find((m) => m.kind === 'screen_video');
         if (voiceAsset) {
           try {
             const transcribed = await transcribeAudioWithProvider({
               uploadsDir: db.uploadsDir,
               filename: voiceAsset.filename,
               mimeType: voiceAsset.mimeType,
+              language: settings.speechLanguage,
               settings,
             });
             if (transcribed && transcribed.text.trim().length > 0) {
-              await db.addTranscriptSegments(sessionId, [
-                {
-                  startMs: 0,
-                  endMs: Math.max(3000, activeSession.durationMs || 8000),
-                  text: transcribed.text.trim(),
-                  source: transcribed.source,
-                },
-              ]);
+              const segmentsToAdd =
+                transcribed.segments && transcribed.segments.length > 0
+                  ? transcribed.segments.map((seg) => ({
+                      startMs: seg.startMs,
+                      endMs: Math.max(seg.startMs + 500, seg.endMs),
+                      text: seg.text,
+                      source: transcribed.source,
+                    }))
+                  : [
+                      {
+                        startMs: 0,
+                        endMs: Math.max(3000, activeSession.durationMs || 8000),
+                        text: transcribed.text.trim(),
+                        source: transcribed.source,
+                      },
+                    ];
+              await db.addTranscriptSegments(sessionId, segmentsToAdd);
               activeSession = (await db.getSession(sessionId)) ?? activeSession;
             }
           } catch {
