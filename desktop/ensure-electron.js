@@ -61,11 +61,38 @@ function ensureRootDependencies() {
   const requiredDeps = [
     path.join(REPO_ROOT, 'node_modules', 'typescript', 'package.json'),
     path.join(REPO_ROOT, 'node_modules', 'express', 'package.json'),
+    path.join(REPO_ROOT, 'node_modules', 'pg', 'package.json'),
+    path.join(REPO_ROOT, 'node_modules', '@types', 'pg', 'package.json'),
+    path.join(REPO_ROOT, 'node_modules', 'vite', 'package.json'),
   ];
   const missing = requiredDeps.filter((p) => !fs.existsSync(p));
-  if (missing.length > 0) {
+
+  let installReason = missing.length > 0 ? 'missing root workspace dependencies' : null;
+  if (!installReason) {
+    const installedLock = path.join(REPO_ROOT, 'node_modules', '.package-lock.json');
+    if (!fs.existsSync(installedLock)) {
+      installReason = 'node_modules lock stamp missing';
+    } else {
+      const installedMtime = fs.statSync(installedLock).mtimeMs;
+      const manifestTargets = [
+        path.join(REPO_ROOT, 'package.json'),
+        path.join(REPO_ROOT, 'package-lock.json'),
+        path.join(REPO_ROOT, 'shared', 'package.json'),
+        path.join(REPO_ROOT, 'server', 'package.json'),
+        path.join(REPO_ROOT, 'web', 'package.json'),
+      ];
+      const newestManifestMtime = Math.max(
+        ...manifestTargets.map((p) => getLatestMtimeMs(p))
+      );
+      if (newestManifestMtime > installedMtime) {
+        installReason = 'package manifests updated since last npm install';
+      }
+    }
+  }
+
+  if (installReason) {
     console.log(
-      '[Echoform Desktop] First-time setup: installing root workspace dependencies...'
+      `[Echoform Desktop] Syncing root workspace dependencies (${installReason})...`
     );
     runNpm(['install'], REPO_ROOT);
   }
