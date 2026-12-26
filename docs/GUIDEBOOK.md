@@ -216,9 +216,9 @@ Every capture handoff, agent build, policy edit, approval decision, failed login
 ```powershell
 cd C:\Users\salah\cloner
 git pull origin main
-npm install && npm run build
-npm --prefix desktop install
+npm install
 
+# Auto-builds workspaces and installs/bootstraps Electron via desktop/ensure-electron.js on first run!
 # 1. Verify full-screen transparent second AI cursor overlay (mouse stays free!)
 npm run desktop:twin-demo
 
@@ -227,13 +227,17 @@ npm run desktop:capture
 
 # 3. Forge agent in Workforce, preview in Run & Test Console (Act vs Guide/Point), then run live UIA worker:
 npm run desktop:workforce:live
+
+# 4. Optional: start control plane in strict 100% (9/9 PASS) enforced cookie-auth mode:
+npm run start:enforced
 ```
 
 ### Final Verification Baseline
 - `npm run typecheck` (`shared`, `server`, `web`): **0 errors**
 - `oxlint` (`web/src`, `server/src`, `shared/src` — 61 files): **0 warnings, 0 errors**
-- `node --check desktop/{main,preload,overlayPreload}.js`: **exit 0**
+- `node --check desktop/{main,preload,overlayPreload,ensure-electron}.js`: **exit 0**
 - `npm run build` (Vite v8.4.6): **0 >500 kB chunk warnings** (6 lazy-loaded Workforce chunks)
-- `npm test` (Vitest v5.1.2): **2/2 files, 24/24 integration tests passed**
+- `npm test` (Vitest v5.1.2): **2/2 files, 26/26 integration tests passed** (includes custom Windows `.exe` live UIA spec & `100%` `9/9 PASS` enforced readiness verification)
 - `npm audit && npm audit --omit=dev`: **0 vulnerabilities**
-- External items only for bank cluster go-live: populate real `.env` secrets (`ECHOFORM_AUTH_MODE=enforced`, `ECHOFORM_MASTER_KEY`, OIDC IdP, Vault, SMTP, VPC LLM keys), sign Electron installers, and swap SQLite for `server/db/postgres-schema.sql` (+ Temporal.io for multi-node HA).
+- Readiness Scorecard: **`97%` (`8/9 PASS, 1 WARN`)** in local `demo_hybrid` convenience mode → **`100%` (`9/9 PASS`)** when `ECHOFORM_AUTH_MODE=enforced` (`npm run start:enforced`) and `ECHOFORM_MASTER_KEY` are set.
+- External items only for bank cluster go-live: populate real `.env` secrets (OIDC IdP, Vault, SMTP, VPC LLM keys), sign Electron installers, and swap SQLite for `server/db/postgres-schema.sql` (+ Temporal.io for multi-node HA).

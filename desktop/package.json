@@ -5,6 +5,7 @@
   "description": "Echoform Desktop — Native dual-app Electron wrapper for Echoform Capture (workstation recorder with Privacy Guard, active-window tracking & Mini-HUD) and Echoform Workforce (enterprise operations console).",
   "main": "main.js",
   "scripts": {
+    "ensure": "node ensure-electron.js",
     "start": "electron .",
     "capture": "electron . --app=capture",
     "workforce": "electron . --app=workforce",
@@ -35,6 +36,7 @@
       "preload.js",
       "overlay.html",
       "overlayPreload.js",
+      "ensure-electron.js",
       "package.json"
     ],
     "extraResources": [

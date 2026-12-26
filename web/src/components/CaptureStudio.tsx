@@ -926,14 +926,15 @@ export function CaptureStudio({
       }
 
       // Upload local keyframes (cap at 12 representative frames for snappy UX)
-      if (localFramesToUpload.length > 0) {
-        const framesSlice = localFramesToUpload.slice(0, 12);
+      const framesSlice = localFramesToUpload.slice(0, 12);
+      const uploadedKeyframeUrls = new Map<string, string>();
+      if (framesSlice.length > 0) {
         setAnalyzeStatusText(
           `Uploading ${framesSlice.length} visual keyframes...`
         );
         for (let i = 0; i < framesSlice.length; i += 1) {
           const kf = framesSlice[i];
-          await api.uploadMedia(
+          const uploadedAsset = await api.uploadMedia(
             targetSession.id,
             kf.blob,
             `keyframe-${i + 1}.jpg`,
@@ -943,10 +944,13 @@ export function CaptureStudio({
               label: kf.label,
             }
           );
+          if (uploadedAsset?.url) {
+            uploadedKeyframeUrls.set(kf.id, uploadedAsset.url);
+          }
         }
       }
 
-      // Persist step markers
+      // Persist explicit step markers
       for (const mk of pendingMarkers) {
         await api.addStepMarker(targetSession.id, {
           timestampMs: mk.timestampMs,
@@ -957,6 +961,37 @@ export function CaptureStudio({
           processName: mk.processName,
           uiControl: mk.uiControl,
           hotkey: mk.hotkey,
+        });
+      }
+
+      // Auto-persist distinct OS window/control transitions captured passively during recording
+      let lastAutoSignature = '';
+      for (const kf of framesSlice) {
+        const hasOsTelemetry = Boolean(
+          kf.processName || kf.windowTitle || kf.uiControl
+        );
+        if (!hasOsTelemetry) continue;
+        if (/echoform\s+(?:capture|workforce)/i.test(kf.windowTitle || '')) {
+          continue;
+        }
+        const nearManualMarker = pendingMarkers.some(
+          (mk) => Math.abs(mk.timestampMs - kf.timestampMs) <= 1500
+        );
+        if (nearManualMarker) continue;
+
+        const sig = `${kf.processName || ''}|${kf.windowTitle || ''}|${kf.uiControl || ''}`;
+        if (sig === lastAutoSignature) continue;
+        lastAutoSignature = sig;
+
+        await api.addStepMarker(targetSession.id, {
+          timestampMs: kf.timestampMs,
+          label: kf.label,
+          appContext: kf.appContext,
+          windowTitle: kf.windowTitle,
+          processName: kf.processName,
+          uiControl: kf.uiControl,
+          hotkey: kf.hotkey,
+          keyframeUrl: uploadedKeyframeUrls.get(kf.id),
         });
       }
 

@@ -44,7 +44,9 @@
 ```bash
 npm install
 npm run build
-npm start
+npm start            # local demo_hybrid mode (97% scorecard; 1-click Demo Role Switcher enabled)
+# OR lock strict 100% (9/9 PASS) cookie auth right away:
+npm run start:enforced
 ```
 - **App 1 (Echoform Capture)**: `http://localhost:4100/capture`
 - **App 2 (Echoform Workforce & Admin Portal)**: `http://localhost:4100/workforce`
@@ -59,11 +61,8 @@ npm start
 ```powershell
 git pull origin main
 npm install
-npm run build
-cd desktop
-npm install
-cd ..
 
+# First run automatically builds workspaces (if needed) and installs/bootstraps Electron via desktop/ensure-electron.js!
 # 1. Launch Echoform Capture (records real screen, Excel/.exe UIA focus, hotkeys Ctrl+Shift+R / Ctrl+Shift+M)
 npm run desktop:capture
 
@@ -78,7 +77,7 @@ npm run desktop:twin-demo
 #    EMERGENCY KILL-SWITCH ANYTIME: Press Ctrl+Shift+X
 npm run desktop:workforce:live
 ```
-> **Note**: Only jobs dispatched in **Live Execution** mode with `# ECHOFORM_RPA_SPEC: {"executionMode":"live", ...}` trigger OS overlay/UIA actions. Sensitive blocklisted apps (`1Password`, `KeePass`, `Bitwarden`, `CyberArk`, `Keychain Access`) always abort OS input automatically. For live word-by-word voice transcription without an API key, record in Chrome/Edge at `http://localhost:4100/capture`; in Electron Desktop, set `GEMINI_API_KEY` or `OPENAI_API_KEY` (with `redacted_cloud` or `standard_cloud`) for automatic server-side transcription.
+> **Note**: Only jobs dispatched in **Live Execution** mode with `# ECHOFORM_RPA_SPEC: {"executionMode":"live", ...}` trigger OS overlay/UIA actions. Typing is strictly gated by `shouldType: true` so click/navigate/read steps never type stray text into buttons. All safe Windows hotkeys (`Alt+S`, `F2`, `F5`, `Ctrl+Shift+S`, etc.) are supported while destructive OS shortcuts are blocked. Sensitive blocklisted apps (`1Password`, `KeePass`, `Bitwarden`, `CyberArk`, `Keychain Access`) always abort OS input automatically. For live word-by-word voice transcription without an API key, record in Chrome/Edge at `http://localhost:4100/capture`; in Electron Desktop, set `GEMINI_API_KEY` or `OPENAI_API_KEY` (with `redacted_cloud` or `standard_cloud`) for automatic server-side transcription.
 
 ### Option C: Production Docker Deployment
 ```bash

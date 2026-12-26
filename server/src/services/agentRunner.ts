@@ -261,13 +261,27 @@ function buildDesktopAutomationScript(
   const appName = String(params.appName ?? 'CoreBank Desktop');
   const target = String(params.targetElement ?? 'Nostro Settlement Ledger');
   const lookup = wire?.wireRef ?? String(params.lookupValue ?? '');
+  const actionStr = String(params.action ?? step.title);
+  const shouldType =
+    typeof params.shouldType === 'boolean'
+      ? params.shouldType
+      : actionStr === 'type' ||
+        actionStr === 'copy_paste' ||
+        (typeof params.inputValue === 'string' && params.inputValue.trim().length > 0);
+  const inputValue = shouldType
+    ? typeof params.inputValue === 'string' && params.inputValue.trim()
+      ? params.inputValue.trim()
+      : lookup || undefined
+    : undefined;
   const rpaSpec = {
     executionMode,
     appName,
     processName: typeof params.processName === 'string' ? params.processName : undefined,
     windowTitle: typeof params.windowTitle === 'string' ? params.windowTitle : undefined,
     targetElement: target,
-    action: String(params.action ?? step.title),
+    action: actionStr,
+    shouldType,
+    inputValue,
     hotkey:
       typeof (params.keyboardShortcut ?? params.hotkey) === 'string'
         ? String(params.keyboardShortcut ?? params.hotkey)

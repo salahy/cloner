@@ -14,13 +14,15 @@
     "dev:web": "npm --workspace=web run dev",
     "build": "npm --workspace=shared run build && npm --workspace=server run build && npm --workspace=web run build",
     "start": "npm --workspace=server run start",
+    "start:enforced": "node -e \"process.env.ECHOFORM_AUTH_MODE='enforced'; import('./server/dist/index.js');\"",
     "test": "npm --workspace=server run test",
     "typecheck": "npm --workspace=shared run typecheck && npm --workspace=server run typecheck && npm --workspace=web run typecheck",
-    "desktop": "cd desktop && npm start",
-    "desktop:capture": "cd desktop && npm run capture",
-    "desktop:workforce": "cd desktop && npm run workforce",
-    "desktop:workforce:live": "cd desktop && npm run workforce:live",
-    "desktop:twin-demo": "cd desktop && npm run twin-demo"
+    "desktop:install": "npm --prefix desktop install",
+    "desktop": "node desktop/ensure-electron.js && npm --prefix desktop start",
+    "desktop:capture": "node desktop/ensure-electron.js && npm --prefix desktop run capture",
+    "desktop:workforce": "node desktop/ensure-electron.js && npm --prefix desktop run workforce",
+    "desktop:workforce:live": "node desktop/ensure-electron.js && npm --prefix desktop run workforce:live",
+    "desktop:twin-demo": "node desktop/ensure-electron.js && npm --prefix desktop run twin-demo"
   },
   "devDependencies": {
     "concurrently": "^9.1.2",

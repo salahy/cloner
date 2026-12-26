@@ -818,6 +818,11 @@ export function useScreenVoiceRecorder(): UseScreenVoiceRecorderResult {
 
         if (stateRef.current !== 'recording') return;
 
+        // Ignore Echoform's own shell window so switching back to pause/stop never pollutes captured app context
+        if (/echoform\s+(?:capture|workforce)/i.test(info.windowTitle || '')) {
+          return;
+        }
+
         const winKey = `${info.appName}|||${info.windowTitle}`;
         if (winKey && winKey !== lastWindowKeyRef.current) {
           const hadPrevious = Boolean(lastWindowKeyRef.current);

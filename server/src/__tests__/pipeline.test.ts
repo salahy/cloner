@@ -10,7 +10,12 @@ import { createApp } from '../app.js';
 import { ClonerDatabase } from '../db/database.js';
 import { decryptSecret, signWebhookPayload } from '../services/cryptoService.js';
 import { assertSafeOutboundUrlAsync } from '../services/securityMiddleware.js';
-import { matchesCronExpression, tickScheduler } from '../services/triggerEngine.js';
+import {
+  matchesCronExpression,
+  startScheduler,
+  stopScheduler,
+  tickScheduler,
+} from '../services/triggerEngine.js';
 import type {
   AgentArchetypeTemplate,
   AgentChatMessage,
@@ -1972,6 +1977,194 @@ describe('Echoform Full Enterprise & Multi-Platform Pipeline Integration Tests',
     expect(readyRes.status).toBe(200);
     expect(readyRes.data.ok).toBe(true);
     expect(readyRes.data.status).toBe('ready');
+  });
+
+  it('synthesizes a custom Windows .exe recording end-to-end into live UIA worker jobs without unintended typing and reaches 100% readiness in enforced mode', async () => {
+    // 1. Create a fresh custom desktop session simulating tomorrow's real Windows app test
+    const created = await api<RecordingSession>('/api/sessions', {
+      method: 'POST',
+      headers: MAKER_HEADERS,
+      body: JSON.stringify({
+        title: 'Branch Loan Ledger Posting',
+        description: 'Open MyBankLedger.exe, search account ACC-9921, and click Post Batch with Alt+S.',
+        platform: 'desktop',
+      }),
+    });
+    expect(created.status).toBe(201);
+    const sessionId = created.data.id;
+
+    // 2. Add real Windows-style step markers (1 typing step + 1 button click/hotkey step)
+    const m1 = await api(`/api/sessions/${sessionId}/markers`, {
+      method: 'POST',
+      headers: MAKER_HEADERS,
+      body: JSON.stringify({
+        timestampMs: 2500,
+        appContext: 'MyBankLedger.exe',
+        processName: 'MyBankLedger.exe',
+        windowTitle: 'Branch Loan Ledger v4.2',
+        uiControl: 'txtAccountSearch',
+        label: 'Type account ACC-9921 into search box',
+      }),
+    });
+    expect(m1.status).toBe(201);
+
+    const m2 = await api(`/api/sessions/${sessionId}/markers`, {
+      method: 'POST',
+      headers: MAKER_HEADERS,
+      body: JSON.stringify({
+        timestampMs: 6500,
+        appContext: 'MyBankLedger.exe',
+        processName: 'MyBankLedger.exe',
+        windowTitle: 'Branch Loan Ledger v4.2',
+        uiControl: 'btnPostBatch',
+        hotkey: 'Alt+S',
+        label: 'Click Post Batch button',
+      }),
+    });
+    expect(m2.status).toBe(201);
+
+    // 3. Analyze -> confirm custom .exe discovery
+    const analyzed = await api<{ session: RecordingSession; analysis: WorkflowAnalysis }>(
+      `/api/sessions/${sessionId}/analyze`,
+      { method: 'POST', headers: MAKER_HEADERS }
+    );
+    expect(analyzed.status).toBe(200);
+    const customApp = analyzed.data.analysis.detectedApps.find(
+      (a) => a.name.toLowerCase().includes('mybankledger') || a.executableHint === 'MyBankLedger.exe'
+    );
+    expect(customApp).toBeDefined();
+    expect(customApp?.isCustomApp).toBe(true);
+
+    // 4. Generate interview, answer all required questions, sign handoff, synthesize agent
+    const genQ = await api<{ questions: ClarificationQuestion[] }>(
+      `/api/sessions/${sessionId}/interview/generate`,
+      { method: 'POST', headers: MAKER_HEADERS, body: JSON.stringify({}) }
+    );
+    expect(genQ.status).toBe(200);
+    for (const q of genQ.data.questions) {
+      const answer =
+        q.category === 'identity'
+          ? 'Branch Loan Ledger Operator'
+          : q.suggestedOptions[0] ?? 'Execute directly against MyBankLedger.exe with audit logging.';
+      const ans = await api(`/api/sessions/${sessionId}/interview/${q.id}/answer`, {
+        method: 'POST',
+        headers: MAKER_HEADERS,
+        body: JSON.stringify({ answer }),
+      });
+      expect(ans.status).toBe(200);
+    }
+
+    const handoff = await api<RecordingSession>(`/api/sessions/${sessionId}/handoff`, {
+      method: 'POST',
+      headers: MAKER_HEADERS,
+      body: JSON.stringify({ redactionApplied: true, notes: 'Custom Windows .exe live test' }),
+    });
+    expect(handoff.status).toBe(200);
+
+    const synth = await api<{ agent: AgentSpec }>(`/api/agents/synthesize/${sessionId}`, {
+      method: 'POST',
+      headers: MAKER_HEADERS,
+      body: JSON.stringify({ customName: 'Branch Loan Ledger Operator' }),
+    });
+    expect(synth.status).toBe(201);
+    const agent = synth.data.agent;
+
+    // 5. Run live (approve as independent Checker if Four-Eyes pauses any step)
+    const runInputs: Record<string, unknown> = {};
+    for (const inp of agent.inputs) {
+      runInputs[inp.name] = inp.exampleValue ?? 'TEST-VALUE';
+    }
+    const runStart = await api<AgentRun>(`/api/agents/${agent.id}/runs`, {
+      method: 'POST',
+      headers: MAKER_HEADERS,
+      body: JSON.stringify({ mode: 'live', inputs: runInputs }),
+    });
+    expect(runStart.status).toBe(201);
+
+    let activeRun = runStart.data;
+    let guard = 0;
+    while (activeRun.status === 'awaiting_approval' && guard < 10) {
+      const approved = await api<AgentRun>(`/api/agents/${agent.id}/runs/${activeRun.id}/approve`, {
+        method: 'POST',
+        headers: CHECKER_HEADERS,
+        body: JSON.stringify({ approved: true, note: 'Approved live custom Windows desktop execution.' }),
+      });
+      expect(approved.status).toBe(200);
+      activeRun = approved.data;
+      guard += 1;
+    }
+    expect(activeRun.status).toBe('completed');
+
+    // 6. Inspect queued DesktopWorkerJobs & parse ECHOFORM_RPA_SPEC
+    const jobsRes = await api<DesktopWorkerJob[]>('/api/worker/jobs', {
+      headers: MAKER_HEADERS,
+    });
+    expect(jobsRes.status).toBe(200);
+    const runJobs = jobsRes.data.filter((j) => j.runId === activeRun.id);
+    expect(runJobs.length).toBeGreaterThanOrEqual(2);
+
+    const parsedSpecs = runJobs.map((job) => {
+      const match = job.actionScript.match(/^#\s*ECHOFORM_RPA_SPEC:\s*(\{.*\})\s*$/m);
+      expect(match?.[1]).toBeTruthy();
+      return JSON.parse(match![1]) as {
+        executionMode: string;
+        processName?: string;
+        windowTitle?: string;
+        targetElement?: string;
+        hotkey?: string;
+        shouldType?: boolean;
+        inputValue?: string;
+      };
+    });
+
+    for (const spec of parsedSpecs) {
+      expect(spec.executionMode).toBe('live');
+      expect(spec.processName).toBe('MyBankLedger.exe');
+      expect(spec.windowTitle).toBe('Branch Loan Ledger v4.2');
+    }
+
+    const typeSpec = parsedSpecs.find((s) => s.targetElement === 'txtAccountSearch');
+    expect(typeSpec).toBeDefined();
+    expect(typeSpec?.shouldType).toBe(true);
+
+    const clickSpec = parsedSpecs.find((s) => s.targetElement === 'btnPostBatch');
+    expect(clickSpec).toBeDefined();
+    expect(clickSpec?.hotkey).toBe('Alt+S');
+    expect(clickSpec?.shouldType).toBe(false);
+    expect(clickSpec?.inputValue).toBeUndefined();
+
+    // 7. Verify Production Readiness Scorecard reaches 100% (9/9 PASS) in enforced mode with scheduler active
+    const prevAuthMode = process.env.ECHOFORM_AUTH_MODE;
+    const prevMasterKey = process.env.ECHOFORM_MASTER_KEY;
+    process.env.ECHOFORM_AUTH_MODE = 'enforced';
+    process.env.ECHOFORM_MASTER_KEY = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+    startScheduler(db, 60_000);
+    try {
+      const loginRes = await fetch(`${baseUrl}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: 'nadia.khoury@meridianbank.internal',
+          password: 'EchoformDemo2026!',
+        }),
+      });
+      expect(loginRes.status).toBe(200);
+      const adminCookie = (loginRes.headers.get('set-cookie') ?? '').split(';')[0];
+
+      const readinessRes = await api<ProductionReadinessReport>('/api/admin/readiness', {
+        headers: { Cookie: adminCookie },
+      });
+      expect(readinessRes.status).toBe(200);
+      expect(readinessRes.data.authMode).toBe('enforced');
+      expect(readinessRes.data.scorePercent).toBe(100);
+      expect(readinessRes.data.checks.every((c) => c.status === 'pass')).toBe(true);
+    } finally {
+      stopScheduler();
+      if (prevAuthMode === undefined) delete process.env.ECHOFORM_AUTH_MODE;
+      else process.env.ECHOFORM_AUTH_MODE = prevAuthMode;
+      if (prevMasterKey === undefined) delete process.env.ECHOFORM_MASTER_KEY;
+      else process.env.ECHOFORM_MASTER_KEY = prevMasterKey;
+    }
   });
 });
 

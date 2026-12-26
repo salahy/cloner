@@ -337,13 +337,22 @@ async function ensureBackendServer() {
   }
 
   const repoRoot = path.resolve(__dirname, '..');
-  serverProcess = spawn(process.execPath, [serverEntry], {
+  const useSystemNode = !app.isPackaged;
+  const nodeCommand = useSystemNode
+    ? process.platform === 'win32'
+      ? 'node.exe'
+      : 'node'
+    : process.execPath;
+  const spawnEnv = {
+    ...process.env,
+    PORT: String(SERVER_PORT),
+  };
+  if (!useSystemNode) {
+    spawnEnv.ELECTRON_RUN_AS_NODE = '1';
+  }
+  serverProcess = spawn(nodeCommand, [serverEntry], {
     cwd: repoRoot,
-    env: {
-      ...process.env,
-      ELECTRON_RUN_AS_NODE: '1',
-      PORT: String(SERVER_PORT),
-    },
+    env: spawnEnv,
     stdio: 'inherit',
   });
 
@@ -444,7 +453,19 @@ function registerDisplayAndMediaPermissions() {
   }
 }
 
-function httpJsonRequest(urlString, method = 'GET', bodyObj = null, timeoutMs = 4000) {
+async function httpJsonRequest(urlString, method = 'GET', bodyObj = null, timeoutMs = 4000) {
+  let cookieHeader = '';
+  if (app.isReady() && session?.defaultSession?.cookies) {
+    try {
+      const cookies = await session.defaultSession.cookies.get({ url: urlString });
+      if (Array.isArray(cookies) && cookies.length > 0) {
+        cookieHeader = cookies.map((c) => `${c.name}=${c.value}`).join('; ');
+      }
+    } catch {
+      cookieHeader = '';
+    }
+  }
+
   return new Promise((resolve, reject) => {
     let parsedUrl;
     try {
@@ -455,18 +476,22 @@ function httpJsonRequest(urlString, method = 'GET', bodyObj = null, timeoutMs = 
     }
 
     const payload = bodyObj !== null ? JSON.stringify(bodyObj) : null;
+    const headers = {};
+    if (payload) {
+      headers['Content-Type'] = 'application/json';
+      headers['Content-Length'] = Buffer.byteLength(payload);
+    }
+    if (cookieHeader) {
+      headers.Cookie = cookieHeader;
+    }
+
     const req = http.request(
       {
         hostname: parsedUrl.hostname,
         port: parsedUrl.port || 80,
         path: `${parsedUrl.pathname}${parsedUrl.search}`,
         method,
-        headers: payload
-          ? {
-              'Content-Type': 'application/json',
-              'Content-Length': Buffer.byteLength(payload),
-            }
-          : undefined,
+        headers: Object.keys(headers).length > 0 ? headers : undefined,
       },
       (res) => {
         let raw = '';
@@ -497,6 +522,77 @@ function httpJsonRequest(urlString, method = 'GET', bodyObj = null, timeoutMs = 
     }
     req.end();
   });
+}
+
+function translateHotkeyToSendKeys(rawHotkey) {
+  if (!rawHotkey || typeof rawHotkey !== 'string') return '';
+  const namedKeyMap = {
+    enter: '{ENTER}',
+    return: '{ENTER}',
+    tab: '{TAB}',
+    esc: '{ESC}',
+    escape: '{ESC}',
+    space: ' ',
+    backspace: '{BS}',
+    bksp: '{BS}',
+    del: '{DEL}',
+    delete: '{DEL}',
+    home: '{HOME}',
+    end: '{END}',
+    pgup: '{PGUP}',
+    pageup: '{PGUP}',
+    pgdn: '{PGDN}',
+    pagedown: '{PGDN}',
+    up: '{UP}',
+    down: '{DOWN}',
+    left: '{LEFT}',
+    right: '{RIGHT}',
+  };
+
+  const parts = rawHotkey
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .slice(0, 3);
+
+  const translated = [];
+  for (const combo of parts) {
+    const compact = combo.replace(/\s+/g, '').toLowerCase();
+    if (!compact) continue;
+    if (/^(alt\+f4|ctrl\+alt\+del(?:ete)?|win\+|cmd\+|super\+)/i.test(compact)) {
+      continue;
+    }
+
+    const tokens = combo
+      .split('+')
+      .map((t) => t.trim().toLowerCase())
+      .filter(Boolean);
+    if (tokens.length === 0) continue;
+
+    let modifiers = '';
+    const keyToken = tokens[tokens.length - 1];
+    for (let i = 0; i < tokens.length - 1; i += 1) {
+      const mod = tokens[i];
+      if (mod === 'ctrl' || mod === 'control') modifiers += '^';
+      else if (mod === 'alt' || mod === 'menu') modifiers += '%';
+      else if (mod === 'shift') modifiers += '+';
+    }
+
+    let keyCode = '';
+    if (/^[a-z0-9]$/.test(keyToken)) {
+      keyCode = keyToken;
+    } else if (/^f([1-9]|1[0-2])$/.test(keyToken)) {
+      keyCode = `{${keyToken.toUpperCase()}}`;
+    } else if (namedKeyMap[keyToken]) {
+      keyCode = namedKeyMap[keyToken];
+    }
+
+    if (keyCode) {
+      translated.push(`${modifiers}${keyCode}`);
+    }
+  }
+
+  return translated.join('|||');
 }
 
 function execPowerShellWithEnv(psScript, extraEnv = {}, timeoutMs = 6000) {
@@ -762,13 +858,22 @@ if ($targetEl) {
 } | ConvertTo-Json -Compress
 `;
 
+  const shouldType =
+    rpaSpec.shouldType === true ||
+    rpaSpec.action === 'type' ||
+    rpaSpec.action === 'copy_paste';
+  const rawValueToType = shouldType
+    ? String(rpaSpec.inputValue ?? rpaSpec.lookupValue ?? '')
+    : '';
+
   const envPayload = {
     ECHOFORM_TARGET_APP: targetApp,
     ECHOFORM_TARGET_PROC: String(rpaSpec.processName || ''),
     ECHOFORM_TARGET_WIN: targetWin,
     ECHOFORM_TARGET_EL: String(rpaSpec.targetElement || ''),
     ECHOFORM_HOTKEY: String(rpaSpec.hotkey || ''),
-    ECHOFORM_VALUE: String(rpaSpec.lookupValue || ''),
+    ECHOFORM_SENDKEYS: translateHotkeyToSendKeys(rpaSpec.hotkey),
+    ECHOFORM_VALUE: rawValueToType,
   };
 
   let located;
@@ -956,18 +1061,16 @@ if (-not $uiaDone -or $hotkey) {
     $physicalMouseMoved = $true
   }
 
-  if ($hotkey) {
-    $norm = $hotkey.Trim().ToLower()
-    $sendCode = switch ($norm) {
-      'ctrl+c' { '^c' }
-      'ctrl+v' { '^v' }
-      'ctrl+s' { '^s' }
-      'enter'  { '{ENTER}' }
-      'tab'    { '{TAB}' }
-      default  { '' }
+  $sendKeysRaw = [string]($env:ECHOFORM_SENDKEYS)
+  if ($sendKeysRaw) {
+    $codes = $sendKeysRaw -split '\|\|\|' | Where-Object { $_ }
+    $sentAny = $false
+    foreach ($code in $codes) {
+      [System.Windows.Forms.SendKeys]::SendWait($code)
+      $sentAny = $true
+      Start-Sleep -Milliseconds 40
     }
-    if ($sendCode) {
-      [System.Windows.Forms.SendKeys]::SendWait($sendCode)
+    if ($sentAny) {
       $keysSent = $hotkey.Trim()
     }
   }

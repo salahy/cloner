@@ -369,7 +369,8 @@ function buildActionParams(
         automationStrategy: automationStrategy ?? 'excel_com_graph',
       };
 
-    case 'desktop.action':
+    case 'desktop.action': {
+      const isTypingStep = step.actionType === 'type' || step.actionType === 'copy_paste';
       return {
         appName: step.appName,
         action: step.actionType,
@@ -379,9 +380,12 @@ function buildActionParams(
         keyboardShortcut: step.keyboardShortcut,
         automationStrategy: automationStrategy ?? 'windows_uia',
         lookupValue: refExpr,
+        shouldType: isTypingStep,
+        inputValue: isTypingStep ? (step.inputValues?.[0] ?? refExpr) : undefined,
         counterparty: counterpartyExpr,
         notes: step.visualObservation,
       };
+    }
 
     case 'browser.automate':
       return {

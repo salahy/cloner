@@ -499,10 +499,10 @@
 .dossier-tabs {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 4px;
   border-top: 1px solid var(--border-subtle);
   padding-top: 14px;
-  overflow-x: auto;
 }
 
 .dossier-tab {

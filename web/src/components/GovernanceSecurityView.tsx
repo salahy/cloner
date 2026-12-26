@@ -626,6 +626,25 @@ export function GovernanceSecurityView({
           />
         </div>
 
+        {readiness && readiness.authMode === 'demo_hybrid' && (
+          <div
+            className="admin-role-notice"
+            role="note"
+            style={{ marginTop: 12 }}
+          >
+            <ShieldEllipsis size={15} />
+            <span>
+              <strong>97% in local demo_hybrid mode (8/9 PASS · 1 WARN)</strong>{' '}
+              — The 1-click Demo Role Switcher stays enabled for local evaluation.
+              Run <code>npm run start:enforced</code> (or set{' '}
+              <code>ECHOFORM_AUTH_MODE=enforced</code> +{' '}
+              <code>ECHOFORM_MASTER_KEY</code> in <code>.env</code> / Docker) to
+              enforce strict <code>scrypt</code> / OIDC HttpOnly cookies and lock{' '}
+              <strong>100% (9/9 PASS)</strong>.
+            </span>
+          </div>
+        )}
+
         {loadingReadiness && !readiness ? (
           <div className="empty-state" style={{ padding: '20px 12px' }}>
             <span className="spinner" />
