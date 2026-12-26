@@ -871,6 +871,101 @@ export function AgentForgeView({
     );
   }
 
+  async function handleBlueprintChange(
+    nextBlueprint: AgentBlueprintStep[],
+    boundConnector?: EnterpriseConnector,
+    toastMessage?: string
+  ) {
+    if (nextBlueprint.length === 0) {
+      onToast('At least 1 step is required in the workflow.', true);
+      return;
+    }
+    const normalized = nextBlueprint.map((s, idx) => ({
+      ...s,
+      order: idx + 1,
+    }));
+    const nextTools = [...agent.tools];
+    if (boundConnector) {
+      const boundStep = normalized.find(
+        (s) => s.connectorId === boundConnector.id
+      );
+      const capability = boundStep?.capability ?? 'http.request';
+      const existingIdx = nextTools.findIndex(
+        (t) =>
+          t.connectorId === boundConnector.id ||
+          (t.capability === capability && !t.connectorId)
+      );
+      const toolEntry = {
+        id:
+          existingIdx >= 0
+            ? nextTools[existingIdx].id
+            : `tool_${boundConnector.id}`,
+        name: boundConnector.name,
+        capability,
+        description:
+          boundConnector.description ||
+          `Bound ${capability} API connector (${boundConnector.endpointUrl})`,
+        connectorId: boundConnector.id,
+        configSchema:
+          existingIdx >= 0
+            ? nextTools[existingIdx].configSchema
+            : {
+                endpointUrl: boundConnector.endpointUrl,
+                authType: boundConnector.authType,
+              },
+        status:
+          boundConnector.status === 'connected' ||
+          boundConnector.status === 'sandbox_live'
+            ? ('ready' as const)
+            : ('needs_config' as const),
+        requiresApproval:
+          Boolean(boundStep?.requiresHumanApproval) ||
+          boundConnector.riskTier === 'HIGH_RISK_APPROVAL',
+      };
+      if (existingIdx >= 0) {
+        nextTools[existingIdx] = toolEntry;
+      } else {
+        nextTools.push(toolEntry);
+      }
+    }
+
+    try {
+      const updatedAgent = await api.updateAgent(agent.id, {
+        blueprint: normalized,
+        ...(boundConnector ? { tools: nextTools } : {}),
+      });
+      onAgentUpdated(updatedAgent);
+      if (toastMessage) {
+        onToast(toastMessage);
+      }
+    } catch (err) {
+      onToast(
+        err instanceof Error
+          ? err.message
+          : 'Could not save workflow blueprint changes.',
+        true
+      );
+    }
+  }
+
+  async function handleCopilotEditAgent(instruction: string) {
+    const res = await api.copilotEditAgent(agent.id, instruction);
+    onAgentUpdated(res.agent);
+    if (res.changedStepId) {
+      setSelectedBlueprintStepId(res.changedStepId);
+    }
+    onToast(
+      res.demotedToDraft
+        ? `${res.summary} (Reset to DRAFT for Four-Eyes re-approval.)`
+        : res.summary
+    );
+    return {
+      summary: res.summary,
+      changedStepId: res.changedStepId,
+      demotedToDraft: res.demotedToDraft,
+    };
+  }
+
   async function handleQuickStatusToggle(nextStatus: AgentSpec['status']) {
     try {
       const updated = await api.updateAgent(agent.id, { status: nextStatus });
@@ -1190,8 +1285,6 @@ export function AgentForgeView({
 
   function handleSelectGraphStep(step: AgentBlueprintStep) {
     setSelectedBlueprintStepId(step.id);
-    const el = document.getElementById(`blueprint-step-${step.id}`);
-    el?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
   }
 
   function handleExternalRunTriggered(run: AgentRun) {
@@ -1864,8 +1957,40 @@ export function AgentForgeView({
             </section>
           )}
 
+          {/* Prominent Full-Width Interactive Horizontal Workflow Studio */}
+          <section className="panel" aria-label="Interactive workflow canvas studio">
+            <div className="panel-header">
+              <div>
+                <h2 className="panel-title">Interactive Workflow Studio</h2>
+                <p className="panel-subtitle">
+                  Connect Outlook COM or REST APIs in 1 click, insert steps on any
+                  wire, reorder visually, or ask Setup Copilot to edit the flow.
+                </p>
+              </div>
+              <span className="tag mono">
+                {sortedBlueprint.length} ordered steps
+              </span>
+            </div>
+            <div className="panel-body" style={{ padding: 14 }}>
+              <VisualBlueprintGraph
+                agent={agent}
+                session={session}
+                connectors={connectors}
+                activeRun={activeRun}
+                selectedStepId={selectedBlueprintStepId}
+                onSelectStep={handleSelectGraphStep}
+                onConfigureStep={(step) => setConfiguringStepId(step.id)}
+                onBlueprintChange={handleBlueprintChange}
+                onCopilotEdit={handleCopilotEditAgent}
+                onConnectorsChanged={onConnectorsChanged}
+                onOpenRunConsole={handleOpenRunInConsole}
+                onToast={onToast}
+              />
+            </div>
+          </section>
+
           <div className="dossier-overview-grid">
-            {/* Left Primary Column: Execution Blueprint */}
+            {/* Left Primary Column: Execution Blueprint Details */}
             <div className="dossier-column">
               <section className="panel">
                 <div className="panel-header">
@@ -1893,17 +2018,6 @@ export function AgentForgeView({
                       {agent.description}
                     </p>
                   )}
-
-                  {/* Visual Branching Workflow DAG */}
-                  <div style={{ marginBottom: 18 }}>
-                    <VisualBlueprintGraph
-                      agent={agent}
-                      connectors={connectors}
-                      selectedStepId={selectedBlueprintStepId}
-                      onSelectStep={handleSelectGraphStep}
-                      onConfigureStep={(step) => setConfiguringStepId(step.id)}
-                    />
-                  </div>
 
                   <div className="blueprint-flow">
                     {sortedBlueprint.map((step) => {

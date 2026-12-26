@@ -1731,6 +1731,7 @@ export function App() {
                   onOpenConnectors={() =>
                     handleSwitchAppMode('workforce', 'connectors')
                   }
+                  onConnectorsChanged={refreshEnterpriseState}
                   onOpenSettings={() => setActiveNav('capture_settings')}
                   onToast={showToast}
                 />

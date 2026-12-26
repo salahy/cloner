@@ -18,6 +18,7 @@ import {
   analyzeRecordingSession,
   extractOutlookIntent,
 } from '../services/workflowAnalyzer.js';
+import { applySessionCopilotEdit } from '../services/workflowCopilot.js';
 import { createDemoSession, DEMO_PRESETS } from '../services/demoSeeder.js';
 import {
   SAFE_RESOURCE_ID_REGEX,
@@ -330,6 +331,14 @@ const updateAnalysisSchema = z.object({
   summary: z.string().trim().min(1).max(4000).optional(),
   goalStatement: z.string().trim().min(1).max(2000).optional(),
   steps: z.array(observedStepSchema).max(200).optional(),
+});
+
+const sessionCopilotEditSchema = z.object({
+  instruction: z
+    .string()
+    .trim()
+    .min(2, 'Copilot instruction must be at least 2 characters')
+    .max(1500, 'Copilot instruction must be at most 1500 characters'),
 });
 
 const VALID_MEDIA_KINDS = new Set<MediaKind>([
@@ -1518,6 +1527,95 @@ export function createSessionsRouter(db: ClonerDatabase): Router {
       });
 
       res.json(updated);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // POST /api/sessions/:id/copilot-edit (Workflow Setup Copilot natural-language edit on analyzed session steps)
+  router.post('/:id/copilot-edit', async (req, res, next) => {
+    try {
+      const actor = await resolveVerifiedActor(req, db);
+      await forbidAuditorRole(actor, db, 'edit session workflow steps with copilot');
+
+      const sessionId = paramStr(req.params.id);
+      const session = await db.getSession(sessionId);
+      if (!session) {
+        res.status(404).json({ error: 'Session not found' });
+        return;
+      }
+      if (!session.analysis) {
+        res.status(400).json({
+          error: 'Session has no workflow analysis yet. Analyze the session before running Copilot edits.',
+        });
+        return;
+      }
+
+      const parsed = sessionCopilotEditSchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        res.status(400).json({
+          error: parsed.error.issues[0]?.message ?? 'Invalid copilot edit instruction',
+        });
+        return;
+      }
+
+      const settings = await db.getInternalSettings();
+      const editResult = await applySessionCopilotEdit(
+        session,
+        session.analysis,
+        parsed.data.instruction,
+        settings
+      );
+
+      const validatedSteps = z.array(observedStepSchema).min(1).max(200).safeParse(editResult.steps);
+      if (!validatedSteps.success) {
+        res.status(400).json({
+          error:
+            validatedSteps.error.issues[0]?.message ??
+            'Copilot produced an invalid workflow step payload',
+        });
+        return;
+      }
+
+      const nextSteps: ObservedStep[] = validatedSteps.data.map((step, idx) => ({
+        ...step,
+        index: idx + 1,
+      }));
+
+      const savedAnalysis = await db.saveAnalysis({
+        ...session.analysis,
+        steps: nextSteps,
+        detectedApps: editResult.detectedApps ?? session.analysis.detectedApps,
+      });
+
+      const updatedSession = (await db.getSession(sessionId)) ?? {
+        ...session,
+        analysis: savedAnalysis,
+      };
+
+      await appendAudit(db, {
+        actorId: actor.id,
+        actorName: actor.name,
+        actorRole: actor.role,
+        appSource: 'capture',
+        action: 'session.copilot_edited',
+        resourceType: 'session',
+        resourceId: sessionId,
+        summary: `Workflow Copilot edited session "${updatedSession.title}": ${editResult.summary}`,
+        outcome: 'success',
+        metadata: {
+          instruction: parsed.data.instruction.slice(0, 300),
+          stepCount: savedAnalysis.steps.length,
+          changedStepId: editResult.changedStepId,
+        },
+      });
+
+      res.json({
+        session: updatedSession,
+        analysis: savedAnalysis,
+        summary: editResult.summary,
+        ...(editResult.changedStepId ? { changedStepId: editResult.changedStepId } : {}),
+      });
     } catch (err) {
       next(err);
     }

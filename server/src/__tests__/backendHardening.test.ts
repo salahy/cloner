@@ -2255,4 +2255,579 @@ describe('Backend Correctness & Reliability Hardening Suite', () => {
     expect(JSON.stringify(completedRun)).not.toContain('WR-88412');
     expect(JSON.stringify(completedRun)).not.toContain('Apex Industrial');
   });
+
+  it('supports POST /api/agents/:id/copilot-edit for REST API steps, Arabic approval gates, Outlook folder/sender updates, auditor 403, Four-Eyes draft demotion, and invalid cloud AI fallback', async () => {
+    const AUDITOR_HEADERS = {
+      'X-Echoform-Actor-Id': 'usr_auditor_copilot',
+      'X-Echoform-Actor-Name': 'Eve Auditor',
+      'X-Echoform-Actor-Role': 'auditor',
+    };
+
+    // Create a custom REST API connector so we can also test tool/connector syncing
+    const customConn = await api<{ id: string; name: string }>('/api/admin/connectors', {
+      method: 'POST',
+      headers: ADMIN_A_HEADERS,
+      body: JSON.stringify({
+        name: 'Acme Billing REST API',
+        vendor: 'Acme',
+        category: 'mcp_custom',
+        description: 'Custom billing sync REST endpoint',
+        capabilities: ['http.request'],
+        riskTier: 'REVERSIBLE_WRITE',
+        authType: 'vault_api_key',
+        endpointUrl: 'https://billing.acme.example/v1',
+        vaultSecretPath: 'secret/data/echoform/apis/acme-billing',
+        allowedDomains: ['billing.acme.example'],
+        secretValue: 'acme-secret-12345',
+      }),
+    });
+    expect(customConn.status).toBe(201);
+
+    // Quick-describe an Arabic/English Outlook agent
+    const quickBuild = await api<{
+      session: RecordingSession;
+      analysis: WorkflowAnalysis;
+      agent: AgentSpec;
+    }>('/api/sessions/quick-describe', {
+      method: 'POST',
+      headers: MAKER_A_HEADERS,
+      body: JSON.stringify({
+        description: 'افتح ايميل مجدي في Outlook وانقله على فولدر Payments',
+        autoBuildAgent: true,
+      }),
+    });
+    expect(quickBuild.status).toBe(201);
+    const agentId = quickBuild.data.agent.id;
+
+    // 1. Validation & RBAC checks (404, 400, 403)
+    const missingAgent = await api<{ error: string }>('/api/agents/agt_missing_copilot/copilot-edit', {
+      method: 'POST',
+      headers: MAKER_A_HEADERS,
+      body: JSON.stringify({ instruction: 'Add a REST API step' }),
+    });
+    expect(missingAgent.status).toBe(404);
+
+    const tooShort = await api<{ error: string }>(`/api/agents/${agentId}/copilot-edit`, {
+      method: 'POST',
+      headers: MAKER_A_HEADERS,
+      body: JSON.stringify({ instruction: 'a' }),
+    });
+    expect(tooShort.status).toBe(400);
+
+    const auditorBlocked = await api<{ error: string }>(`/api/agents/${agentId}/copilot-edit`, {
+      method: 'POST',
+      headers: AUDITOR_HEADERS,
+      body: JSON.stringify({ instruction: 'Add a REST API step' }),
+    });
+    expect(auditorBlocked.status).toBe(403);
+
+    // 2. Update Outlook target folder (English, then Arabic) & sender
+    const enFolderRes = await api<{
+      agent: AgentSpec;
+      summary: string;
+      changedStepId?: string;
+      demotedToDraft?: boolean;
+    }>(`/api/agents/${agentId}/copilot-edit`, {
+      method: 'POST',
+      headers: MAKER_A_HEADERS,
+      body: JSON.stringify({ instruction: 'Change folder to Invoices' }),
+    });
+    expect(enFolderRes.status).toBe(200);
+    expect(enFolderRes.data.demotedToDraft).toBe(false);
+    expect(enFolderRes.data.changedStepId).toBeTruthy();
+    const enMoveStep = enFolderRes.data.agent.blueprint.find(
+      (s) => s.id === enFolderRes.data.changedStepId
+    );
+    expect(enMoveStep?.actionParams.targetFolder).toBe('Invoices');
+    expect(enFolderRes.data.agent.blueprint.map((s) => s.order)).toEqual(
+      enFolderRes.data.agent.blueprint.map((_, i) => i + 1)
+    );
+
+    const arFolderRes = await api<{
+      agent: AgentSpec;
+      summary: string;
+      changedStepId?: string;
+    }>(`/api/agents/${agentId}/copilot-edit`, {
+      method: 'POST',
+      headers: MAKER_A_HEADERS,
+      body: JSON.stringify({ instruction: 'غير الفولدر الى فواتير والمرسل أحمد' }),
+    });
+    expect(arFolderRes.status).toBe(200);
+    const arMoveStep = arFolderRes.data.agent.blueprint.find(
+      (s) => s.id === arFolderRes.data.changedStepId
+    );
+    expect(arMoveStep?.actionParams.targetFolder).toBe('فواتير');
+    expect(arMoveStep?.actionParams.senderQuery).toBe('أحمد');
+
+    // 3. Add a REST API step referencing custom connector (syncs agent.tools too!)
+    const preApiCount = arFolderRes.data.agent.blueprint.length;
+    const addApiRes = await api<{
+      agent: AgentSpec;
+      summary: string;
+      changedStepId?: string;
+    }>(`/api/agents/${agentId}/copilot-edit`, {
+      method: 'POST',
+      headers: MAKER_A_HEADERS,
+      body: JSON.stringify({
+        instruction:
+          'Add a REST API step to POST invoice to https://billing.acme.example/v1/invoices using Acme Billing REST API',
+      }),
+    });
+    expect(addApiRes.status).toBe(200);
+    expect(addApiRes.data.agent.blueprint).toHaveLength(preApiCount + 1);
+    const apiStep = addApiRes.data.agent.blueprint.find(
+      (s) => s.id === addApiRes.data.changedStepId
+    );
+    expect(apiStep).toBeDefined();
+    expect(apiStep?.capability).toBe('http.request');
+    expect(apiStep?.actionParams.method).toBe('POST');
+    expect(apiStep?.actionParams.url).toBe('https://billing.acme.example/v1/invoices');
+    expect(apiStep?.connectorId).toBe(customConn.data.id);
+    expect(
+      addApiRes.data.agent.tools.some((t) => t.connectorId === customConn.data.id)
+    ).toBe(true);
+
+    // 4. Add an Arabic Four-Eyes human approval gate before moving email
+    const preApprovalCount = addApiRes.data.agent.blueprint.length;
+    const approvalRes = await api<{
+      agent: AgentSpec;
+      summary: string;
+      changedStepId?: string;
+    }>(`/api/agents/${agentId}/copilot-edit`, {
+      method: 'POST',
+      headers: MAKER_A_HEADERS,
+      body: JSON.stringify({
+        instruction: 'أضف بوابة موافقة المدير قبل نقل الإيميل',
+      }),
+    });
+    expect(approvalRes.status).toBe(200);
+    expect(approvalRes.data.agent.blueprint).toHaveLength(preApprovalCount + 1);
+    const approvalStep = approvalRes.data.agent.blueprint.find(
+      (s) => s.id === approvalRes.data.changedStepId
+    );
+    expect(approvalStep?.requiresHumanApproval).toBe(true);
+    expect(approvalStep?.approvalPrompt).toBeTruthy();
+    const moveIdx = approvalRes.data.agent.blueprint.findIndex(
+      (s) => s.actionParams.outlookAction === 'move_email'
+    );
+    const approvalIdx = approvalRes.data.agent.blueprint.findIndex(
+      (s) => s.id === approvalRes.data.changedStepId
+    );
+    expect(approvalIdx).toBeGreaterThanOrEqual(0);
+    expect(approvalIdx).toBeLessThan(moveIdx);
+    expect(approvalRes.data.agent.blueprint.map((s) => s.order)).toEqual(
+      approvalRes.data.agent.blueprint.map((_, i) => i + 1)
+    );
+
+    // 5. Add Slack notification, add condition branch, then remove last step
+    const notifyRes = await api<{
+      agent: AgentSpec;
+      changedStepId?: string;
+    }>(`/api/agents/${agentId}/copilot-edit`, {
+      method: 'POST',
+      headers: MAKER_A_HEADERS,
+      body: JSON.stringify({ instruction: 'Add a Slack notification to #finance' }),
+    });
+    expect(notifyRes.status).toBe(200);
+    const notifyStep = notifyRes.data.agent.blueprint.find(
+      (s) => s.id === notifyRes.data.changedStepId
+    );
+    expect(notifyStep?.capability).toBe('notify.user');
+    expect(notifyStep?.actionParams.channel).toBe('#finance');
+
+    const condRes = await api<{
+      agent: AgentSpec;
+      changedStepId?: string;
+    }>(`/api/agents/${agentId}/copilot-edit`, {
+      method: 'POST',
+      headers: MAKER_A_HEADERS,
+      body: JSON.stringify({ instruction: 'Only if amount > 5000' }),
+    });
+    expect(condRes.status).toBe(200);
+    const condStep = condRes.data.agent.blueprint.find(
+      (s) => s.id === condRes.data.changedStepId
+    );
+    expect(condStep?.condition).toBe('{{amount}} > 5000');
+
+    const countBeforeDelete = condRes.data.agent.blueprint.length;
+    const delRes = await api<{ agent: AgentSpec }>(`/api/agents/${agentId}/copilot-edit`, {
+      method: 'POST',
+      headers: MAKER_A_HEADERS,
+      body: JSON.stringify({ instruction: 'Remove last step' }),
+    });
+    expect(delRes.status).toBe(200);
+    expect(delRes.data.agent.blueprint).toHaveLength(countBeforeDelete - 1);
+    expect(delRes.data.agent.blueprint.map((s) => s.order)).toEqual(
+      delRes.data.agent.blueprint.map((_, i) => i + 1)
+    );
+
+    // 6. Promote agent to production via Checker B, then edit via Copilot -> MUST demote to draft & clear approvedBy!
+    const promoted = await api<AgentSpec>(`/api/agents/${agentId}/promote`, {
+      method: 'POST',
+      headers: CHECKER_B_HEADERS,
+      body: JSON.stringify({ targetEnvironment: 'production' }),
+    });
+    expect(promoted.status).toBe(200);
+    expect(promoted.data.environment).toBe('production');
+    expect(promoted.data.approvedBy).toBe('Bob Checker');
+
+    // Also test Cloud AI invalid-JSON fallback cleanly during this production edit
+    const prevSettings = await db.getInternalSettings();
+    const origFetch = globalThis.fetch;
+    await db.updateSettings({
+      activeProvider: 'openai',
+      privacyMode: 'standard_cloud',
+      openaiApiKey: 'sk-test-invalid-copilot',
+    });
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const target =
+        typeof input === 'string'
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
+      if (target === 'https://api.openai.com/v1/chat/completions') {
+        return new Response(
+          JSON.stringify({
+            choices: [{ message: { content: JSON.stringify({ summary: 123, blueprint: 'bad' }) } }],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return origFetch(input, init);
+    }) as typeof fetch;
+
+    try {
+      const prodEdit = await api<{
+        agent: AgentSpec;
+        summary: string;
+        changedStepId?: string;
+        demotedToDraft?: boolean;
+      }>(`/api/agents/${agentId}/copilot-edit`, {
+        method: 'POST',
+        headers: MAKER_A_HEADERS,
+        body: JSON.stringify({ instruction: 'أضف خطوة ربط واجهة برمجية API' }),
+      });
+      expect(prodEdit.status).toBe(200);
+      expect(prodEdit.data.demotedToDraft).toBe(true);
+      expect(prodEdit.data.agent.environment).toBe('draft');
+      expect(prodEdit.data.agent.approvedBy).toBeUndefined();
+      const fallbackApiStep = prodEdit.data.agent.blueprint.find(
+        (s) => s.id === prodEdit.data.changedStepId
+      );
+      expect(fallbackApiStep?.capability).toBe('http.request');
+    } finally {
+      globalThis.fetch = origFetch;
+      await db.updateSettings({
+        activeProvider: prevSettings.activeProvider,
+        privacyMode: prevSettings.privacyMode,
+        openaiApiKey: prevSettings.openaiApiKey ?? '',
+      });
+    }
+
+    // Maker A CANNOT self-promote their Copilot-edited agent back to production (Four-Eyes preserved!)
+    const selfPromoteAfterEdit = await api<{ error: string }>(`/api/agents/${agentId}/promote`, {
+      method: 'POST',
+      headers: MAKER_A_HEADERS,
+      body: JSON.stringify({ targetEnvironment: 'production' }),
+    });
+    expect(selfPromoteAfterEdit.status).toBe(403);
+
+    // Audit trail contains agent.copilot_edited and remains cryptographically intact
+    const audits = await db.listAllAuditLogsAsc();
+    expect(
+      audits.some((a) => a.action === 'agent.copilot_edited' && a.resourceId === agentId)
+    ).toBe(true);
+    const chainCheck = await verifyAuditChain(db);
+    expect(chainCheck.valid).toBe(true);
+  });
+
+  it('supports POST /api/sessions/:id/copilot-edit to add an API step, switch an existing step to api_call, edit Outlook folders/approvals, and enforce RBAC & analysis precondition', async () => {
+    const AUDITOR_HEADERS = {
+      'X-Echoform-Actor-Id': 'usr_auditor_sess_copilot',
+      'X-Echoform-Actor-Name': 'Eve Auditor',
+      'X-Echoform-Actor-Role': 'auditor',
+    };
+
+    // 1. Missing session -> 404
+    const missingSession = await api<{ error: string }>(
+      '/api/sessions/ses_missing_copilot/copilot-edit',
+      {
+        method: 'POST',
+        headers: MAKER_A_HEADERS,
+        body: JSON.stringify({ instruction: 'Add a REST API step' }),
+      }
+    );
+    expect(missingSession.status).toBe(404);
+
+    // 2. Unanalyzed session -> 400
+    const rawSession = await api<RecordingSession>('/api/sessions', {
+      method: 'POST',
+      headers: MAKER_A_HEADERS,
+      body: JSON.stringify({
+        title: 'Unanalyzed Capture Session',
+        platform: 'desktop',
+      }),
+    });
+    expect(rawSession.status).toBe(201);
+
+    const unanalyzedEdit = await api<{ error: string }>(
+      `/api/sessions/${rawSession.data.id}/copilot-edit`,
+      {
+        method: 'POST',
+        headers: MAKER_A_HEADERS,
+        body: JSON.stringify({ instruction: 'Add a REST API step' }),
+      }
+    );
+    expect(unanalyzedEdit.status).toBe(400);
+
+    // 3. Create analyzed session via quick-describe
+    const described = await api<{
+      session: RecordingSession;
+      analysis: WorkflowAnalysis;
+    }>('/api/sessions/quick-describe', {
+      method: 'POST',
+      headers: MAKER_A_HEADERS,
+      body: JSON.stringify({
+        description: "Open Majdi's email in Outlook and move it to the Payments folder",
+        autoBuildAgent: false,
+      }),
+    });
+    expect(described.status).toBe(201);
+    const sessionId = described.data.session.id;
+    const initialCount = described.data.analysis.steps.length;
+    expect(initialCount).toBe(2);
+
+    // Auditor RBAC block -> 403
+    const auditorBlocked = await api<{ error: string }>(`/api/sessions/${sessionId}/copilot-edit`, {
+      method: 'POST',
+      headers: AUDITOR_HEADERS,
+      body: JSON.stringify({ instruction: 'Add a REST API step' }),
+    });
+    expect(auditorBlocked.status).toBe(403);
+
+    // Validation block -> 400
+    const badInstr = await api<{ error: string }>(`/api/sessions/${sessionId}/copilot-edit`, {
+      method: 'POST',
+      headers: MAKER_A_HEADERS,
+      body: JSON.stringify({ instruction: 'x' }),
+    });
+    expect(badInstr.status).toBe(400);
+
+    // 4. Add a REST API step onto the analyzed session
+    const addApiRes = await api<{
+      session: RecordingSession;
+      analysis: WorkflowAnalysis;
+      summary: string;
+      changedStepId?: string;
+    }>(`/api/sessions/${sessionId}/copilot-edit`, {
+      method: 'POST',
+      headers: MAKER_A_HEADERS,
+      body: JSON.stringify({
+        instruction: 'Add a REST API step to POST status to https://hooks.acme.example/v1/events',
+      }),
+    });
+    expect(addApiRes.status).toBe(200);
+    expect(addApiRes.data.analysis.steps).toHaveLength(initialCount + 1);
+    expect(addApiRes.data.session.analysis?.steps).toHaveLength(initialCount + 1);
+    const addedStep = addApiRes.data.analysis.steps.find(
+      (s) => s.id === addApiRes.data.changedStepId
+    );
+    expect(addedStep?.actionType).toBe('api_call');
+    expect(addedStep?.targetElement).toBe('https://hooks.acme.example/v1/events');
+    expect(addApiRes.data.analysis.steps.map((s) => s.index)).toEqual([1, 2, 3]);
+
+    // 5. Switch step 1 to api_call
+    const step1Id = addApiRes.data.analysis.steps[0].id;
+    const switchRes = await api<{
+      session: RecordingSession;
+      analysis: WorkflowAnalysis;
+      summary: string;
+      changedStepId?: string;
+    }>(`/api/sessions/${sessionId}/copilot-edit`, {
+      method: 'POST',
+      headers: MAKER_A_HEADERS,
+      body: JSON.stringify({
+        instruction: 'Switch step 1 to REST API GET https://graph.acme.example/v1/messages',
+      }),
+    });
+    expect(switchRes.status).toBe(200);
+    expect(switchRes.data.changedStepId).toBe(step1Id);
+    expect(switchRes.data.analysis.steps[0].id).toBe(step1Id);
+    expect(switchRes.data.analysis.steps[0].actionType).toBe('api_call');
+    expect(switchRes.data.analysis.steps[0].targetElement).toBe(
+      'https://graph.acme.example/v1/messages'
+    );
+    expect(switchRes.data.analysis.steps.map((s) => s.index)).toEqual([1, 2, 3]);
+
+    // 6. Arabic Outlook folder update + Arabic approval step + remove last step
+    const folderRes = await api<{
+      analysis: WorkflowAnalysis;
+      changedStepId?: string;
+    }>(`/api/sessions/${sessionId}/copilot-edit`, {
+      method: 'POST',
+      headers: MAKER_A_HEADERS,
+      body: JSON.stringify({ instruction: 'غير الفولدر الى الفواتير' }),
+    });
+    expect(folderRes.status).toBe(200);
+    const updatedMove = folderRes.data.analysis.steps.find(
+      (s) => s.id === folderRes.data.changedStepId
+    );
+    expect(updatedMove?.targetElement).toContain('الفواتير');
+
+    const arApprovalRes = await api<{
+      analysis: WorkflowAnalysis;
+      changedStepId?: string;
+    }>(`/api/sessions/${sessionId}/copilot-edit`, {
+      method: 'POST',
+      headers: MAKER_A_HEADERS,
+      body: JSON.stringify({ instruction: 'أضف بوابة موافقة المدير' }),
+    });
+    expect(arApprovalRes.status).toBe(200);
+    const decisionStep = arApprovalRes.data.analysis.steps.find(
+      (s) => s.id === arApprovalRes.data.changedStepId
+    );
+    expect(decisionStep?.actionType).toBe('decision');
+    expect(arApprovalRes.data.analysis.steps.map((s) => s.index)).toEqual([1, 2, 3, 4]);
+
+    const removeLastRes = await api<{
+      analysis: WorkflowAnalysis;
+    }>(`/api/sessions/${sessionId}/copilot-edit`, {
+      method: 'POST',
+      headers: MAKER_A_HEADERS,
+      body: JSON.stringify({ instruction: 'احذف الخطوة الأخيرة' }),
+    });
+    expect(removeLastRes.status).toBe(200);
+    expect(removeLastRes.data.analysis.steps).toHaveLength(3);
+    expect(removeLastRes.data.analysis.steps.map((s) => s.index)).toEqual([1, 2, 3]);
+
+    // Audit trail contains session.copilot_edited
+    const audits = await db.listAllAuditLogsAsc();
+    expect(
+      audits.some((a) => a.action === 'session.copilot_edited' && a.resourceId === sessionId)
+    ).toBe(true);
+  });
+
+  it('keeps Step 2 folder:/sender: metadata tags synchronized and executes compound Arabic/English Copilot edits with attached و conjunctions', async () => {
+    // 1. Step 2 inspector-edited metadata tag sync (Defect B) + compound session edit (Defect C)
+    const described = await api<{
+      session: RecordingSession;
+      analysis: WorkflowAnalysis;
+    }>('/api/sessions/quick-describe', {
+      method: 'POST',
+      headers: MAKER_A_HEADERS,
+      body: JSON.stringify({
+        description: 'افتح ايميل مجدي في Outlook وانقله على فولدر Payments',
+        autoBuildAgent: false,
+      }),
+    });
+    expect(described.status).toBe(201);
+    const sessionId = described.data.session.id;
+
+    // Simulate UnderstandingView inspector saving prefixed metadata tags on Step 2 ObservedStep
+    const taggedSteps = described.data.analysis.steps.map((step, idx) => ({
+      ...step,
+      inputValues:
+        idx === 1
+          ? ['strategy:outlook_com', 'sender:Majdi', 'folder:Payments', 'scope:latest']
+          : ['strategy:outlook_com', 'sender:Majdi'],
+    }));
+    const patchRes = await api<WorkflowAnalysis>(`/api/sessions/${sessionId}/analysis`, {
+      method: 'PATCH',
+      headers: MAKER_A_HEADERS,
+      body: JSON.stringify({ steps: taggedSteps }),
+    });
+    expect(patchRes.status).toBe(200);
+
+    // Edit folder + sender via Copilot -> MUST replace folder:/sender: prefixed tags cleanly while preserving other tags
+    const tagSyncRes = await api<{
+      analysis: WorkflowAnalysis;
+      changedStepId?: string;
+    }>(`/api/sessions/${sessionId}/copilot-edit`, {
+      method: 'POST',
+      headers: MAKER_A_HEADERS,
+      body: JSON.stringify({ instruction: 'غير الفولدر إلى الفواتير والمرسل أحمد' }),
+    });
+    expect(tagSyncRes.status).toBe(200);
+    const moveStep2 = tagSyncRes.data.analysis.steps[1];
+    expect(moveStep2.inputValues).toContain('strategy:outlook_com');
+    expect(moveStep2.inputValues).toContain('scope:latest');
+    expect(moveStep2.inputValues).toContain('folder:الفواتير');
+    expect(moveStep2.inputValues).toContain('sender:أحمد');
+    expect(moveStep2.inputValues).not.toContain('folder:Payments');
+    expect(moveStep2.inputValues).not.toContain('sender:Majdi');
+    expect(moveStep2.inputValues?.filter((v) => v.startsWith('folder:'))).toHaveLength(1);
+    expect(moveStep2.inputValues?.filter((v) => v.startsWith('sender:'))).toHaveLength(1);
+
+    // Compound Arabic session edit: update folder AND insert approval gate before move
+    const compoundSessRes = await api<{
+      analysis: WorkflowAnalysis;
+      summary: string;
+      changedStepId?: string;
+    }>(`/api/sessions/${sessionId}/copilot-edit`, {
+      method: 'POST',
+      headers: MAKER_A_HEADERS,
+      body: JSON.stringify({ instruction: 'غير الفولدر إلى Archive وأضف موافقة قبل النقل' }),
+    });
+    expect(compoundSessRes.status).toBe(200);
+    expect(compoundSessRes.data.analysis.steps).toHaveLength(3);
+    const sessApprovalIdx = compoundSessRes.data.analysis.steps.findIndex(
+      (s) => s.actionType === 'decision'
+    );
+    const sessMoveIdx = compoundSessRes.data.analysis.steps.findIndex((s) =>
+      s.inputValues?.includes('folder:Archive')
+    );
+    expect(sessApprovalIdx).toBeGreaterThanOrEqual(0);
+    expect(sessMoveIdx).toBeGreaterThan(sessApprovalIdx);
+    expect(compoundSessRes.data.analysis.steps[sessApprovalIdx].inputValues).toContain(
+      'approval:required'
+    );
+
+    // 2. Compound Arabic agent edit with attached و conjunction: "غير الفولدر إلى Invoices وأضف موافقة قبل النقل"
+    const quickBuild = await api<{
+      session: RecordingSession;
+      analysis: WorkflowAnalysis;
+      agent: AgentSpec;
+    }>('/api/sessions/quick-describe', {
+      method: 'POST',
+      headers: MAKER_A_HEADERS,
+      body: JSON.stringify({
+        description: 'افتح ايميل مجدي في Outlook وانقله على فولدر Payments',
+        autoBuildAgent: true,
+      }),
+    });
+    expect(quickBuild.status).toBe(201);
+    const agentId = quickBuild.data.agent.id;
+    const preCount = quickBuild.data.agent.blueprint.length;
+
+    const compoundAgentRes = await api<{
+      agent: AgentSpec;
+      summary: string;
+      changedStepId?: string;
+    }>(`/api/agents/${agentId}/copilot-edit`, {
+      method: 'POST',
+      headers: MAKER_A_HEADERS,
+      body: JSON.stringify({ instruction: 'غير الفولدر إلى Invoices وأضف موافقة قبل النقل' }),
+    });
+    expect(compoundAgentRes.status).toBe(200);
+    expect(compoundAgentRes.data.agent.blueprint).toHaveLength(preCount + 1);
+    expect(compoundAgentRes.data.agent.blueprint.map((s) => s.order)).toEqual(
+      compoundAgentRes.data.agent.blueprint.map((_, i) => i + 1)
+    );
+
+    const agentMoveIdx = compoundAgentRes.data.agent.blueprint.findIndex(
+      (s) => s.actionParams.outlookAction === 'move_email'
+    );
+    const agentApprovalIdx = compoundAgentRes.data.agent.blueprint.findIndex(
+      (s) => s.requiresHumanApproval === true
+    );
+    expect(agentApprovalIdx).toBeGreaterThanOrEqual(0);
+    expect(agentMoveIdx).toBeGreaterThan(agentApprovalIdx);
+    expect(compoundAgentRes.data.agent.blueprint[agentMoveIdx].actionParams.targetFolder).toBe(
+      'Invoices'
+    );
+    expect(compoundAgentRes.data.summary).toContain('Invoices');
+  });
 });
+
+

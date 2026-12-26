@@ -43,6 +43,17 @@ import {
   Webhook,
 } from 'lucide-react';
 import { api } from '../api/client';
+import {
+  HorizontalWorkflowCanvas,
+  type CanvasInsertTemplateId,
+  type CanvasNodeItem,
+  type NodeCategoryKind,
+  type NodeReadinessKind,
+} from './HorizontalWorkflowCanvas';
+import {
+  WorkflowSetupCopilot,
+  type NodeInspectorPatch,
+} from './WorkflowSetupCopilot';
 import '../styles/studio.css';
 
 export interface UnderstandingViewProps {
@@ -54,6 +65,7 @@ export interface UnderstandingViewProps {
   onBuildAgentDirect?: () => Promise<void> | void;
   onBackToCapture: () => void;
   onOpenConnectors?: () => void;
+  onConnectorsChanged?: () => Promise<void> | void;
   onOpenSettings?: () => void;
   onToast: (message: string, isError?: boolean) => void;
 }
@@ -132,6 +144,285 @@ function formatAutomationStrategy(
   }
 }
 
+function readObservedMeta(
+  step: ObservedStep,
+  prefix: string
+): string | undefined {
+  const match = (step.inputValues ?? []).find((entry) =>
+    entry.startsWith(prefix)
+  );
+  return match ? match.slice(prefix.length) : undefined;
+}
+
+function upsertObservedMeta(
+  existing: string[] | undefined,
+  updates: Record<string, string | undefined>
+): string[] {
+  const prefixes = Object.keys(updates);
+  const kept = (existing ?? []).filter(
+    (entry) => !prefixes.some((prefix) => entry.startsWith(prefix))
+  );
+  for (const [prefix, val] of Object.entries(updates)) {
+    if (val !== undefined && val.trim().length > 0) {
+      kept.push(`${prefix}${val.trim()}`);
+    }
+  }
+  return kept;
+}
+
+function inferSenderFromText(text: string): string | undefined {
+  const en = text.match(/\bfrom\s+([A-Za-z\u0600-\u06FF][\w\u0600-\u06FF.-]{1,30})/i);
+  if (en?.[1]) return en[1];
+  const poss = text.match(/([A-Za-z][\w.-]{1,24})'s\s+(?:email|mail)/i);
+  if (poss?.[1]) return poss[1];
+  const ar = text.match(/(?:ايميل|إيميل|رسالة)\s+([\u0600-\u06FF]{2,24})/);
+  if (ar?.[1]) return ar[1];
+  return undefined;
+}
+
+function inferFolderFromText(text: string): string | undefined {
+  const en = text.match(/\b(?:to|into|under)\s+(?:the\s+)?([A-Za-z0-9\u0600-\u06FF_-]{2,32})\s+folder\b/i);
+  if (en?.[1]) return en[1];
+  const ar = text.match(/(?:فولدر|مجلد)\s+([A-Za-z0-9\u0600-\u06FF_-]{2,32})/);
+  if (ar?.[1]) return ar[1];
+  return undefined;
+}
+
+function looksLikeObservedOutlook(step: ObservedStep): boolean {
+  if (step.actionType === 'send_email') return true;
+  const text = `${step.appName} ${step.title} ${step.visualObservation} ${step.voiceIntent}`;
+  return /outlook|email|e-mail|inbox|mailitem|ايميل|إيميل|أوتلوك|اوتلوك|بريد/i.test(
+    text
+  );
+}
+
+function getObservedCategory(
+  step: ObservedStep,
+  isOutlook: boolean
+): NodeCategoryKind {
+  if (step.actionType === 'api_call') return 'rest_api';
+  if (isOutlook) return 'outlook';
+  if (/excel|sheet|spreadsheet/i.test(step.appName)) return 'spreadsheet';
+  if (/chrome|edge|browser|web|safari|firefox/i.test(step.appName)) {
+    return 'browser';
+  }
+  if (/alert|notify|slack|teams/i.test(`${step.appName} ${step.title}`)) {
+    return 'notify';
+  }
+  if (step.actionType === 'decision') return 'llm';
+  return 'desktop';
+}
+
+function observedStepToCanvasNode(
+  step: ObservedStep,
+  idx: number,
+  connectors: EnterpriseConnector[]
+): CanvasNodeItem {
+  const isApiStep = step.actionType === 'api_call';
+  const isOutlook = looksLikeObservedOutlook(step);
+  const strategyMeta = readObservedMeta(step, 'strategy:');
+  const connectorId = readObservedMeta(step, 'connectorId:');
+  const boundConnector = connectorId
+    ? connectors.find((c) => c.id === connectorId || c.slug === connectorId)
+    : undefined;
+  const httpMethod =
+    readObservedMeta(step, 'httpMethod:') || (isApiStep ? 'POST' : undefined);
+  const httpTarget =
+    readObservedMeta(step, 'httpTarget:') ||
+    (isApiStep &&
+    step.targetElement &&
+    (/https?:\/\//i.test(step.targetElement) ||
+      step.targetElement.startsWith('/'))
+      ? step.targetElement
+      : undefined);
+
+  const isConfirmedOutlookCom = Boolean(
+    strategyMeta === 'outlook_com' ||
+      step.processName?.toLowerCase().includes('outlook_com')
+  );
+  const isConfirmedWindowsUia = Boolean(
+    strategyMeta === 'windows_uia' ||
+      step.processName?.toLowerCase().includes('windows_uia')
+  );
+
+  let readiness: NodeReadinessKind = 'ready';
+  let readinessLabel = 'Connected / Ready';
+  let strategyBadge: string | undefined;
+
+  if (isApiStep) {
+    if (boundConnector || httpTarget) {
+      readiness = 'ready';
+      readinessLabel = 'Connected / Ready';
+      strategyBadge = 'REST API';
+    } else {
+      readiness = 'needs_api_url';
+      readinessLabel = 'Needs API URL';
+      strategyBadge = 'REST API';
+    }
+  } else if (isOutlook) {
+    if (isConfirmedOutlookCom) {
+      readiness = 'ready';
+      readinessLabel = 'Connected / Ready';
+      strategyBadge = 'Classic Outlook COM';
+    } else if (boundConnector) {
+      readiness = 'ready';
+      readinessLabel = 'Connected / Ready';
+      strategyBadge = 'Mail API';
+    } else {
+      readiness = 'needs_outlook';
+      readinessLabel = 'Needs Outlook / API';
+    }
+  } else if (
+    step.actionType === 'decision' ||
+    /alert|notify/i.test(step.appName)
+  ) {
+    readiness = 'ready';
+    readinessLabel = 'Connected / Ready';
+  } else if (boundConnector) {
+    readiness = 'ready';
+    readinessLabel = 'Connected / Ready';
+    strategyBadge = 'API Bound';
+  } else if (isConfirmedWindowsUia) {
+    readiness = 'ready';
+    readinessLabel = 'Connected / Ready';
+    strategyBadge = 'Windows UIA';
+  } else {
+    readiness = 'api_available';
+    readinessLabel = 'API available?';
+  }
+
+  const combinedText = `${step.title} ${step.voiceIntent} ${step.visualObservation}`;
+  const senderQuery =
+    readObservedMeta(step, 'sender:') ??
+    (isOutlook ? inferSenderFromText(combinedText) : undefined);
+  const targetFolder =
+    readObservedMeta(step, 'folder:') ??
+    (isOutlook ? inferFolderFromText(combinedText) : undefined);
+  const moveAll = readObservedMeta(step, 'scope:') === 'all';
+  const condition = readObservedMeta(step, 'condition:');
+  const requiresHumanApproval =
+    readObservedMeta(step, 'approval:') === 'required';
+
+  const hasMeaningfulVoice =
+    Boolean(step.voiceIntent) &&
+    step.voiceIntent !== 'Explained by operator.';
+
+  return {
+    id: step.id,
+    order: step.index || idx + 1,
+    title: step.title,
+    subtitle: hasMeaningfulVoice ? step.voiceIntent : step.visualObservation,
+    appOrCapabilityLabel: step.appName,
+    category: getObservedCategory(step, isOutlook),
+    readiness,
+    readinessLabel,
+    strategyBadge,
+    connectorId: boundConnector?.id ?? connectorId,
+    connectorName: boundConnector?.name,
+    connectorStatus: boundConnector?.status,
+    isApiStep,
+    isOutlookStep: isOutlook,
+    requiresHumanApproval,
+    condition,
+    timestampMs: step.timestampMs,
+    senderQuery,
+    targetFolder,
+    moveAll,
+    httpMethod,
+    httpTarget,
+    appName: step.appName,
+    windowTitle: step.windowTitle,
+    targetElement: step.targetElement,
+    hotkey: step.keyboardShortcut,
+  };
+}
+
+function createObservedStepFromTemplate(
+  templateId: CanvasInsertTemplateId,
+  index: number,
+  timestampMs: number
+): ObservedStep {
+  const id = `step_${templateId}_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
+  switch (templateId) {
+    case 'rest_api':
+      return {
+        id,
+        index,
+        timestampMs,
+        title: 'Call REST API',
+        appName: 'REST API',
+        actionType: 'api_call',
+        visualObservation: 'Execute direct REST API request.',
+        voiceIntent: 'Replace manual steps with a direct API call.',
+        inputValues: ['httpMethod:POST'],
+        confidence: 1,
+      };
+    case 'outlook_action':
+      return {
+        id,
+        index,
+        timestampMs,
+        title: 'Process Outlook Email',
+        appName: 'Microsoft Outlook',
+        actionType: 'click',
+        visualObservation: 'Locate matching email in Outlook Inbox.',
+        voiceIntent: 'Handle matching Outlook email and file it.',
+        inputValues: ['folder:Payments'],
+        confidence: 1,
+      };
+    case 'desktop_ui':
+      return {
+        id,
+        index,
+        timestampMs,
+        title: 'Desktop UI Action',
+        appName: 'Desktop Application',
+        actionType: 'click',
+        visualObservation: 'Click or type in desktop window control.',
+        voiceIntent: 'Automate desktop interface action via Windows UIA.',
+        confidence: 1,
+      };
+    case 'condition_branch':
+      return {
+        id,
+        index,
+        timestampMs,
+        title: 'Evaluate Condition Branch',
+        appName: 'Workflow Rule',
+        actionType: 'decision',
+        visualObservation: 'Check business rule before continuing.',
+        voiceIntent: 'Branch workflow when condition is met.',
+        inputValues: ["condition:status == 'approved'"],
+        confidence: 1,
+      };
+    case 'approval_gate':
+      return {
+        id,
+        index,
+        timestampMs,
+        title: 'Human Approval Gate',
+        appName: 'Echoform Approvals',
+        actionType: 'decision',
+        visualObservation: 'Pause workflow for operator approval.',
+        voiceIntent: 'Require Maker-Checker sign-off before proceeding.',
+        inputValues: ['approval:required'],
+        confidence: 1,
+      };
+    case 'notify_alert':
+      return {
+        id,
+        index,
+        timestampMs,
+        title: 'Send Notification / Alert',
+        appName: 'Echoform Alerts',
+        actionType: 'other',
+        visualObservation: 'Deliver run summary notification.',
+        voiceIntent: 'Alert operator when this step completes.',
+        confidence: 1,
+      };
+  }
+}
+
 export function UnderstandingView({
   session,
   connectors = [],
@@ -141,6 +432,7 @@ export function UnderstandingView({
   onBuildAgentDirect,
   onBackToCapture,
   onOpenConnectors,
+  onConnectorsChanged,
   onOpenSettings,
   onToast,
 }: UnderstandingViewProps) {
@@ -209,6 +501,34 @@ export function UnderstandingView({
   const [isSaving, setIsSaving] = useState(false);
   const [isReanalyzing, setIsReanalyzing] = useState(false);
   const [isBuildingDirect, setIsBuildingDirect] = useState(false);
+  const [selectedCanvasStepId, setSelectedCanvasStepId] = useState<
+    string | undefined
+  >(undefined);
+  const [canvasFocusTick, setCanvasFocusTick] = useState(0);
+
+  const canvasNodes = useMemo(
+    () =>
+      editableSteps.map((step, idx) =>
+        observedStepToCanvasNode(step, idx, connectors)
+      ),
+    [connectors, editableSteps]
+  );
+
+  const effectiveSelectedCanvasId = useMemo(() => {
+    if (
+      selectedCanvasStepId &&
+      editableSteps.some((s) => s.id === selectedCanvasStepId)
+    ) {
+      return selectedCanvasStepId;
+    }
+    const firstAttention = canvasNodes.find(
+      (n) =>
+        n.readiness === 'needs_outlook' ||
+        n.readiness === 'needs_api_url' ||
+        n.readiness === 'api_available'
+    );
+    return firstAttention?.id ?? editableSteps[0]?.id;
+  }, [canvasNodes, editableSteps, selectedCanvasStepId]);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
@@ -391,6 +711,224 @@ export function UnderstandingView({
     }
   };
 
+  const persistStepsImmediate = async (
+    nextSteps: ObservedStep[],
+    toastMsg: string
+  ) => {
+    const normalized = nextSteps.map((s, idx) => ({ ...s, index: idx + 1 }));
+    setDraftState({
+      key: analysisVersionKey,
+      steps: normalized,
+      editingStepId,
+      isDirty: true,
+    });
+    if (!analysis) return;
+    setIsSaving(true);
+    try {
+      const updatedAnalysis = await api.updateAnalysisSteps(session.id, {
+        steps: normalized,
+      });
+      onSessionUpdated({
+        ...session,
+        analysis: updatedAnalysis,
+      });
+      setDraftState(null);
+      onToast(toastMsg);
+    } catch (err) {
+      onToast(
+        err instanceof Error ? err.message : 'Could not persist step change.',
+        true
+      );
+    } finally {
+      setIsSaving(false);
+    }
+  };
+
+  const handleCanvasSelectNode = (nodeId: string, shouldScroll = false) => {
+    setSelectedCanvasStepId(nodeId);
+    if (shouldScroll) {
+      setCanvasFocusTick((t) => t + 1);
+    }
+    const found = editableSteps.find((s) => s.id === nodeId);
+    if (found) {
+      seekToMs(found.timestampMs);
+    }
+  };
+
+  const handleCanvasInsertStep = (
+    insertIndex: number,
+    templateId: CanvasInsertTemplateId
+  ) => {
+    const bounded = Math.max(0, Math.min(editableSteps.length, insertIndex));
+    const prevTs =
+      bounded > 0 ? editableSteps[bounded - 1].timestampMs + 2000 : currentTimeMs;
+    const newStep = createObservedStepFromTemplate(
+      templateId,
+      bounded + 1,
+      prevTs
+    );
+    const copy = [...editableSteps];
+    copy.splice(bounded, 0, newStep);
+    setSelectedCanvasStepId(newStep.id);
+    setCanvasFocusTick((t) => t + 1);
+    void persistStepsImmediate(
+      copy,
+      `Inserted "${newStep.title}" at step ${bounded + 1}.`
+    );
+  };
+
+  const handleCanvasReorderStep = (fromIndex: number, toIndex: number) => {
+    if (
+      fromIndex === toIndex ||
+      fromIndex < 0 ||
+      toIndex < 0 ||
+      fromIndex >= editableSteps.length ||
+      toIndex >= editableSteps.length
+    ) {
+      return;
+    }
+    const copy = [...editableSteps];
+    const [moved] = copy.splice(fromIndex, 1);
+    copy.splice(toIndex, 0, moved);
+    void persistStepsImmediate(
+      copy,
+      `Moved "${moved.title}" to step ${toIndex + 1}.`
+    );
+  };
+
+  const handleCanvasDeleteStep = (stepId: string) => {
+    if (editableSteps.length <= 1) {
+      onToast('At least 1 step is required in the workflow.', true);
+      return;
+    }
+    const target = editableSteps.find((s) => s.id === stepId);
+    if (!target) return;
+    const remaining = editableSteps.filter((s) => s.id !== stepId);
+    setSelectedCanvasStepId(remaining[0]?.id);
+    void persistStepsImmediate(remaining, `Removed step "${target.title}".`);
+  };
+
+  const handleCanvasApplyPatch = async (
+    stepId: string,
+    patch: NodeInspectorPatch
+  ) => {
+    const target = editableSteps.find((s) => s.id === stepId);
+    if (!target) return;
+
+    let nextActionType: StepActionType = target.actionType;
+    let nextAppName = patch.appName ?? target.appName;
+    let nextProcessName = target.processName;
+    let nextTargetElement =
+      patch.targetElement !== undefined
+        ? patch.targetElement
+        : target.targetElement;
+    const metaUpdates: Record<string, string | undefined> = {};
+    let toastMsg = `Updated "${patch.title ?? target.title}".`;
+
+    if (patch.mode === 'outlook_com') {
+      nextActionType =
+        target.actionType === 'api_call' ? 'click' : target.actionType;
+      nextAppName = 'Microsoft Outlook';
+      nextProcessName = 'OUTLOOK.EXE · outlook_com';
+      metaUpdates['strategy:'] = 'outlook_com';
+      metaUpdates['connectorId:'] = undefined;
+      metaUpdates['httpTarget:'] = undefined;
+      metaUpdates['httpMethod:'] = undefined;
+      if (patch.senderQuery !== undefined) {
+        metaUpdates['sender:'] = patch.senderQuery || undefined;
+      }
+      if (patch.targetFolder !== undefined) {
+        metaUpdates['folder:'] = patch.targetFolder || undefined;
+        if (patch.targetFolder) {
+          nextTargetElement = `Folder: ${patch.targetFolder}`;
+        }
+      }
+      if (patch.moveAll !== undefined) {
+        metaUpdates['scope:'] = patch.moveAll ? 'all' : 'latest';
+      }
+      toastMsg = `Bound "${target.title}" to Classic Outlook Desktop (COM).`;
+    } else if (patch.mode === 'windows_uia') {
+      nextActionType =
+        target.actionType === 'api_call' ? 'click' : target.actionType;
+      nextProcessName = 'Windows UIA · windows_uia';
+      metaUpdates['strategy:'] = 'windows_uia';
+      metaUpdates['connectorId:'] = undefined;
+      metaUpdates['httpTarget:'] = undefined;
+      metaUpdates['httpMethod:'] = undefined;
+      toastMsg = `Configured "${target.title}" for Desktop Screen (Windows UIA).`;
+    } else if (patch.mode === 'rest_api') {
+      nextActionType = 'api_call';
+      nextProcessName = patch.boundConnector
+        ? `API: ${patch.boundConnector.name}`
+        : 'REST API';
+      metaUpdates['strategy:'] = 'api_connector';
+      metaUpdates['connectorId:'] = patch.connectorId || undefined;
+      metaUpdates['httpMethod:'] = (patch.httpMethod || 'POST').toUpperCase();
+      metaUpdates['httpTarget:'] = patch.httpTarget || undefined;
+      if (patch.httpTarget) {
+        nextTargetElement = patch.httpTarget;
+      }
+      toastMsg = patch.boundConnector
+        ? `Bound "${target.title}" to API "${patch.boundConnector.name}".`
+        : `Updated REST API settings for "${target.title}".`;
+    } else {
+      if (patch.senderQuery !== undefined) {
+        metaUpdates['sender:'] = patch.senderQuery || undefined;
+      }
+      if (patch.targetFolder !== undefined) {
+        metaUpdates['folder:'] = patch.targetFolder || undefined;
+      }
+      if (patch.moveAll !== undefined) {
+        metaUpdates['scope:'] = patch.moveAll ? 'all' : 'latest';
+      }
+    }
+
+    if (patch.condition !== undefined) {
+      metaUpdates['condition:'] = patch.condition || undefined;
+    }
+    if (patch.requiresHumanApproval !== undefined) {
+      metaUpdates['approval:'] = patch.requiresHumanApproval
+        ? 'required'
+        : undefined;
+    }
+
+    const updatedStep: ObservedStep = {
+      ...target,
+      title: patch.title !== undefined ? patch.title : target.title,
+      voiceIntent:
+        patch.subtitle !== undefined ? patch.subtitle : target.voiceIntent,
+      appName: nextAppName,
+      actionType: nextActionType,
+      processName: nextProcessName,
+      windowTitle:
+        patch.windowTitle !== undefined ? patch.windowTitle : target.windowTitle,
+      targetElement: nextTargetElement,
+      keyboardShortcut:
+        patch.hotkey !== undefined ? patch.hotkey : target.keyboardShortcut,
+      inputValues: upsertObservedMeta(target.inputValues, metaUpdates),
+    };
+
+    const nextSteps = editableSteps.map((s) =>
+      s.id === stepId ? updatedStep : s
+    );
+    await persistStepsImmediate(nextSteps, toastMsg);
+  };
+
+  const handleCopilotEditSession = async (instruction: string) => {
+    const res = await api.copilotEditSession(session.id, instruction);
+    onSessionUpdated(res.session);
+    setDraftState(null);
+    if (res.changedStepId) {
+      setSelectedCanvasStepId(res.changedStepId);
+      setCanvasFocusTick((t) => t + 1);
+    }
+    onToast(res.summary);
+    return {
+      summary: res.summary,
+      changedStepId: res.changedStepId,
+    };
+  };
+
   const handleProceedClick = async () => {
     if (isDirty) {
       const saved = await handleSaveSteps();
@@ -554,7 +1092,7 @@ export function UnderstandingView({
         </div>
       </section>
 
-      {/* Prominent Full-Width Visual Workflow Map right at the top of Step 2 */}
+      {/* Prominent Full-Width Interactive Horizontal Workflow Studio right at the top of Step 2 */}
       <section
         id="visual-workflow-map-section"
         className="panel wf-map-featured"
@@ -562,10 +1100,10 @@ export function UnderstandingView({
       >
         <div className="panel-header">
           <div>
-            <div className="panel-title">Visual Workflow Map</div>
+            <div className="panel-title">Interactive Workflow Studio</div>
             <div className="panel-subtitle">
-              End-to-end steps extracted for your automation — click any node to
-              inspect or switch a step to a direct REST / Graph / MCP API
+              Review observed steps visually, bind Outlook COM or REST APIs in 1
+              click, insert steps on any wire, or edit with Setup Copilot
             </div>
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
@@ -582,95 +1120,44 @@ export function UnderstandingView({
             )}
           </div>
         </div>
-        <div className="panel-body">
-          {editableSteps.length === 0 ? (
-            <div style={{ fontSize: '0.82rem', color: 'var(--ink-muted)' }}>
-              No workflow steps yet. Add a step below or re-analyze to render the flow.
-            </div>
-          ) : (
-            <div className="wf-flow-track">
-              <div className="wf-flow-item">
-                <div className="wf-flow-endpoint-pill">
-                  <span>START</span>
-                  <span style={{ fontSize: '0.62rem', color: 'var(--ink-muted)' }}>
-                    Trigger
-                  </span>
-                </div>
-                <span className="wf-flow-arrow" aria-hidden="true">
-                  <ArrowRight size={15} />
-                </span>
-              </div>
+        <div className="panel-body" style={{ padding: 14 }}>
+          <div className="hwf-studio">
+            <WorkflowSetupCopilot
+              mode="observed"
+              nodes={canvasNodes}
+              selectedNodeId={effectiveSelectedCanvasId}
+              connectors={connectors}
+              session={session}
+              onFocusNode={(nodeId) => handleCanvasSelectNode(nodeId, true)}
+              onApplyNodePatch={handleCanvasApplyPatch}
+              onReorderStep={handleCanvasReorderStep}
+              onDeleteStep={handleCanvasDeleteStep}
+              onCopilotSubmit={handleCopilotEditSession}
+              onConnectorsChanged={onConnectorsChanged}
+              onToast={onToast}
+            />
 
-              {editableSteps.map((step, idx) => {
-                const isActive = activeStepId === step.id;
-                const isApi = step.actionType === 'api_call';
-                const hasMeaningfulVoice =
-                  Boolean(step.voiceIntent) &&
-                  step.voiceIntent !== 'Explained by operator.';
-                return (
-                  <div key={`flow-${step.id}`} className="wf-flow-item">
-                    <button
-                      type="button"
-                      className={`wf-flow-node ${isActive ? 'is-active' : ''} ${
-                        isApi ? 'is-api' : ''
-                      }`}
-                      onClick={() => seekToMs(step.timestampMs)}
-                    >
-                      <div className="wf-flow-node-top">
-                        <span className="step-index-badge">
-                          {String(idx + 1).padStart(2, '0')}
-                        </span>
-                        <span
-                          className={`tag ${isApi ? 'tag-ready' : 'tag-slate'}`}
-                          style={{ fontSize: '0.63rem' }}
-                        >
-                          {isApi ? 'API / HTTP' : formatCategoryLabel(step.actionType)}
-                        </span>
-                      </div>
-                      <div className="wf-flow-node-title">{step.title}</div>
-                      <div className="wf-flow-node-voice">
-                        {hasMeaningfulVoice
-                          ? step.voiceIntent
-                          : step.visualObservation}
-                      </div>
-                      <div className="wf-flow-node-foot">
-                        <span
-                          className="mono"
-                          style={{
-                            fontSize: '0.64rem',
-                            color: 'var(--ink-secondary)',
-                            overflow: 'hidden',
-                            textOverflow: 'ellipsis',
-                            whiteSpace: 'nowrap',
-                          }}
-                        >
-                          {step.appName}
-                        </span>
-                        <span
-                          className="mono"
-                          style={{ fontSize: '0.63rem', color: 'var(--ink-muted)' }}
-                        >
-                          {formatShortTs(step.timestampMs)}
-                        </span>
-                      </div>
-                    </button>
-                    <span className="wf-flow-arrow" aria-hidden="true">
-                      <ArrowRight size={15} />
-                    </span>
-                  </div>
-                );
-              })}
-
-              <div className="wf-flow-item">
-                <div className="wf-flow-endpoint-pill is-end">
-                  <span>RUN LIVE</span>
-                  <span style={{ fontSize: '0.62rem', opacity: 0.85 }}>
-                    Step 3
-                  </span>
-                </div>
-              </div>
-            </div>
-          )}
+            <HorizontalWorkflowCanvas
+              mode="observed"
+              nodes={canvasNodes}
+              triggerTitle="Workflow Trigger"
+              triggerSubtitle={
+                analysis.detectedPlatform === 'desktop'
+                  ? 'Desktop Recording & Voice'
+                  : `${analysis.detectedPlatform} Workflow`
+              }
+              completeTitle="Build & Run Live"
+              completeSubtitle="Promote to Step 3 Runner"
+              selectedNodeId={effectiveSelectedCanvasId}
+              focusRequestTick={canvasFocusTick}
+              nodeIdPrefix="wf-step-node-"
+              actionBtnIdPrefix="btn-wf-configure-"
+              onSelectNode={(nodeId) => handleCanvasSelectNode(nodeId, false)}
+              onConfigureNode={(nodeId) => handleCanvasSelectNode(nodeId, true)}
+              onInsertStep={handleCanvasInsertStep}
+              onReorderStep={handleCanvasReorderStep}
+            />
+          </div>
         </div>
       </section>
 

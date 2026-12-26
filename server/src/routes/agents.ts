@@ -19,6 +19,7 @@ import {
   AGENT_ARCHETYPE_CATALOG,
   createUniversalAgent,
 } from '../services/universalAgentCatalog.js';
+import { applyAgentCopilotEdit } from '../services/workflowCopilot.js';
 
 function paramStr(val: string | string[] | undefined): string {
   return Array.isArray(val) ? (val[0] ?? '') : (val ?? '');
@@ -166,6 +167,14 @@ const MATERIAL_PATCH_KEYS = [
 
 const promoteAgentSchema = z.object({
   targetEnvironment: z.enum(['draft', 'staging', 'production']),
+});
+
+const copilotEditSchema = z.object({
+  instruction: z
+    .string()
+    .trim()
+    .min(2, 'Copilot instruction must be at least 2 characters')
+    .max(1500, 'Copilot instruction must be at most 1500 characters'),
 });
 
 const runAgentSchema = z.object({
@@ -423,6 +432,108 @@ export function createAgentsRouter(db: ClonerDatabase): Router {
       }
 
       res.json(updated);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // POST /api/agents/:agentId/copilot-edit (Workflow Setup Copilot natural-language edit in Arabic/English)
+  router.post('/:agentId/copilot-edit', async (req, res, next) => {
+    try {
+      const actor = await resolveVerifiedActor(req, db);
+      await forbidAuditorRole(actor, db, 'edit agent blueprints with copilot');
+
+      const agentId = paramStr(req.params.agentId);
+      const existing = await db.getAgent(agentId);
+      if (!existing) {
+        res.status(404).json({ error: 'Agent not found' });
+        return;
+      }
+
+      const parsed = copilotEditSchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        res.status(400).json({
+          error: parsed.error.issues[0]?.message ?? 'Invalid copilot edit instruction',
+        });
+        return;
+      }
+
+      const [connectors, settings] = await Promise.all([
+        db.listConnectors(),
+        db.getInternalSettings(),
+      ]);
+
+      const editResult = await applyAgentCopilotEdit(
+        existing,
+        parsed.data.instruction,
+        connectors,
+        settings
+      );
+
+      const validatedBlueprint = z.array(blueprintStepSchema).min(1).max(100).safeParse(
+        editResult.blueprint.map((step, idx) => ({
+          ...step,
+          order: idx + 1,
+        }))
+      );
+      if (!validatedBlueprint.success) {
+        res.status(400).json({
+          error:
+            validatedBlueprint.error.issues[0]?.message ??
+            'Copilot produced an invalid blueprint step payload',
+        });
+        return;
+      }
+
+      const demotedToDraft = existing.environment !== 'draft';
+      const patchPayload: Partial<import('@cloner/shared').AgentSpec> & { createdById?: string } = {
+        blueprint: validatedBlueprint.data,
+        ...(editResult.tools ? { tools: editResult.tools } : {}),
+        ...(demotedToDraft
+          ? {
+              environment: 'draft',
+              approvedBy: undefined,
+              createdBy: actor.name,
+              createdById: actor.id,
+            }
+          : {}),
+      };
+
+      const updated = await db.updateAgent(agentId, patchPayload);
+      if (!updated) {
+        res.status(404).json({ error: 'Agent not found' });
+        return;
+      }
+
+      await appendAudit(db, {
+        actorId: actor.id,
+        actorName: actor.name,
+        actorRole: actor.role,
+        appSource: 'workforce',
+        action: 'agent.copilot_edited',
+        resourceType: 'agent',
+        resourceId: updated.id,
+        summary: demotedToDraft
+          ? `Workflow Copilot edited "${updated.name}" (${editResult.summary}) — reset ${existing.environment.toUpperCase()} → DRAFT and cleared prior production approval.`
+          : `Workflow Copilot edited "${updated.name}": ${editResult.summary}`,
+        outcome: demotedToDraft ? 'warning' : 'success',
+        metadata: {
+          instruction: parsed.data.instruction.slice(0, 300),
+          stepCount: updated.blueprint.length,
+          changedStepId: editResult.changedStepId,
+          demotedToDraft,
+          previousEnvironment: existing.environment,
+          previousApprovedBy: existing.approvedBy,
+          version: updated.version,
+        },
+      });
+
+      res.json({
+        agent: updated,
+        summary: editResult.summary,
+        ...(editResult.changedStepId ? { changedStepId: editResult.changedStepId } : {}),
+        demotedToDraft,
+      });
     } catch (err) {
       next(err);
     }

@@ -553,6 +553,18 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
+  copilotEditSession: (sessionId: string, instruction: string) =>
+    apiRequest<{
+      session: RecordingSession;
+      analysis: WorkflowAnalysis;
+      summary: string;
+      changedStepId?: string;
+    }>(p`/sessions/${sessionId}/copilot-edit`, {
+      method: 'POST',
+      body: JSON.stringify({ instruction }),
+      timeoutMs: LONG_TIMEOUT_MS,
+    }),
+
   // Stage 3: Clarifying Interview
   generateQuestions: (sessionId: string, options?: { followUp?: boolean }) =>
     apiRequest<{
@@ -634,6 +646,18 @@ export const api = {
     apiRequest<AgentSpec>(p`/agents/${agentId}`, {
       method: 'PATCH',
       body: JSON.stringify(payload),
+    }),
+
+  copilotEditAgent: (agentId: string, instruction: string) =>
+    apiRequest<{
+      agent: AgentSpec;
+      summary: string;
+      changedStepId?: string;
+      demotedToDraft?: boolean;
+    }>(p`/agents/${agentId}/copilot-edit`, {
+      method: 'POST',
+      body: JSON.stringify({ instruction }),
+      timeoutMs: LONG_TIMEOUT_MS,
     }),
 
   promoteAgent: (agentId: string, targetEnvironment: AgentLifecycleStage) =>
