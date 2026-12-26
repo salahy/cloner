@@ -24,7 +24,7 @@
   6. **Universal MCP Tool-Calling Specialist** (real **Model Context Protocol JSON-RPC 2.0 client** with `tools/list` discovery and `tools/call` invocation + built-in banking MCP server at `/api/mcp/demo`)
   7. **Multi-Agent Orchestrator & Supervisor** (`agent.delegate` with recursion depth protection)
   8. **Desktop UIA / VDI & Mobile Worker Agent** (`desktop.action`, `mobile.action`, structured `# ECHOFORM_RPA_SPEC:` payloads, and SQLite **Desktop Worker Job Queue** at `/api/worker/jobs`)
-- **Visual Fast-Cursor & UIA Execution Replay Stage**: Built right into the **Run & Test Console** — distinguishes **Headless API / MCP (0 Mouse Hijack)** steps from **Desktop UIA · Cursor & Keyboard** steps, replays every step with **`1× Normal`** or **`3× Fast Cursor`** animated glide/click visualization, displays hotkey badges and linked captured frames, and monitors queued/claimed/completed **Desktop/VDI Worker Jobs**.
+- **Twin-Cursor & Skydive Co-Working Stage**: Built right into the **Run & Test Console** — renders named, colored second AI cursors with circular click ripples, dashed UIA bounding boxes, **`Act (Zero-Steal UIA)`** vs. **`Guide / Point`** modes, **`Deliberate` / `Balanced` / `Fast`** speeds, a live **3-Agent Twin-Cursor Demo** (operating across `LoanDeskPro.exe`, `Pricing_Model_Q4.xlsm`, and `CoreBank Terminal` simultaneously while your own mouse stays free), and the **Desktop/VDI Worker Queue**.
 - **Enterprise Admin & Connectors Hub**: 7 pre-configured Vault-backed enterprise connectors + custom MCP server registry, HashiCorp Vault KV v2 live secret resolution (`VAULT_ADDR` / `VAULT_TOKEN`), risk tiers, egress domain allowlists, and rate limits.
 - **Security, SSO, Governance & Audit**:
   - **AES-256-GCM Encryption at Rest** (`ECHOFORM_MASTER_KEY`), **`scrypt` Password Auth & Signed `HttpOnly` Cookies** (`ECHOFORM_AUTH_MODE=enforced`), and **OIDC / Entra ID / Okta SSO** (`/api/auth/oidc/status`, `/start`, `/callback`).
@@ -65,16 +65,18 @@ cd ..
 # 1. Launch Echoform Capture (records real screen, Excel/.exe UIA focus, hotkeys Ctrl+Shift+R / Ctrl+Shift+M)
 npm run desktop:capture
 
-# 2. Launch Echoform Workforce in Safe Ack Mode (default — no OS mouse movement)
-npm run desktop:workforce
+# 2. Try the Full-Screen Transparent Click-Through 3-Agent Twin-Cursor Demo (your real mouse stays 100% free!)
+npm run desktop:twin-demo
 
-# 3. Launch Echoform Workforce with OPT-IN Live Windows Win32/UIA Smooth-Cursor Worker
-#    Moves real Windows cursor smoothly across 16 ease-out steps onto matched UIA controls, clicks,
-#    and sends recorded hotkeys/values on LIVE jobs ONLY.
+# 3. Launch Echoform Workforce with OPT-IN Zero-Hijack Twin-Cursor Windows UIA Worker
+#    Phase A: Glides a transparent second AI cursor overlay to the target UIA control (physical mouse untouched).
+#    Phase B: In Act mode, tries background UIA Invoke/Value/Toggle first (0 mouse steal), falling back to a
+#             <40ms human-idle micro-slice borrow & immediate restore only if needed. In Guide mode, highlights
+#             and shows a floating teaching callout without clicking.
 #    EMERGENCY KILL-SWITCH ANYTIME: Press Ctrl+Shift+X
 npm run desktop:workforce:live
 ```
-> **Note**: Only jobs dispatched in **Live Execution** mode with `# ECHOFORM_RPA_SPEC: {"executionMode":"live", ...}` trigger OS cursor/UIA actions. Sensitive blocklisted apps (`1Password`, `KeePass`, `Bitwarden`, `CyberArk`, `Keychain Access`) always abort OS input automatically. For live word-by-word voice transcription without an API key, record in Chrome/Edge at `http://localhost:4100/capture`; in Electron Desktop, set `GEMINI_API_KEY` or `OPENAI_API_KEY` (with `redacted_cloud` or `standard_cloud`) for automatic server-side transcription.
+> **Note**: Only jobs dispatched in **Live Execution** mode with `# ECHOFORM_RPA_SPEC: {"executionMode":"live", ...}` trigger OS overlay/UIA actions. Sensitive blocklisted apps (`1Password`, `KeePass`, `Bitwarden`, `CyberArk`, `Keychain Access`) always abort OS input automatically. For live word-by-word voice transcription without an API key, record in Chrome/Edge at `http://localhost:4100/capture`; in Electron Desktop, set `GEMINI_API_KEY` or `OPENAI_API_KEY` (with `redacted_cloud` or `standard_cloud`) for automatic server-side transcription.
 
 ### Option C: Production Docker Deployment
 ```bash

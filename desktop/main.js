@@ -22,6 +22,7 @@ const CLI_APP_ARG = getCliArgValue('--app=');
 const CLI_DEV = process.argv.includes('--dev');
 const CLI_WORKER = process.argv.includes('--worker');
 const CLI_LIVE_EXEC = process.argv.includes('--live-exec');
+const CLI_TWIN_DEMO = process.argv.includes('--twin-demo');
 
 const APP_MODE =
   (CLI_APP_ARG || process.env.ECHOFORM_APP || 'capture').toLowerCase() ===
@@ -67,6 +68,8 @@ const DEFAULT_SENSITIVE_BLOCKLIST = [
 ];
 
 let mainWindow = null;
+let overlayWindow = null;
+let overlayReady = false;
 let serverProcess = null;
 let isMiniMode = false;
 let normalBounds = null;
@@ -75,6 +78,8 @@ let workerPollTimer = null;
 let workerPollInFlight = false;
 let liveDesktopExecution =
   CLI_LIVE_EXEC || process.env.ECHOFORM_DESKTOP_EXECUTE === '1';
+let overlayMode = 'act';
+let overlayActionSpeed = 'fast';
 
 function matchSensitiveBlocklist(appName, windowTitle) {
   const haystack = `${appName || ''} ${windowTitle || ''}`.toLowerCase();
@@ -531,6 +536,119 @@ function parseRpaSpec(actionScript) {
   }
 }
 
+function speedDelayMs(speed) {
+  if (speed === 'deliberate') return 850;
+  if (speed === 'balanced') return 420;
+  return 190;
+}
+
+function sleepMs(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function ensureOverlayWindow() {
+  if (overlayWindow && !overlayWindow.isDestroyed()) {
+    return overlayWindow;
+  }
+  const { bounds } = screen.getPrimaryDisplay();
+  overlayReady = false;
+  overlayWindow = new BrowserWindow({
+    x: bounds.x,
+    y: bounds.y,
+    width: bounds.width,
+    height: bounds.height,
+    transparent: true,
+    frame: false,
+    hasShadow: false,
+    focusable: false,
+    skipTaskbar: true,
+    alwaysOnTop: true,
+    resizable: false,
+    movable: false,
+    webPreferences: {
+      preload: path.join(__dirname, 'overlayPreload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+    },
+  });
+  overlayWindow.setAlwaysOnTop(true, 'screen-saver');
+  overlayWindow.setIgnoreMouseEvents(true, { forward: true });
+  overlayWindow.webContents.once('did-finish-load', () => {
+    overlayReady = true;
+  });
+  overlayWindow.on('closed', () => {
+    overlayWindow = null;
+    overlayReady = false;
+  });
+  void overlayWindow.loadFile(path.join(__dirname, 'overlay.html'));
+  return overlayWindow;
+}
+
+async function emitOverlayEvent(payload) {
+  try {
+    const win = ensureOverlayWindow();
+    if (!overlayReady) {
+      await new Promise((resolve) => {
+        const timer = setTimeout(resolve, 750);
+        win.webContents.once('did-finish-load', () => {
+          clearTimeout(timer);
+          overlayReady = true;
+          resolve();
+        });
+      });
+    }
+    if (win && !win.isDestroyed()) {
+      win.webContents.send('echoform:overlay-event', payload);
+    }
+  } catch {
+    // Non-blocking overlay rendering failure
+  }
+}
+
+async function runTwinCursorDesktopDemo() {
+  const { bounds } = screen.getPrimaryDisplay();
+  const w = bounds.width || 1280;
+  const h = bounds.height || 720;
+  const agents = [
+    { cursorId: 'demo-fc', label: '[FC] Credit Sentinel', color: '#D9381E', offsetX: 0.24, offsetY: 0.30 },
+    { cursorId: 'demo-wr', label: '[WR] Wire Sentinel', color: '#1D6F52', offsetX: 0.56, offsetY: 0.38 },
+    { cursorId: 'demo-sw', label: '[SW] SWIFT MCP', color: '#2C4A6E', offsetX: 0.38, offsetY: 0.62 },
+  ];
+  const waypoints = [
+    { dx: 0.0, dy: 0.0, note: 'Inspecting window' },
+    { dx: 0.14, dy: -0.06, note: 'Checking field' },
+    { dx: 0.08, dy: 0.12, note: 'Validating value' },
+    { dx: -0.08, dy: 0.09, note: 'Cross-app sync' },
+    { dx: 0.12, dy: 0.02, note: 'UIA Invoke' },
+    { dx: -0.04, dy: -0.08, note: 'Complete' },
+  ];
+
+  for (let i = 0; i < waypoints.length; i += 1) {
+    const wp = waypoints[i];
+    for (const ag of agents) {
+      const tx = Math.round(bounds.x + w * Math.min(0.86, Math.max(0.12, ag.offsetX + wp.dx)));
+      const ty = Math.round(bounds.y + h * Math.min(0.84, Math.max(0.14, ag.offsetY + wp.dy)));
+      await emitOverlayEvent({
+        type: i === 4 ? 'click' : overlayMode === 'guide' ? 'guide' : 'move',
+        cursorId: ag.cursorId,
+        label: ag.label,
+        color: ag.color,
+        mode: overlayMode,
+        speed: overlayActionSpeed,
+        x: tx,
+        y: ty,
+        box: { left: tx - 68, top: ty - 22, width: 136, height: 44 },
+        callout: overlayMode === 'guide' || i === 4 ? `${ag.label}: ${wp.note}` : undefined,
+      });
+    }
+    await sleepMs(Math.max(420, speedDelayMs(overlayActionSpeed) + 260));
+  }
+  await sleepMs(900);
+  await emitOverlayEvent({ type: 'clear' });
+  return { ok: true, cursors: agents.length, physicalMouseMoved: false };
+}
+
 async function executeWin32DesktopAction(job, rpaSpec) {
   const targetApp = String(rpaSpec.appName || job.targetApp || 'Desktop Application');
   const targetWin = String(rpaSpec.windowTitle || '');
@@ -538,7 +656,8 @@ async function executeWin32DesktopAction(job, rpaSpec) {
   if (blockedSpec) {
     return {
       blocked: true,
-      mode: 'win32_live_uia',
+      mode: 'twin_cursor_uia',
+      physicalMouseMoved: false,
       reason: `Sensitive window blocklist matched "${blockedSpec}" — OS input aborted.`,
     };
   }
@@ -547,28 +666,22 @@ async function executeWin32DesktopAction(job, rpaSpec) {
   if (activeNow && activeNow.isSensitiveWindow) {
     return {
       blocked: true,
-      mode: 'win32_live_uia',
+      mode: 'twin_cursor_uia',
+      physicalMouseMoved: false,
       reason: `Active window matched sensitive blocklist "${activeNow.matchedBlocklistRule || activeNow.appName}" — OS input aborted.`,
     };
   }
 
-  // All dynamic values are read strictly from child environment variables (zero string interpolation).
-  const psScript = `
+  // Phase A: Locate target HWND & UIA control BoundingRectangle WITHOUT moving the user's real mouse.
+  const locateScript = `
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName UIAutomationClient -ErrorAction SilentlyContinue
-Add-Type -AssemblyName System.Windows.Forms -ErrorAction SilentlyContinue
 Add-Type @"
 using System;
 using System.Runtime.InteropServices;
-public class EchoformWin32 {
+public class EchoformLocate {
   [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
-  [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X; public int Y; }
-  [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
-  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
   [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
-  [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT lpPoint);
-  [DllImport("user32.dll")] public static extern bool SetCursorPos(int X, int Y);
-  [DllImport("user32.dll")] public static extern void mouse_event(uint dwFlags, int dx, int dy, uint dwData, UIntPtr dwExtraInfo);
 }
 "@
 
@@ -576,8 +689,6 @@ $targetApp = [string]($env:ECHOFORM_TARGET_APP)
 $targetProc = [string]($env:ECHOFORM_TARGET_PROC)
 $targetWin = [string]($env:ECHOFORM_TARGET_WIN)
 $targetEl = [string]($env:ECHOFORM_TARGET_EL)
-$hotkey = [string]($env:ECHOFORM_HOTKEY)
-$lookupVal = [string]($env:ECHOFORM_VALUE)
 
 $procToken = ($targetProc -replace '\\.exe$', '').Trim()
 $appToken = ($targetApp -split ' ')[0].Trim()
@@ -594,43 +705,39 @@ if (-not $match -and $appToken) {
 }
 
 if (-not $match) {
-  @{
-    mode = 'win32_live_uia'
-    windowFocused = $false
-    processName = ''
-    uiaMatched = $false
-    invokedVia = 'none'
-    reason = "No running window matched $targetApp"
-  } | ConvertTo-Json -Compress
+  @{ found = $false; reason = "No running window matched $targetApp" } | ConvertTo-Json -Compress
   exit 0
 }
 
 $hwnd = $match.MainWindowHandle
-[void][EchoformWin32]::ShowWindow($hwnd, 9)
-[void][EchoformWin32]::SetForegroundWindow($hwnd)
-Start-Sleep -Milliseconds 90
-
-$rect = New-Object EchoformWin32+RECT
-[void][EchoformWin32]::GetWindowRect($hwnd, [ref]$rect)
+$rect = New-Object EchoformLocate+RECT
+[void][EchoformLocate]::GetWindowRect($hwnd, [ref]$rect)
+$boxLeft = $rect.Left
+$boxTop = $rect.Top
+$boxWidth = [Math]::Max(80, $rect.Right - $rect.Left)
+$boxHeight = [Math]::Max(40, $rect.Bottom - $rect.Top)
 $tx = [int](($rect.Left + $rect.Right) / 2)
 $ty = [int](($rect.Top + $rect.Bottom) / 2)
 $uiaMatched = $false
-$matchedElement = $null
 
 if ($targetEl) {
   try {
     $root = [System.Windows.Automation.AutomationElement]::FromHandle($hwnd)
     if ($root) {
       $nameCond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::NameProperty, $targetEl)
-      $matchedElement = $root.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $nameCond)
-      if (-not $matchedElement) {
+      $el = $root.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $nameCond)
+      if (-not $el) {
         $idCond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::AutomationIdProperty, $targetEl)
-        $matchedElement = $root.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $idCond)
+        $el = $root.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $idCond)
       }
-      if ($matchedElement) {
+      if ($el) {
         $uiaMatched = $true
-        $b = $matchedElement.Current.BoundingRectangle
+        $b = $el.Current.BoundingRectangle
         if (-not [double]::IsInfinity($b.Width) -and $b.Width -gt 0 -and $b.Height -gt 0) {
+          $boxLeft = [int]$b.Left
+          $boxTop = [int]$b.Top
+          $boxWidth = [int]$b.Width
+          $boxHeight = [int]$b.Height
           $tx = [int]($b.Left + ($b.Width / 2))
           $ty = [int]($b.Top + ($b.Height / 2))
         }
@@ -641,92 +748,272 @@ if ($targetEl) {
   }
 }
 
-$startPt = New-Object EchoformWin32+POINT
-[void][EchoformWin32]::GetCursorPos([ref]$startPt)
-$steps = 16
-for ($i = 1; $i -le $steps; $i++) {
-  $t = $i / [double]$steps
-  $eased = 1 - [Math]::Pow(1 - $t, 3)
-  $nx = [int]($startPt.X + (($tx - $startPt.X) * $eased))
-  $ny = [int]($startPt.Y + (($ty - $startPt.Y) * $eased))
-  [void][EchoformWin32]::SetCursorPos($nx, $ny)
-  Start-Sleep -Milliseconds 14
-}
+@{
+  found = $true
+  hwnd = [int64]$hwnd
+  processName = $match.ProcessName
+  uiaMatched = $uiaMatched
+  tx = $tx
+  ty = $ty
+  boxLeft = $boxLeft
+  boxTop = $boxTop
+  boxWidth = $boxWidth
+  boxHeight = $boxHeight
+} | ConvertTo-Json -Compress
+`;
 
-$invokedVia = 'mouse_click'
-if ($matchedElement) {
+  const envPayload = {
+    ECHOFORM_TARGET_APP: targetApp,
+    ECHOFORM_TARGET_PROC: String(rpaSpec.processName || ''),
+    ECHOFORM_TARGET_WIN: targetWin,
+    ECHOFORM_TARGET_EL: String(rpaSpec.targetElement || ''),
+    ECHOFORM_HOTKEY: String(rpaSpec.hotkey || ''),
+    ECHOFORM_VALUE: String(rpaSpec.lookupValue || ''),
+  };
+
+  let located;
   try {
-    $invPat = $null
-    if ($matchedElement.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$invPat)) {
-      $invPat.Invoke()
-      $invokedVia = 'uia_invoke_pattern'
-    } else {
-      [EchoformWin32]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)
-      Start-Sleep -Milliseconds 25
-      [EchoformWin32]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
+    const rawLocate = await execPowerShellWithEnv(locateScript, envPayload, 4500);
+    located = JSON.parse(rawLocate);
+  } catch (err) {
+    return {
+      mode: 'twin_cursor_uia',
+      windowFocused: false,
+      physicalMouseMoved: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+
+  if (!located || !located.found) {
+    return {
+      mode: 'twin_cursor_uia',
+      windowFocused: false,
+      physicalMouseMoved: false,
+      invokedVia: 'none',
+      reason: (located && located.reason) || `No running window matched ${targetApp}`,
+    };
+  }
+
+  const cursorId = job.agentId || 'echoform-ai';
+  const cursorLabel = `[AI] ${targetApp}`;
+  const cursorColor = overlayMode === 'guide' ? '#B4690E' : '#D9381E';
+  const guideNote = rpaSpec.hotkey
+    ? `Pointing: ${rpaSpec.targetElement || rpaSpec.action || targetApp} · press ${rpaSpec.hotkey}`
+    : `Pointing: ${rpaSpec.targetElement || rpaSpec.action || targetApp}`;
+
+  // Glide the independent Second AI Cursor on the click-through overlay (physical mouse untouched!)
+  await emitOverlayEvent({
+    type: overlayMode === 'guide' ? 'guide' : 'move',
+    cursorId,
+    label: cursorLabel,
+    color: cursorColor,
+    mode: overlayMode,
+    speed: overlayActionSpeed,
+    x: located.tx,
+    y: located.ty,
+    box: {
+      left: located.boxLeft,
+      top: located.boxTop,
+      width: located.boxWidth,
+      height: located.boxHeight,
+    },
+    callout: overlayMode === 'guide' ? guideNote : undefined,
+  });
+  await sleepMs(speedDelayMs(overlayActionSpeed));
+
+  // Skydive Guide / Point mode: highlight and teach without clicking!
+  if (overlayMode === 'guide') {
+    await sleepMs(2200);
+    return {
+      mode: 'skydive_guide_overlay',
+      windowFocused: false,
+      physicalMouseMoved: false,
+      processName: located.processName,
+      uiaMatched: Boolean(located.uiaMatched),
+      cursorTo: [located.tx, located.ty],
+      invokedVia: 'guide_callout_only',
+    };
+  }
+
+  // Phase B: Act via Background UIA FIRST (0 physical mouse steal), else <40ms TwinCursor micro-slice save/restore
+  await emitOverlayEvent({
+    type: 'click',
+    cursorId,
+    label: cursorLabel,
+    color: cursorColor,
+    mode: 'act',
+    speed: overlayActionSpeed,
+    x: located.tx,
+    y: located.ty,
+    box: {
+      left: located.boxLeft,
+      top: located.boxTop,
+      width: located.boxWidth,
+      height: located.boxHeight,
+    },
+  });
+
+  const actScript = `
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName UIAutomationClient -ErrorAction SilentlyContinue
+Add-Type -AssemblyName System.Windows.Forms -ErrorAction SilentlyContinue
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public class EchoformAct {
+  [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X; public int Y; }
+  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+  [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+  [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT lpPoint);
+  [DllImport("user32.dll")] public static extern bool SetCursorPos(int X, int Y);
+  [DllImport("user32.dll")] public static extern void mouse_event(uint dwFlags, int dx, int dy, uint dwData, UIntPtr dwExtraInfo);
+}
+"@
+
+$hwnd = [IntPtr][int64]($env:ECHOFORM_TARGET_HWND)
+$tx = [int]($env:ECHOFORM_TX)
+$ty = [int]($env:ECHOFORM_TY)
+$targetEl = [string]($env:ECHOFORM_TARGET_EL)
+$hotkey = [string]($env:ECHOFORM_HOTKEY)
+$lookupVal = [string]($env:ECHOFORM_VALUE)
+
+$invokedVia = 'none'
+$physicalMouseMoved = $false
+$keysSent = ''
+$uiaDone = $false
+
+# Tier 1: Background UIA patterns (Invoke / Value / Toggle / SelectionItem) — ZERO physical mouse hijack!
+if ($targetEl) {
+  try {
+    $root = [System.Windows.Automation.AutomationElement]::FromHandle($hwnd)
+    if ($root) {
+      $nameCond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::NameProperty, $targetEl)
+      $el = $root.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $nameCond)
+      if (-not $el) {
+        $idCond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::AutomationIdProperty, $targetEl)
+        $el = $root.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $idCond)
+      }
+      if ($el) {
+        if ($lookupVal) {
+          $valPat = $null
+          if ($el.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$valPat)) {
+            $valPat.SetValue($lookupVal)
+            $invokedVia = 'uia_value_pattern_background'
+            $uiaDone = $true
+          }
+        }
+        $invPat = $null
+        if (-not $uiaDone -and $el.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$invPat)) {
+          $invPat.Invoke()
+          $invokedVia = 'uia_invoke_pattern_background'
+          $uiaDone = $true
+        }
+        $togPat = $null
+        if (-not $uiaDone -and $el.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref]$togPat)) {
+          $togPat.Toggle()
+          $invokedVia = 'uia_toggle_pattern_background'
+          $uiaDone = $true
+        }
+        $selPat = $null
+        if (-not $uiaDone -and $el.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$selPat)) {
+          $selPat.Select()
+          $invokedVia = 'uia_selection_pattern_background'
+          $uiaDone = $true
+        }
+      }
     }
   } catch {
-    [EchoformWin32]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)
-    Start-Sleep -Milliseconds 25
-    [EchoformWin32]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
+    $uiaDone = $false
   }
-} else {
-  [EchoformWin32]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)
-  Start-Sleep -Milliseconds 25
-  [EchoformWin32]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
 }
 
-$keysSent = ''
-if ($hotkey) {
-  $norm = $hotkey.Trim().ToLower()
-  $sendCode = switch ($norm) {
-    'ctrl+c' { '^c' }
-    'ctrl+v' { '^v' }
-    'ctrl+s' { '^s' }
-    'enter'  { '{ENTER}' }
-    'tab'    { '{TAB}' }
-    default  { '' }
+# Tier 2: TwinCursor <40ms micro-slice borrow & immediate restore (waits for human mouse idle gap first)
+if (-not $uiaDone -or $hotkey) {
+  $p1 = New-Object EchoformAct+POINT
+  $p2 = New-Object EchoformAct+POINT
+  $waited = 0
+  while ($waited -lt 1200) {
+    [void][EchoformAct]::GetCursorPos([ref]$p1)
+    Start-Sleep -Milliseconds 120
+    [void][EchoformAct]::GetCursorPos([ref]$p2)
+    if ($p1.X -eq $p2.X -and $p1.Y -eq $p2.Y) { break }
+    $waited += 120
   }
-  if ($sendCode) {
-    [System.Windows.Forms.SendKeys]::SendWait($sendCode)
-    $keysSent = $hotkey.Trim()
+
+  $origCursor = New-Object EchoformAct+POINT
+  [void][EchoformAct]::GetCursorPos([ref]$origCursor)
+  $origFg = [EchoformAct]::GetForegroundWindow()
+
+  [void][EchoformAct]::ShowWindow($hwnd, 9)
+  [void][EchoformAct]::SetForegroundWindow($hwnd)
+  if (-not $uiaDone) {
+    [void][EchoformAct]::SetCursorPos($tx, $ty)
+    [EchoformAct]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)
+    Start-Sleep -Milliseconds 15
+    [EchoformAct]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
+    $invokedVia = 'twin_cursor_micro_slice_restore'
+    $physicalMouseMoved = $true
   }
-}
-if ($lookupVal) {
-  $escaped = ($lookupVal -replace '([+^%~(){}\\[\\]])', '{$1}')
-  [System.Windows.Forms.SendKeys]::SendWait($escaped)
-  $keysSent = if ($keysSent) { "$keysSent + value" } else { 'typed_value' }
+
+  if ($hotkey) {
+    $norm = $hotkey.Trim().ToLower()
+    $sendCode = switch ($norm) {
+      'ctrl+c' { '^c' }
+      'ctrl+v' { '^v' }
+      'ctrl+s' { '^s' }
+      'enter'  { '{ENTER}' }
+      'tab'    { '{TAB}' }
+      default  { '' }
+    }
+    if ($sendCode) {
+      [System.Windows.Forms.SendKeys]::SendWait($sendCode)
+      $keysSent = $hotkey.Trim()
+    }
+  }
+  if (-not $uiaDone -and $lookupVal) {
+    $escaped = ($lookupVal -replace '([+^%~(){}\\[\\]])', '{$1}')
+    [System.Windows.Forms.SendKeys]::SendWait($escaped)
+    $keysSent = if ($keysSent) { "$keysSent + value" } else { 'typed_value' }
+  }
+
+  # Immediately restore the human's real pointer and active foreground window
+  [void][EchoformAct]::SetCursorPos($origCursor.X, $origCursor.Y)
+  if ($origFg -ne [IntPtr]::Zero) {
+    [void][EchoformAct]::SetForegroundWindow($origFg)
+  }
 }
 
 @{
-  mode = 'win32_live_uia'
+  mode = 'twin_cursor_uia'
   windowFocused = $true
-  processName = $match.ProcessName
-  uiaMatched = $uiaMatched
-  cursorFrom = @($startPt.X, $startPt.Y)
-  cursorTo = @($tx, $ty)
+  physicalMouseMoved = $physicalMouseMoved
   invokedVia = $invokedVia
   keysSent = $keysSent
 } | ConvertTo-Json -Compress
 `;
 
-  const rawOut = await execPowerShellWithEnv(
-    psScript,
+  const rawAct = await execPowerShellWithEnv(
+    actScript,
     {
-      ECHOFORM_TARGET_APP: targetApp,
-      ECHOFORM_TARGET_PROC: String(rpaSpec.processName || ''),
-      ECHOFORM_TARGET_WIN: targetWin,
-      ECHOFORM_TARGET_EL: String(rpaSpec.targetElement || ''),
-      ECHOFORM_HOTKEY: String(rpaSpec.hotkey || ''),
-      ECHOFORM_VALUE: String(rpaSpec.lookupValue || ''),
+      ...envPayload,
+      ECHOFORM_TARGET_HWND: String(located.hwnd),
+      ECHOFORM_TX: String(located.tx),
+      ECHOFORM_TY: String(located.ty),
     },
     6000
   );
 
   try {
-    return JSON.parse(rawOut);
+    const actRes = JSON.parse(rawAct);
+    return {
+      ...actRes,
+      processName: located.processName,
+      uiaMatched: Boolean(located.uiaMatched),
+      cursorTo: [located.tx, located.ty],
+    };
   } catch {
-    return { mode: 'win32_live_uia', rawOutput: rawOut };
+    return { mode: 'twin_cursor_uia', rawOutput: rawAct };
   }
 }
 
@@ -934,6 +1221,8 @@ function registerIpcHandlers() {
     workerMode: WORKER_MODE,
     workerId: WORKER_ID,
     liveDesktopExecution,
+    overlayMode,
+    overlayActionSpeed,
     platform: process.platform,
     emergencyStopHotkey: 'Ctrl+Shift+X',
   }));
@@ -944,6 +1233,25 @@ function registerIpcHandlers() {
       `[Echoform Worker] Live desktop Win32/UIA execution set to ${liveDesktopExecution}`
     );
     return { ok: true, liveDesktopExecution };
+  });
+
+  ipcMain.handle('echoform:set-overlay-config', (_event, cfg) => {
+    if (cfg && (cfg.overlayMode === 'act' || cfg.overlayMode === 'guide')) {
+      overlayMode = cfg.overlayMode;
+    }
+    if (
+      cfg &&
+      (cfg.overlayActionSpeed === 'deliberate' ||
+        cfg.overlayActionSpeed === 'balanced' ||
+        cfg.overlayActionSpeed === 'fast')
+    ) {
+      overlayActionSpeed = cfg.overlayActionSpeed;
+    }
+    return { ok: true, overlayMode, overlayActionSpeed };
+  });
+
+  ipcMain.handle('echoform:run-twin-cursor-demo', async () => {
+    return runTwinCursorDesktopDemo();
   });
 }
 
@@ -968,9 +1276,12 @@ function registerGlobalShortcuts() {
     mainWindow.webContents.send('echoform:shortcut', payload);
   });
 
-  // Emergency kill-switch: immediately disables live OS mouse/UIA execution
+  // Emergency kill-switch: immediately disables live OS mouse/UIA execution and hides AI cursors
   globalShortcut.register('CommandOrControl+Shift+X', () => {
     liveDesktopExecution = false;
+    if (overlayWindow && !overlayWindow.isDestroyed()) {
+      overlayWindow.webContents.send('echoform:overlay-event', { type: 'clear' });
+    }
     console.warn('[Echoform Worker] EMERGENCY STOP triggered via Ctrl+Shift+X — liveDesktopExecution disabled.');
     if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.webContents.send('echoform:shortcut', {
@@ -988,6 +1299,12 @@ app.whenReady().then(async () => {
   registerGlobalShortcuts();
   startDesktopWorkerPoller();
 
+  if (CLI_TWIN_DEMO) {
+    setTimeout(() => {
+      void runTwinCursorDesktopDemo();
+    }, 1200);
+  }
+
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) {
       createMainWindow();
@@ -1001,6 +1318,10 @@ app.on('will-quit', () => {
 
 app.on('before-quit', () => {
   stopDesktopWorkerPoller();
+  if (overlayWindow && !overlayWindow.isDestroyed()) {
+    overlayWindow.destroy();
+    overlayWindow = null;
+  }
   if (serverProcess && !serverProcess.killed) {
     serverProcess.kill('SIGTERM');
     serverProcess = null;

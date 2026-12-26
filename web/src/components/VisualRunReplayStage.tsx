@@ -1,6 +1,8 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import type { MouseEvent } from 'react';
 import {
   CheckCircle2,
+  Compass,
   Keyboard,
   Monitor,
   MousePointerClick,
@@ -9,6 +11,7 @@ import {
   ShieldAlert,
   ShieldCheck,
   Terminal,
+  Users,
   Zap,
 } from 'lucide-react';
 import type {
@@ -28,10 +31,15 @@ export interface VisualRunReplayStageProps {
   onToast?: (message: string, isError?: boolean) => void;
 }
 
+type OverlayMode = 'act' | 'guide';
+type ActionSpeed = 'deliberate' | 'balanced' | 'fast';
+
 interface WorkerBridgeConfig {
   workerMode: boolean;
   workerId: string;
   liveDesktopExecution: boolean;
+  overlayMode?: OverlayMode;
+  overlayActionSpeed?: ActionSpeed;
   platform: string;
   emergencyStopHotkey: string;
 }
@@ -39,7 +47,21 @@ interface WorkerBridgeConfig {
 interface EchoformWorkerBridge {
   getWorkerConfig?: () => Promise<WorkerBridgeConfig>;
   setLiveExecution?: (enable: boolean) => Promise<{ ok: boolean; liveDesktopExecution: boolean }>;
+  setOverlayConfig?: (cfg: {
+    overlayMode?: OverlayMode;
+    overlayActionSpeed?: ActionSpeed;
+  }) => Promise<{ ok: boolean; overlayMode: OverlayMode; overlayActionSpeed: ActionSpeed }>;
+  runTwinCursorDemo?: () => Promise<{ ok: boolean }>;
   onShortcut?: (cb: (event: { action: string }) => void) => () => void;
+}
+
+interface TwinCursorAgent {
+  id: string;
+  shortTag: string;
+  name: string;
+  color: string;
+  paneTitle: string;
+  waypoints: Array<{ xPct: number; yPct: number; label: string; boxPct: { l: number; t: number; w: number; h: number } }>;
 }
 
 const UI_DESKTOP_CAPABILITIES = new Set<AgentCapability>([
@@ -50,14 +72,52 @@ const UI_DESKTOP_CAPABILITIES = new Set<AgentCapability>([
   'mobile.action',
 ]);
 
-// Deterministic target coordinates inside the 1000x360 virtual workstation viewport
-const CURSOR_TARGETS: Array<{ x: number; y: number }> = [
-  { x: 245, y: 122 },
-  { x: 640, y: 148 },
-  { x: 385, y: 222 },
-  { x: 745, y: 205 },
-  { x: 520, y: 158 },
-  { x: 310, y: 196 },
+// Percentage coordinates inside the dedicated 248px-tall virtual desktop canvas
+const SINGLE_CURSOR_TARGETS: Array<{ xPct: number; yPct: number; box: { l: number; t: number; w: number; h: number } }> = [
+  { xPct: 24, yPct: 48, box: { l: 8, t: 30, w: 30, h: 36 } },
+  { xPct: 72, yPct: 38, box: { l: 52, t: 24, w: 36, h: 28 } },
+  { xPct: 68, yPct: 72, box: { l: 50, t: 58, w: 38, h: 26 } },
+  { xPct: 28, yPct: 68, box: { l: 10, t: 54, w: 34, h: 26 } },
+  { xPct: 62, yPct: 46, box: { l: 48, t: 30, w: 36, h: 30 } },
+];
+
+const TWIN_DEMO_AGENTS: TwinCursorAgent[] = [
+  {
+    id: 'demo-fc',
+    shortTag: '[FC]',
+    name: 'Credit Sentinel',
+    color: '#D9381E',
+    paneTitle: 'LoanDeskPro.exe',
+    waypoints: [
+      { xPct: 16, yPct: 38, label: 'Load #FAC-7741', boxPct: { l: 5, t: 24, w: 26, h: 24 } },
+      { xPct: 20, yPct: 62, label: 'Paste DSCR (Ctrl+V)', boxPct: { l: 5, t: 52, w: 26, h: 22 } },
+      { xPct: 18, yPct: 80, label: 'UIA Invoke: Calc', boxPct: { l: 5, t: 72, w: 26, h: 18 } },
+    ],
+  },
+  {
+    id: 'demo-wr',
+    shortTag: '[WR]',
+    name: 'Wire Sentinel',
+    color: '#1D6F52',
+    paneTitle: 'Pricing_Model_Q4.xlsm',
+    waypoints: [
+      { xPct: 50, yPct: 40, label: 'Read XLOOKUP D8', boxPct: { l: 36, t: 24, w: 27, h: 24 } },
+      { xPct: 48, yPct: 60, label: 'Check Variance', boxPct: { l: 36, t: 52, w: 27, h: 22 } },
+      { xPct: 52, yPct: 78, label: 'Mark Verified', boxPct: { l: 36, t: 72, w: 27, h: 18 } },
+    ],
+  },
+  {
+    id: 'demo-sw',
+    shortTag: '[SW]',
+    name: 'SWIFT MCP',
+    color: '#2C4A6E',
+    paneTitle: 'CoreBank Terminal',
+    waypoints: [
+      { xPct: 82, yPct: 38, label: 'Query MT103', boxPct: { l: 67, t: 24, w: 28, h: 24 } },
+      { xPct: 80, yPct: 62, label: 'Verify Cutoff', boxPct: { l: 67, t: 52, w: 28, h: 22 } },
+      { xPct: 84, yPct: 78, label: 'Sync Hold Ref', boxPct: { l: 67, t: 72, w: 28, h: 18 } },
+    ],
+  },
 ];
 
 function getWorkerBridge(): EchoformWorkerBridge | null {
@@ -80,37 +140,57 @@ function getParamString(
   return undefined;
 }
 
+function speedStepMs(speed: ActionSpeed): number {
+  if (speed === 'deliberate') return 1600;
+  if (speed === 'balanced') return 950;
+  return 480;
+}
+
+function speedGlideMs(speed: ActionSpeed): number {
+  if (speed === 'deliberate') return 820;
+  if (speed === 'balanced') return 420;
+  return 210;
+}
+
 export function VisualRunReplayStage({
   agent,
   run,
   session,
   onToast,
 }: VisualRunReplayStageProps) {
-  const [speed, setSpeed] = useState<'normal' | 'fast'>('fast');
+  const [overlayMode, setOverlayMode] = useState<OverlayMode>('act');
+  const [actionSpeed, setActionSpeed] = useState<ActionSpeed>('fast');
+  const [twinDemoActive, setTwinDemoActive] = useState(false);
+  const [twinTick, setTwinTick] = useState(0);
+
   const [activeIndex, setActiveIndex] = useState(0);
   const [isPlaying, setIsPlaying] = useState(true);
   const [clickPulseKey, setClickPulseKey] = useState(0);
   const [prevRunId, setPrevRunId] = useState(run.id);
 
+  // Live human mouse tracker inside virtual desktop surface (proves human mouse stays free)
+  const [humanPos, setHumanPos] = useState<{ x: number; y: number } | null>(null);
+  const desktopCanvasRef = useRef<HTMLDivElement | null>(null);
+
   const [workerJobs, setWorkerJobs] = useState<DesktopWorkerJob[]>([]);
   const [workerConfig, setWorkerConfig] = useState<WorkerBridgeConfig | null>(null);
   const [togglingWorker, setTogglingWorker] = useState(false);
 
-  // Reset replay automatically whenever a new run is selected/launched
   if (run.id !== prevRunId) {
     setPrevRunId(run.id);
     setActiveIndex(0);
     setIsPlaying(true);
+    setTwinDemoActive(false);
     setClickPulseKey((k) => k + 1);
   }
 
   const totalSteps = run.steps.length;
-  const stepDelayMs = speed === 'fast' ? 550 : 1500;
-  const cursorTransitionMs = speed === 'fast' ? 280 : 620;
+  const stepDelayMs = speedStepMs(actionSpeed);
+  const cursorGlideMs = speedGlideMs(actionSpeed);
 
-  // Replay timer loop
+  // Single-run replay timer
   useEffect(() => {
-    if (!isPlaying || totalSteps === 0) return;
+    if (twinDemoActive || !isPlaying || totalSteps === 0) return;
     const timer = window.setTimeout(() => {
       if (activeIndex + 1 < totalSteps) {
         setActiveIndex((prev) => prev + 1);
@@ -120,7 +200,17 @@ export function VisualRunReplayStage({
       }
     }, stepDelayMs);
     return () => window.clearTimeout(timer);
-  }, [activeIndex, isPlaying, stepDelayMs, totalSteps]);
+  }, [activeIndex, isPlaying, stepDelayMs, totalSteps, twinDemoActive]);
+
+  // 3-Agent Twin-Cursor simultaneous demo timer
+  useEffect(() => {
+    if (!twinDemoActive) return;
+    const timer = window.setInterval(() => {
+      setTwinTick((t) => t + 1);
+      setClickPulseKey((k) => k + 1);
+    }, Math.max(700, stepDelayMs + 250));
+    return () => window.clearInterval(timer);
+  }, [stepDelayMs, twinDemoActive]);
 
   // Poll Desktop/VDI worker queue jobs linked to this run
   useEffect(() => {
@@ -145,7 +235,7 @@ export function VisualRunReplayStage({
     };
   }, [run.id]);
 
-  // Read native Electron Desktop worker config if running inside Echoform Desktop
+  // Load native Electron Desktop worker & overlay config if present
   useEffect(() => {
     const bridge = getWorkerBridge();
     if (!bridge?.getWorkerConfig) return;
@@ -153,14 +243,26 @@ export function VisualRunReplayStage({
     void bridge
       .getWorkerConfig()
       .then((cfg) => {
-        if (!cancelled) setWorkerConfig(cfg);
+        if (cancelled) return;
+        setWorkerConfig(cfg);
+        if (cfg.overlayMode === 'act' || cfg.overlayMode === 'guide') {
+          setOverlayMode(cfg.overlayMode);
+        }
+        if (
+          cfg.overlayActionSpeed === 'deliberate' ||
+          cfg.overlayActionSpeed === 'balanced' ||
+          cfg.overlayActionSpeed === 'fast'
+        ) {
+          setActionSpeed(cfg.overlayActionSpeed);
+        }
       })
       .catch(() => {});
 
     const unsub = bridge.onShortcut?.((ev) => {
       if (ev.action === 'emergency-stop-worker') {
         setWorkerConfig((prev) => (prev ? { ...prev, liveDesktopExecution: false } : prev));
-        onToast?.('Emergency Stop (Ctrl+Shift+X): Live Windows cursor execution disabled.', true);
+        setTwinDemoActive(false);
+        onToast?.('Emergency Stop (Ctrl+Shift+X): Live Windows cursor & overlay cleared.', true);
       }
     });
     return () => {
@@ -168,6 +270,37 @@ export function VisualRunReplayStage({
       unsub?.();
     };
   }, [onToast]);
+
+  const handleSetOverlayMode = (nextMode: OverlayMode) => {
+    setOverlayMode(nextMode);
+    const bridge = getWorkerBridge();
+    if (bridge?.setOverlayConfig) {
+      void bridge.setOverlayConfig({ overlayMode: nextMode });
+    }
+  };
+
+  const handleSetActionSpeed = (nextSpeed: ActionSpeed) => {
+    setActionSpeed(nextSpeed);
+    const bridge = getWorkerBridge();
+    if (bridge?.setOverlayConfig) {
+      void bridge.setOverlayConfig({ overlayActionSpeed: nextSpeed });
+    }
+  };
+
+  const handleToggleTwinDemo = () => {
+    const next = !twinDemoActive;
+    setTwinDemoActive(next);
+    if (next) {
+      setIsPlaying(false);
+      setTwinTick(0);
+      setClickPulseKey((k) => k + 1);
+      const bridge = getWorkerBridge();
+      if (bridge?.runTwinCursorDemo) {
+        void bridge.runTwinCursorDemo();
+        onToast?.('Launched 3-agent full-screen Twin-Cursor desktop overlay demo (physical mouse untouched).');
+      }
+    }
+  };
 
   const handleToggleLiveDesktop = async () => {
     const bridge = getWorkerBridge();
@@ -179,14 +312,23 @@ export function VisualRunReplayStage({
       setWorkerConfig({ ...workerConfig, liveDesktopExecution: res.liveDesktopExecution });
       onToast?.(
         res.liveDesktopExecution
-          ? `Live Windows Mouse/UIA execution ENABLED. Press ${workerConfig.emergencyStopHotkey} anytime to emergency-stop.`
-          : 'Live Windows Mouse/UIA execution paused (safe acknowledgement mode).'
+          ? `Live Windows Twin-Cursor UIA execution ENABLED. Press ${workerConfig.emergencyStopHotkey} anytime to stop.`
+          : 'Live Windows Twin-Cursor UIA execution paused (safe acknowledgement mode).'
       );
     } catch {
       onToast?.('Could not update desktop worker mode.', true);
     } finally {
       setTogglingWorker(false);
     }
+  };
+
+  const handleCanvasMouseMove = (e: MouseEvent<HTMLDivElement>) => {
+    const rect = desktopCanvasRef.current?.getBoundingClientRect();
+    if (!rect || rect.width === 0 || rect.height === 0) return;
+    setHumanPos({
+      x: Math.max(0, Math.min(rect.width, e.clientX - rect.left)),
+      y: Math.max(0, Math.min(rect.height, e.clientY - rect.top)),
+    });
   };
 
   const blueprintByStepId = useMemo(() => {
@@ -207,7 +349,6 @@ export function VisualRunReplayStage({
 
   const safeIdx = totalSteps > 0 ? Math.min(activeIndex, totalSteps - 1) : 0;
   const activeStep: RunStepLog | undefined = run.steps[safeIdx];
-  const prevStepIdx = Math.max(0, safeIdx - 1);
 
   if (!activeStep) {
     return null;
@@ -231,8 +372,8 @@ export function VisualRunReplayStage({
   const hotkey = getParamString(bp?.actionParams, ['keyboardShortcut', 'hotkey']);
   const matchedKeyframe = keyframes[safeIdx] ?? keyframes[0] ?? null;
 
-  const targetCoord = CURSOR_TARGETS[safeIdx % CURSOR_TARGETS.length] ?? { x: 480, y: 170 };
-  const prevCoord = CURSOR_TARGETS[prevStepIdx % CURSOR_TARGETS.length] ?? { x: 245, y: 122 };
+  const targetCoord =
+    SINGLE_CURSOR_TARGETS[safeIdx % SINGLE_CURSOR_TARGETS.length] ?? SINGLE_CURSOR_TARGETS[0];
 
   const statusTone =
     activeStep.status === 'completed'
@@ -243,13 +384,19 @@ export function VisualRunReplayStage({
           ? { label: activeStep.status.toUpperCase(), bg: 'rgba(217, 56, 30, 0.14)', color: '#D9381E', border: 'rgba(217, 56, 30, 0.35)' }
           : { label: activeStep.status.toUpperCase(), bg: 'rgba(44, 74, 110, 0.14)', color: '#2C4A6E', border: 'rgba(44, 74, 110, 0.3)' };
 
+  const singleAccentColor =
+    overlayMode === 'guide' ? '#B4690E' : isUiDesktopStep ? '#D9381E' : '#1D6F52';
+  const agentTag = `[${agent.avatarInitials || 'AI'}] ${agent.name}`;
+
   const handleSelectStep = (idx: number) => {
+    setTwinDemoActive(false);
     setIsPlaying(false);
     setActiveIndex(idx);
     setClickPulseKey((k) => k + 1);
   };
 
   const handleReplayClick = () => {
+    setTwinDemoActive(false);
     if (isPlaying) {
       setIsPlaying(false);
       return;
@@ -265,17 +412,18 @@ export function VisualRunReplayStage({
     <section
       id="visual-run-replay-stage"
       className="panel"
-      aria-label="Visual Execution and Fast-Cursor Replay Stage"
+      aria-label="Twin-Cursor and Skydive Co-Working Stage"
     >
       <div className="panel-header" style={{ flexWrap: 'wrap', gap: 10 }}>
         <div>
           <h2 className="panel-title" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <MousePointerClick size={16} color="var(--accent-signal)" />
-            Visual Execution &amp; Fast-Cursor Replay Stage
+            Twin-Cursor &amp; Skydive Co-Working Stage
           </h2>
           <p className="panel-subtitle">
-            API/MCP steps run headlessly in milliseconds without moving your mouse; thick-client
-            desktop steps dispatch to the Windows UIA worker with visible smooth cursor glides.
+            Each AI agent gets its own named second cursor on a click-through overlay — background
+            UIA/API calls run without stealing your mouse. Move your mouse over the stage below to
+            test co-working live.
           </p>
         </div>
 
@@ -290,32 +438,32 @@ export function VisualRunReplayStage({
             }}
           >
             <Zap size={11} />
-            HEADLESS API / MCP (0 Mouse Hijack)
+            HEADLESS API / UIA (0 Mouse Hijack)
           </span>
           <span
             className="tag"
             style={{
-              background: 'rgba(44, 74, 110, 0.1)',
-              color: '#2C4A6E',
-              borderColor: 'rgba(44, 74, 110, 0.28)',
+              background: 'rgba(180, 105, 14, 0.1)',
+              color: '#B4690E',
+              borderColor: 'rgba(180, 105, 14, 0.28)',
               fontSize: '0.68rem',
             }}
           >
-            <Monitor size={11} />
-            DESKTOP UIA · CURSOR &amp; KEYBOARD
+            <Compass size={11} />
+            SKYDIVE GUIDE OVERLAY
           </span>
         </div>
       </div>
 
       <div className="panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-        {/* Controls Toolbar */}
+        {/* Controls Row 1: Play + 3-Agent Twin Demo + Skydive Mode + Action Speed */}
         <div
           style={{
             display: 'flex',
             alignItems: 'center',
             justifyContent: 'space-between',
             flexWrap: 'wrap',
-            gap: 10,
+            gap: 8,
           }}
         >
           <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
@@ -325,13 +473,24 @@ export function VisualRunReplayStage({
               className="btn btn-sm btn-primary"
               onClick={handleReplayClick}
             >
-              {isPlaying ? <Pause size={13} /> : <Play size={13} />}
-              {isPlaying ? 'Pause Replay' : 'Replay Execution'}
+              {isPlaying && !twinDemoActive ? <Pause size={13} /> : <Play size={13} />}
+              {isPlaying && !twinDemoActive ? 'Pause' : 'Replay Run'}
             </button>
 
+            <button
+              id="btn-twin-cursor-demo"
+              type="button"
+              className={`btn btn-sm ${twinDemoActive ? 'btn-signal' : ''}`}
+              onClick={handleToggleTwinDemo}
+            >
+              <Users size={13} />
+              {twinDemoActive ? 'Stop 3-Agent Demo' : '3-Agent Twin-Cursor Demo'}
+            </button>
+
+            {/* Skydive Act vs Guide/Point Toggle */}
             <div
               role="group"
-              aria-label="Replay cursor speed"
+              aria-label="Overlay interaction mode"
               style={{
                 display: 'inline-flex',
                 border: '1px solid var(--border-default)',
@@ -341,430 +500,704 @@ export function VisualRunReplayStage({
               }}
             >
               <button
-                id="btn-replay-speed-normal"
+                id="btn-overlay-mode-act"
                 type="button"
-                onClick={() => setSpeed('normal')}
+                onClick={() => handleSetOverlayMode('act')}
                 style={{
                   border: 'none',
-                  padding: '5px 10px',
-                  fontSize: '0.72rem',
+                  padding: '5px 9px',
+                  fontSize: '0.7rem',
                   fontWeight: 600,
                   cursor: 'pointer',
-                  background: speed === 'normal' ? '#171715' : 'transparent',
-                  color: speed === 'normal' ? '#F6F5F1' : 'var(--ink-secondary)',
+                  background: overlayMode === 'act' ? '#171715' : 'transparent',
+                  color: overlayMode === 'act' ? '#F6F5F1' : 'var(--ink-secondary)',
                 }}
               >
-                1× Normal
+                Act (Zero-Steal UIA)
               </button>
               <button
-                id="btn-replay-speed-fast"
+                id="btn-overlay-mode-guide"
                 type="button"
-                onClick={() => setSpeed('fast')}
+                onClick={() => handleSetOverlayMode('guide')}
                 style={{
                   border: 'none',
-                  padding: '5px 10px',
-                  fontSize: '0.72rem',
+                  padding: '5px 9px',
+                  fontSize: '0.7rem',
                   fontWeight: 600,
                   cursor: 'pointer',
-                  background: speed === 'fast' ? '#D9381E' : 'transparent',
-                  color: speed === 'fast' ? '#FFFFFF' : 'var(--ink-secondary)',
+                  background: overlayMode === 'guide' ? '#B4690E' : 'transparent',
+                  color: overlayMode === 'guide' ? '#FFFFFF' : 'var(--ink-secondary)',
                 }}
               >
-                3× Fast Cursor
+                Guide / Point
               </button>
             </div>
 
-            {workerConfig && (
-              <button
-                id="btn-toggle-live-win32"
-                type="button"
-                className={`btn btn-sm ${workerConfig.liveDesktopExecution ? 'btn-signal' : ''}`}
-                disabled={togglingWorker}
-                onClick={() => void handleToggleLiveDesktop()}
-                title={`Emergency Stop Hotkey: ${workerConfig.emergencyStopHotkey}`}
-              >
-                <ShieldCheck size={13} />
-                Live Windows Mouse/UIA Execution:{' '}
-                {workerConfig.liveDesktopExecution ? 'ON' : 'OFF'} (Emergency Stop:{' '}
-                {workerConfig.emergencyStopHotkey})
-              </button>
-            )}
+            {/* Skydive 3-tier Action Speed */}
+            <div
+              role="group"
+              aria-label="AI cursor action speed"
+              style={{
+                display: 'inline-flex',
+                border: '1px solid var(--border-default)',
+                borderRadius: 'var(--radius-sm)',
+                overflow: 'hidden',
+                background: 'var(--bg-muted)',
+              }}
+            >
+              {(['deliberate', 'balanced', 'fast'] as ActionSpeed[]).map((spd) => (
+                <button
+                  key={spd}
+                  id={`btn-replay-speed-${spd}`}
+                  type="button"
+                  onClick={() => handleSetActionSpeed(spd)}
+                  style={{
+                    border: 'none',
+                    padding: '5px 8px',
+                    fontSize: '0.7rem',
+                    fontWeight: 600,
+                    cursor: 'pointer',
+                    textTransform: 'capitalize',
+                    background:
+                      actionSpeed === spd
+                        ? spd === 'fast'
+                          ? '#D9381E'
+                          : '#171715'
+                        : 'transparent',
+                    color: actionSpeed === spd ? '#FFFFFF' : 'var(--ink-secondary)',
+                  }}
+                >
+                  {spd}
+                </button>
+              ))}
+            </div>
           </div>
 
-          <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap' }}>
-            {run.steps.map((step, idx) => (
-              <button
-                key={step.stepId}
-                type="button"
-                className="mono"
-                onClick={() => handleSelectStep(idx)}
-                style={{
-                  minWidth: 28,
-                  height: 26,
-                  padding: '0 7px',
-                  borderRadius: 6,
-                  fontSize: '0.72rem',
-                  fontWeight: 700,
-                  cursor: 'pointer',
-                  border:
-                    idx === safeIdx
-                      ? '1px solid #D9381E'
-                      : '1px solid var(--border-default)',
-                  background:
-                    idx === safeIdx
-                      ? '#171715'
-                      : step.status === 'completed'
-                        ? 'rgba(29, 111, 82, 0.12)'
-                        : step.status === 'awaiting_approval'
-                          ? 'rgba(180, 105, 14, 0.14)'
-                          : 'var(--bg-surface)',
-                  color:
-                    idx === safeIdx
-                      ? '#F6F5F1'
-                      : step.status === 'completed'
-                        ? '#1D6F52'
-                        : step.status === 'awaiting_approval'
-                          ? '#B4690E'
-                          : 'var(--ink-secondary)',
-                }}
-              >
-                {String(step.order).padStart(2, '0')}
-              </button>
-            ))}
-          </div>
+          {!twinDemoActive && (
+            <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap' }}>
+              {run.steps.map((step, idx) => (
+                <button
+                  key={step.stepId}
+                  type="button"
+                  className="mono"
+                  onClick={() => handleSelectStep(idx)}
+                  style={{
+                    minWidth: 28,
+                    height: 25,
+                    padding: '0 6px',
+                    borderRadius: 6,
+                    fontSize: '0.7rem',
+                    fontWeight: 700,
+                    cursor: 'pointer',
+                    border:
+                      idx === safeIdx
+                        ? '1px solid #D9381E'
+                        : '1px solid var(--border-default)',
+                    background:
+                      idx === safeIdx
+                        ? '#171715'
+                        : step.status === 'completed'
+                          ? 'rgba(29, 111, 82, 0.12)'
+                          : step.status === 'awaiting_approval'
+                            ? 'rgba(180, 105, 14, 0.14)'
+                            : 'var(--bg-surface)',
+                    color:
+                      idx === safeIdx
+                        ? '#F6F5F1'
+                        : step.status === 'completed'
+                          ? '#1D6F52'
+                          : step.status === 'awaiting_approval'
+                            ? '#B4690E'
+                            : 'var(--ink-secondary)',
+                  }}
+                >
+                  {String(step.order).padStart(2, '0')}
+                </button>
+              ))}
+            </div>
+          )}
         </div>
 
-        {/* Dark-Framed Virtual Workstation Execution Viewport */}
+        {/* Native Electron Desktop Live-Exec Control Banner */}
+        {workerConfig && (
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+            <button
+              id="btn-toggle-live-win32"
+              type="button"
+              className={`btn btn-sm ${workerConfig.liveDesktopExecution ? 'btn-signal' : ''}`}
+              disabled={togglingWorker}
+              onClick={() => void handleToggleLiveDesktop()}
+            >
+              <ShieldCheck size={13} />
+              Native Windows Twin-Cursor UIA:{' '}
+              {workerConfig.liveDesktopExecution ? 'ARMED (Live)' : 'SAFE ACK'} (Stop:{' '}
+              {workerConfig.emergencyStopHotkey})
+            </button>
+          </div>
+        )}
+
+        {/* Dedicated Dark-Framed Virtual Desktop Surface (separated from text footer!) */}
         <div
           style={{
-            position: 'relative',
-            minHeight: 270,
             borderRadius: 12,
             background: '#171715',
             border: '1px solid #2D2C28',
-            padding: 16,
-            overflow: 'hidden',
+            padding: 12,
             display: 'flex',
             flexDirection: 'column',
-            gap: 12,
+            gap: 10,
           }}
         >
-          {/* Workstation Window Chrome */}
+          {/* Floating Skydive-Style Top HUD Bar */}
           <div
+            className="mono"
             style={{
-              background: '#F6F5F1',
-              borderRadius: 8,
-              border: '1px solid #D8D4C9',
-              overflow: 'hidden',
               display: 'flex',
-              flexDirection: 'column',
-              minHeight: 236,
-              position: 'relative',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 8,
+              padding: '4px 10px',
+              borderRadius: 999,
+              background: '#23221E',
+              color: '#F6F5F1',
+              fontSize: '0.66rem',
+              flexWrap: 'wrap',
             }}
           >
-            {/* Title Bar */}
-            <div
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                gap: 10,
-                padding: '8px 12px',
-                background: '#ECEAE3',
-                borderBottom: '1px solid #D8D4C9',
-                flexWrap: 'wrap',
-              }}
-            >
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                <div style={{ display: 'inline-flex', gap: 5 }} aria-hidden="true">
-                  <span style={{ width: 9, height: 9, borderRadius: '50%', background: '#D9381E' }} />
-                  <span style={{ width: 9, height: 9, borderRadius: '50%', background: '#B4690E' }} />
-                  <span style={{ width: 9, height: 9, borderRadius: '50%', background: '#1D6F52' }} />
-                </div>
-                <span
-                  className="mono"
-                  style={{ fontSize: '0.76rem', fontWeight: 700, color: '#171715' }}
-                >
-                  {appName}
-                </span>
-              </div>
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+              <span
+                style={{
+                  width: 7,
+                  height: 7,
+                  borderRadius: '50%',
+                  background: overlayMode === 'guide' ? '#B4690E' : '#1D6F52',
+                }}
+              />
+              {twinDemoActive
+                ? '3-AGENT TWIN-CURSOR DEMO ACTIVE · ZERO MOUSE STEAL'
+                : `ECHOFORM OVERLAY · ${overlayMode === 'guide' ? 'GUIDE / POINT MODE' : 'BACKGROUND UIA ACT'}`}
+            </span>
+            <span style={{ opacity: 0.82 }}>
+              Your Mouse Is Free · Speed: {actionSpeed.toUpperCase()} · Stop: Ctrl+Shift+X
+            </span>
+          </div>
 
-              <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                <span
-                  className="mono"
-                  style={{
-                    fontSize: '0.66rem',
-                    fontWeight: 700,
-                    padding: '2px 7px',
-                    borderRadius: 999,
-                    background: isUiDesktopStep ? 'rgba(44, 74, 110, 0.14)' : 'rgba(29, 111, 82, 0.14)',
-                    color: isUiDesktopStep ? '#2C4A6E' : '#1D6F52',
-                    border: `1px solid ${isUiDesktopStep ? 'rgba(44, 74, 110, 0.3)' : 'rgba(29, 111, 82, 0.3)'}`,
-                  }}
-                >
-                  {isUiDesktopStep ? 'DESKTOP UIA / CURSOR' : 'DIRECT API / MCP'}
-                </span>
-                <span
-                  className="mono"
-                  style={{
-                    fontSize: '0.66rem',
-                    fontWeight: 700,
-                    padding: '2px 7px',
-                    borderRadius: 999,
-                    background: statusTone.bg,
-                    color: statusTone.color,
-                    border: `1px solid ${statusTone.border}`,
-                  }}
-                >
-                  {statusTone.label}
-                </span>
+          {/* Interactive 248px Desktop Canvas (NO paragraphs live here — zero cursor overlap!) */}
+          <div
+            ref={desktopCanvasRef}
+            onMouseMove={handleCanvasMouseMove}
+            onMouseLeave={() => setHumanPos(null)}
+            style={{
+              position: 'relative',
+              height: 248,
+              borderRadius: 8,
+              background: '#ECEAE3',
+              border: '1px solid #D8D4C9',
+              overflow: 'hidden',
+              cursor: 'crosshair',
+            }}
+          >
+            {twinDemoActive ? (
+              /* 3 Simultaneous Desktop Windows for Multi-Agent Twin-Cursor Demo */
+              <div
+                style={{
+                  display: 'grid',
+                  gridTemplateColumns: 'repeat(3, minmax(0, 1fr))',
+                  gap: 10,
+                  padding: 12,
+                  height: '100%',
+                  boxSizing: 'border-box',
+                }}
+              >
+                {TWIN_DEMO_AGENTS.map((ag) => (
+                  <div
+                    key={ag.id}
+                    style={{
+                      background: '#FFFFFF',
+                      border: '1px solid #D5D0C3',
+                      borderRadius: 8,
+                      overflow: 'hidden',
+                      display: 'flex',
+                      flexDirection: 'column',
+                    }}
+                  >
+                    <div
+                      style={{
+                        background: '#F6F5F1',
+                        borderBottom: '1px solid #DFDBD0',
+                        padding: '6px 9px',
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                      }}
+                    >
+                      <span
+                        className="mono"
+                        style={{
+                          fontSize: '0.67rem',
+                          fontWeight: 700,
+                          color: '#171715',
+                          whiteSpace: 'nowrap',
+                          overflow: 'hidden',
+                          textOverflow: 'ellipsis',
+                        }}
+                      >
+                        {ag.paneTitle}
+                      </span>
+                      <span
+                        style={{
+                          width: 8,
+                          height: 8,
+                          borderRadius: '50%',
+                          background: ag.color,
+                          flexShrink: 0,
+                        }}
+                      />
+                    </div>
+                    <div
+                      style={{
+                        flex: 1,
+                        padding: 10,
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: 8,
+                      }}
+                    >
+                      <div style={{ height: 34, borderRadius: 5, background: '#F3F1EA', border: '1px solid #E3DFD4' }} />
+                      <div style={{ height: 34, borderRadius: 5, background: '#F3F1EA', border: '1px solid #E3DFD4' }} />
+                      <div
+                        className="mono"
+                        style={{
+                          marginTop: 'auto',
+                          height: 28,
+                          borderRadius: 5,
+                          background: '#ECEAE3',
+                          border: '1px solid #D5D0C3',
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                          fontSize: '0.62rem',
+                          color: '#4C4A44',
+                        }}
+                      >
+                        UIA Target Zone
+                      </div>
+                    </div>
+                  </div>
+                ))}
               </div>
-            </div>
-
-            {/* Inner Stage Content */}
-            <div
-              style={{
-                display: 'grid',
-                gridTemplateColumns: matchedKeyframe ? 'minmax(0, 1.15fr) minmax(0, 1fr)' : '1fr',
-                gap: 14,
-                padding: 14,
-                flex: 1,
-                alignItems: 'center',
-              }}
-            >
-              {matchedKeyframe && (
+            ) : (
+              /* Single-Run Clean Desktop Window Mockup */
+              <div
+                style={{
+                  position: 'absolute',
+                  inset: 12,
+                  background: '#FFFFFF',
+                  border: '1px solid #D5D0C3',
+                  borderRadius: 8,
+                  display: 'flex',
+                  flexDirection: 'column',
+                  overflow: 'hidden',
+                }}
+              >
                 <div
                   style={{
-                    background: '#FFFFFF',
-                    border: '1px solid #DCD8CD',
-                    borderRadius: 8,
-                    padding: 6,
-                    overflow: 'hidden',
+                    background: '#F6F5F1',
+                    borderBottom: '1px solid #DFDBD0',
+                    padding: '6px 10px',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: 8,
                   }}
                 >
-                  <img
-                    src={matchedKeyframe.url}
-                    alt={matchedKeyframe.label || `Step ${activeStep.order} captured frame`}
-                    style={{
-                      width: '100%',
-                      maxHeight: 162,
-                      objectFit: 'cover',
-                      display: 'block',
-                      borderRadius: 5,
-                      opacity: 0.92,
-                    }}
-                  />
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
+                    <span style={{ width: 8, height: 8, borderRadius: '50%', background: '#D9381E' }} />
+                    <span style={{ width: 8, height: 8, borderRadius: '50%', background: '#B4690E' }} />
+                    <span style={{ width: 8, height: 8, borderRadius: '50%', background: '#1D6F52' }} />
+                    <span className="mono" style={{ fontSize: '0.72rem', fontWeight: 700, color: '#171715' }}>
+                      {appName}
+                    </span>
+                  </div>
+                  <div style={{ display: 'flex', gap: 5 }}>
+                    <span
+                      className="mono"
+                      style={{
+                        fontSize: '0.62rem',
+                        fontWeight: 700,
+                        padding: '2px 7px',
+                        borderRadius: 999,
+                        background: isUiDesktopStep ? 'rgba(44,74,110,0.12)' : 'rgba(29,111,82,0.12)',
+                        color: isUiDesktopStep ? '#2C4A6E' : '#1D6F52',
+                      }}
+                    >
+                      {isUiDesktopStep ? 'DESKTOP UIA' : 'HEADLESS API'}
+                    </span>
+                    <span
+                      className="mono"
+                      style={{
+                        fontSize: '0.62rem',
+                        fontWeight: 700,
+                        padding: '2px 7px',
+                        borderRadius: 999,
+                        background: statusTone.bg,
+                        color: statusTone.color,
+                        border: `1px solid ${statusTone.border}`,
+                      }}
+                    >
+                      {statusTone.label}
+                    </span>
+                  </div>
+                </div>
+
+                <div
+                  style={{
+                    flex: 1,
+                    display: 'grid',
+                    gridTemplateColumns: matchedKeyframe ? 'minmax(0, 1fr) minmax(0, 1fr)' : '1fr',
+                    gap: 12,
+                    padding: 12,
+                    alignItems: 'center',
+                  }}
+                >
+                  {matchedKeyframe && (
+                    <div
+                      style={{
+                        borderRadius: 6,
+                        border: '1px solid #DCD8CD',
+                        overflow: 'hidden',
+                        background: '#F6F5F1',
+                        height: 158,
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                      }}
+                    >
+                      <img
+                        src={matchedKeyframe.url}
+                        alt={matchedKeyframe.label || appName}
+                        style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block' }}
+                      />
+                    </div>
+                  )}
+
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                    <div style={{ height: 34, borderRadius: 6, background: '#F6F5F1', border: '1px solid #DFDBD0', padding: '0 10px', display: 'flex', alignItems: 'center', fontSize: '0.7rem', color: '#4C4A44' }}>
+                      <span className="mono" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                        Control: {targetElement}
+                      </span>
+                    </div>
+                    <div style={{ display: 'flex', gap: 8 }}>
+                      <div style={{ flex: 1, height: 36, borderRadius: 6, background: '#ECEAE3', border: '1px solid #D5D0C3', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: '0.7rem', fontWeight: 600, color: '#171715' }}>
+                        <Monitor size={12} style={{ marginRight: 5 }} />
+                        {overlayMode === 'guide' ? 'Highlight Region' : 'UIA Invoke Target'}
+                      </div>
+                      {hotkey && (
+                        <div className="mono" style={{ padding: '0 10px', height: 36, borderRadius: 6, background: '#171715', color: '#F6F5F1', display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: '0.68rem', fontWeight: 700 }}>
+                          <Keyboard size={11} />
+                          {hotkey}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* Animated AI Cursor Overlay Layer */}
+            {twinDemoActive ? (
+              TWIN_DEMO_AGENTS.map((ag) => {
+                const wp = ag.waypoints[twinTick % ag.waypoints.length];
+                return (
+                  <div key={ag.id} style={{ pointerEvents: 'none' }} aria-hidden="true">
+                    {/* Dashed UIA target bounding box */}
+                    <div
+                      style={{
+                        position: 'absolute',
+                        left: `${wp.boxPct.l}%`,
+                        top: `${wp.boxPct.t}%`,
+                        width: `${wp.boxPct.w}%`,
+                        height: `${wp.boxPct.h}%`,
+                        border: `2px dashed ${ag.color}`,
+                        background: `${ag.color}14`,
+                        borderRadius: 6,
+                        transition: `all ${cursorGlideMs}ms cubic-bezier(0.22, 1, 0.36, 1)`,
+                      }}
+                    />
+
+                    {/* Perfectly circular 36x36px click ripple (zero oval distortion!) */}
+                    <div
+                      key={`twin-ring-${ag.id}-${clickPulseKey}`}
+                      style={{
+                        position: 'absolute',
+                        left: `${wp.xPct}%`,
+                        top: `${wp.yPct}%`,
+                        width: 36,
+                        height: 36,
+                        borderRadius: '50%',
+                        transform: 'translate(-50%, -50%)',
+                        border: `2.5px solid ${ag.color}`,
+                        background: `${ag.color}20`,
+                        transition: `left ${cursorGlideMs}ms cubic-bezier(0.22, 1, 0.36, 1), top ${cursorGlideMs}ms cubic-bezier(0.22, 1, 0.36, 1)`,
+                      }}
+                    />
+
+                    {/* Named colored AI pointer */}
+                    <div
+                      style={{
+                        position: 'absolute',
+                        left: `${wp.xPct}%`,
+                        top: `${wp.yPct}%`,
+                        transition: `left ${cursorGlideMs}ms cubic-bezier(0.22, 1, 0.36, 1), top ${cursorGlideMs}ms cubic-bezier(0.22, 1, 0.36, 1)`,
+                        transform: 'translate(-3px, -3px)',
+                        zIndex: 4,
+                      }}
+                    >
+                      <svg width="20" height="20" viewBox="0 0 24 24" fill="none">
+                        <path
+                          d="M4 3L19 11L12.5 13L10 20L4 3Z"
+                          fill={ag.color}
+                          stroke="#FFFFFF"
+                          strokeWidth="1.8"
+                          strokeLinejoin="round"
+                        />
+                      </svg>
+                      <div
+                        className="mono"
+                        style={{
+                          position: 'absolute',
+                          left: 14,
+                          top: 13,
+                          background: ag.color,
+                          color: '#FFFFFF',
+                          fontSize: '0.6rem',
+                          fontWeight: 700,
+                          padding: '2px 6px',
+                          borderRadius: 4,
+                          whiteSpace: 'nowrap',
+                          boxShadow: '0 2px 6px rgba(23,23,21,0.3)',
+                        }}
+                      >
+                        {ag.shortTag} {ag.name}
+                      </div>
+                      <div
+                        className="mono"
+                        style={{
+                          position: 'absolute',
+                          left: 14,
+                          top: 32,
+                          background: '#171715',
+                          color: '#F6F5F1',
+                          fontSize: '0.57rem',
+                          padding: '1px 5px',
+                          borderRadius: 4,
+                          whiteSpace: 'nowrap',
+                        }}
+                      >
+                        {overlayMode === 'guide' ? `Guide: ${wp.label}` : wp.label}
+                      </div>
+                    </div>
+                  </div>
+                );
+              })
+            ) : (
+              <div style={{ pointerEvents: 'none' }} aria-hidden="true">
+                {/* Single-run dashed bounding box */}
+                <div
+                  style={{
+                    position: 'absolute',
+                    left: `${targetCoord.box.l}%`,
+                    top: `${targetCoord.box.t}%`,
+                    width: `${targetCoord.box.w}%`,
+                    height: `${targetCoord.box.h}%`,
+                    border: `2px dashed ${singleAccentColor}`,
+                    background: `${singleAccentColor}12`,
+                    borderRadius: 8,
+                    transition: `all ${cursorGlideMs}ms cubic-bezier(0.22, 1, 0.36, 1)`,
+                  }}
+                />
+
+                {/* Perfectly circular 36x36px click ripple */}
+                <div
+                  key={`single-ring-${clickPulseKey}-${safeIdx}`}
+                  style={{
+                    position: 'absolute',
+                    left: `${targetCoord.xPct}%`,
+                    top: `${targetCoord.yPct}%`,
+                    width: 36,
+                    height: 36,
+                    borderRadius: '50%',
+                    transform: 'translate(-50%, -50%)',
+                    border: `2.5px solid ${singleAccentColor}`,
+                    background: `${singleAccentColor}20`,
+                    transition: `left ${cursorGlideMs}ms cubic-bezier(0.22, 1, 0.36, 1), top ${cursorGlideMs}ms cubic-bezier(0.22, 1, 0.36, 1)`,
+                  }}
+                />
+
+                {/* Single AI pointer badge */}
+                <div
+                  style={{
+                    position: 'absolute',
+                    left: `${targetCoord.xPct}%`,
+                    top: `${targetCoord.yPct}%`,
+                    transform: 'translate(-3px, -3px)',
+                    transition: `left ${cursorGlideMs}ms cubic-bezier(0.22, 1, 0.36, 1), top ${cursorGlideMs}ms cubic-bezier(0.22, 1, 0.36, 1)`,
+                    zIndex: 4,
+                  }}
+                >
+                  <svg width="22" height="22" viewBox="0 0 24 24" fill="none">
+                    <path
+                      d="M4 3L19 11L12.5 13L10 20L4 3Z"
+                      fill={singleAccentColor}
+                      stroke="#FFFFFF"
+                      strokeWidth="1.8"
+                      strokeLinejoin="round"
+                    />
+                  </svg>
                   <div
                     className="mono"
                     style={{
-                      fontSize: '0.66rem',
-                      color: '#5C5A54',
-                      marginTop: 4,
+                      position: 'absolute',
+                      left: 16,
+                      top: 14,
+                      background: singleAccentColor,
+                      color: '#FFFFFF',
+                      fontSize: '0.62rem',
+                      fontWeight: 700,
+                      padding: '2px 7px',
+                      borderRadius: 4,
                       whiteSpace: 'nowrap',
-                      overflow: 'hidden',
-                      textOverflow: 'ellipsis',
+                      boxShadow: '0 2px 8px rgba(23,23,21,0.3)',
                     }}
                   >
-                    Captured Frame · {matchedKeyframe.label || appName}
+                    {agentTag.slice(0, 26)}
+                  </div>
+                  <div
+                    className="mono"
+                    style={{
+                      position: 'absolute',
+                      left: 16,
+                      top: 34,
+                      background: '#171715',
+                      color: '#F6F5F1',
+                      fontSize: '0.58rem',
+                      padding: '2px 6px',
+                      borderRadius: 4,
+                      whiteSpace: 'nowrap',
+                    }}
+                  >
+                    {overlayMode === 'guide'
+                      ? `Guide: Click here${hotkey ? ` & press ${hotkey}` : ''}`
+                      : isUiDesktopStep
+                        ? 'UIA Background Invoke'
+                        : 'API / MCP Dispatch'}
                   </div>
                 </div>
-              )}
+              </div>
+            )}
 
+            {/* Human Pointer Co-Working Tracker (shows your mouse stays free!) */}
+            {humanPos && (
               <div
                 style={{
-                  background: '#FFFFFF',
-                  border: '1px solid #DCD8CD',
-                  borderRadius: 8,
-                  padding: 14,
-                  display: 'flex',
-                  flexDirection: 'column',
-                  gap: 8,
+                  position: 'absolute',
+                  left: humanPos.x,
+                  top: humanPos.y,
+                  pointerEvents: 'none',
+                  transform: 'translate(10px, -22px)',
+                  zIndex: 6,
                 }}
               >
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-                  <span
-                    className="mono"
-                    style={{ fontSize: '0.68rem', fontWeight: 700, color: '#D9381E', textTransform: 'uppercase' }}
-                  >
-                    Step {String(activeStep.order).padStart(2, '0')} / {String(totalSteps).padStart(2, '0')} · {activeStep.capability}
-                  </span>
-                  {activeStep.durationMs !== undefined && (
-                    <span className="mono" style={{ fontSize: '0.68rem', color: '#5C5A54' }}>
-                      {activeStep.durationMs}ms
-                    </span>
-                  )}
-                </div>
-
-                <div style={{ fontSize: '0.96rem', fontWeight: 700, color: '#171715' }}>
-                  {activeStep.title}
-                </div>
-
-                <div
+                <span
+                  className="mono"
                   style={{
-                    fontSize: '0.76rem',
-                    color: '#4C4A44',
-                    lineHeight: 1.45,
+                    fontSize: '0.58rem',
+                    fontWeight: 700,
+                    background: '#171715',
+                    color: '#F6F5F1',
+                    border: '1px solid #FFFFFF',
+                    padding: '2px 6px',
+                    borderRadius: 999,
+                    whiteSpace: 'nowrap',
                   }}
                 >
+                  Your Mouse (Free &amp; Unblocked)
+                </span>
+              </div>
+            )}
+          </div>
+
+          {/* Dedicated Step Telemetry Footer Bar (zero cursor/text overlap!) */}
+          <div
+            style={{
+              background: '#FFFFFF',
+              borderRadius: 8,
+              border: '1px solid #DCD8CD',
+              padding: '10px 12px',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 5,
+            }}
+          >
+            {twinDemoActive ? (
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 8,
+                  flexWrap: 'wrap',
+                  fontSize: '0.76rem',
+                  color: '#171715',
+                }}
+              >
+                <span>
+                  <strong>3 Independent AI Twin Cursors Active:</strong>{' '}
+                  <span style={{ color: '#D9381E', fontWeight: 700 }}>[FC] Credit Sentinel</span> ·{' '}
+                  <span style={{ color: '#1D6F52', fontWeight: 700 }}>[WR] Wire Sentinel</span> ·{' '}
+                  <span style={{ color: '#2C4A6E', fontWeight: 700 }}>[SW] SWIFT MCP</span>
+                </span>
+                <span className="mono" style={{ fontSize: '0.67rem', color: '#5C5A54' }}>
+                  Physical mouse untouched · Hover canvas to test co-working
+                </span>
+              </div>
+            ) : (
+              <>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                  <span className="mono" style={{ fontSize: '0.68rem', fontWeight: 700, color: '#D9381E', textTransform: 'uppercase' }}>
+                    Step {String(activeStep.order).padStart(2, '0')} / {String(totalSteps).padStart(2, '0')} · {activeStep.capability}
+                  </span>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                    {activeStep.durationMs !== undefined && (
+                      <span className="mono" style={{ fontSize: '0.68rem', color: '#5C5A54' }}>
+                        {activeStep.durationMs}ms
+                      </span>
+                    )}
+                    {activeStep.status === 'awaiting_approval' && (
+                      <span className="mono" style={{ display: 'inline-flex', alignItems: 'center', gap: 3, fontSize: '0.66rem', fontWeight: 700, color: '#B4690E' }}>
+                        <ShieldAlert size={11} />
+                        Four-Eyes Gate
+                      </span>
+                    )}
+                    {activeStep.status === 'completed' && (
+                      <span className="mono" style={{ display: 'inline-flex', alignItems: 'center', gap: 3, fontSize: '0.66rem', fontWeight: 700, color: '#1D6F52' }}>
+                        <CheckCircle2 size={11} />
+                        Verified
+                      </span>
+                    )}
+                  </div>
+                </div>
+                <div style={{ fontSize: '0.88rem', fontWeight: 700, color: '#171715' }}>
+                  {activeStep.title}
+                </div>
+                <div style={{ fontSize: '0.75rem', color: '#4C4A44', lineHeight: 1.4 }}>
                   {activeStep.outputSummary ||
                     (activeStep.status === 'awaiting_approval'
                       ? 'Paused at Four-Eyes Maker-Checker checkpoint awaiting independent officer approval.'
                       : 'Executing target step action against bound enterprise connector.')}
                 </div>
-
-                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 2 }}>
-                  <span
-                    className="mono"
-                    style={{
-                      fontSize: '0.68rem',
-                      padding: '3px 8px',
-                      borderRadius: 5,
-                      background: '#ECEAE3',
-                      color: '#171715',
-                      border: '1px solid #D8D4C9',
-                    }}
-                  >
-                    Target: {targetElement.slice(0, 48)}
-                  </span>
-                  {hotkey && (
-                    <span
-                      className="mono"
-                      style={{
-                        display: 'inline-flex',
-                        alignItems: 'center',
-                        gap: 4,
-                        fontSize: '0.68rem',
-                        fontWeight: 700,
-                        padding: '3px 8px',
-                        borderRadius: 5,
-                        background: '#171715',
-                        color: '#F6F5F1',
-                      }}
-                    >
-                      <Keyboard size={11} />
-                      {hotkey}
-                    </span>
-                  )}
-                  {activeStep.status === 'awaiting_approval' && (
-                    <span
-                      className="mono"
-                      style={{
-                        display: 'inline-flex',
-                        alignItems: 'center',
-                        gap: 4,
-                        fontSize: '0.68rem',
-                        fontWeight: 700,
-                        padding: '3px 8px',
-                        borderRadius: 5,
-                        background: 'rgba(180, 105, 14, 0.16)',
-                        color: '#B4690E',
-                      }}
-                    >
-                      <ShieldAlert size={11} />
-                      Four-Eyes Gate
-                    </span>
-                  )}
-                  {activeStep.status === 'completed' && (
-                    <span
-                      className="mono"
-                      style={{
-                        display: 'inline-flex',
-                        alignItems: 'center',
-                        gap: 4,
-                        fontSize: '0.68rem',
-                        fontWeight: 700,
-                        padding: '3px 8px',
-                        borderRadius: 5,
-                        background: 'rgba(29, 111, 82, 0.14)',
-                        color: '#1D6F52',
-                      }}
-                    >
-                      <CheckCircle2 size={11} />
-                      Verified
-                    </span>
-                  )}
-                </div>
-              </div>
-            </div>
-
-            {/* Trajectory & Animated Pointer Overlay */}
-            <svg
-              viewBox="0 0 1000 360"
-              preserveAspectRatio="none"
-              style={{
-                position: 'absolute',
-                inset: 0,
-                width: '100%',
-                height: '100%',
-                pointerEvents: 'none',
-              }}
-              aria-hidden="true"
-            >
-              {safeIdx > 0 && (
-                <line
-                  x1={prevCoord.x}
-                  y1={prevCoord.y}
-                  x2={targetCoord.x}
-                  y2={targetCoord.y}
-                  stroke={isUiDesktopStep ? '#D9381E' : '#1D6F52'}
-                  strokeWidth="2"
-                  strokeDasharray="6 6"
-                  strokeOpacity="0.65"
-                />
-              )}
-              <circle
-                key={`pulse-${clickPulseKey}-${safeIdx}`}
-                cx={targetCoord.x}
-                cy={targetCoord.y}
-                r="18"
-                fill={isUiDesktopStep ? 'rgba(217, 56, 30, 0.18)' : 'rgba(29, 111, 82, 0.18)'}
-                stroke={isUiDesktopStep ? '#D9381E' : '#1D6F52'}
-                strokeWidth="2.5"
-              />
-            </svg>
-
-            <div
-              style={{
-                position: 'absolute',
-                left: 0,
-                top: 0,
-                pointerEvents: 'none',
-                transform: `translate(${(targetCoord.x / 1000) * 100}%, ${(targetCoord.y / 360) * 100}%)`,
-                transition: `transform ${cursorTransitionMs}ms cubic-bezier(0.22, 1, 0.36, 1)`,
-                width: '100%',
-                height: '100%',
-              }}
-              aria-hidden="true"
-            >
-              <div style={{ display: 'inline-flex', alignItems: 'flex-start', gap: 4, transform: 'translate(-2px, -2px)' }}>
-                <svg width="22" height="22" viewBox="0 0 24 24" fill="none">
-                  <path
-                    d="M4 3L19 11L12.5 13L10 20L4 3Z"
-                    fill="#171715"
-                    stroke="#FFFFFF"
-                    strokeWidth="1.8"
-                    strokeLinejoin="round"
-                  />
-                </svg>
-                <span
-                  className="mono"
-                  style={{
-                    fontSize: '0.62rem',
-                    fontWeight: 700,
-                    letterSpacing: '0.02em',
-                    padding: '2px 6px',
-                    borderRadius: 4,
-                    background: isUiDesktopStep ? '#D9381E' : '#1D6F52',
-                    color: '#FFFFFF',
-                    boxShadow: '0 2px 6px rgba(23,23,21,0.28)',
-                    whiteSpace: 'nowrap',
-                    marginTop: 10,
-                  }}
-                >
-                  {isUiDesktopStep ? 'CLICK · UIA Invoke' : 'API DISPATCH'}
-                </span>
-              </div>
-            </div>
+              </>
+            )}
           </div>
         </div>
 

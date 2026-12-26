@@ -13,6 +13,7 @@
     "dev:workforce": "electron . --dev --app=workforce",
     "worker": "electron . --app=workforce --worker",
     "workforce:live": "electron . --app=workforce --worker --live-exec",
+    "twin-demo": "electron . --app=workforce --twin-demo",
     "pack": "electron-builder --dir",
     "dist": "electron-builder",
     "dist:mac": "electron-builder --mac",
@@ -32,6 +33,8 @@
     "files": [
       "main.js",
       "preload.js",
+      "overlay.html",
+      "overlayPreload.js",
       "package.json"
     ],
     "extraResources": [

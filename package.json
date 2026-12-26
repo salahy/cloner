@@ -19,7 +19,8 @@
     "desktop": "cd desktop && npm start",
     "desktop:capture": "cd desktop && npm run capture",
     "desktop:workforce": "cd desktop && npm run workforce",
-    "desktop:workforce:live": "cd desktop && npm run workforce:live"
+    "desktop:workforce:live": "cd desktop && npm run workforce:live",
+    "desktop:twin-demo": "cd desktop && npm run twin-demo"
   },
   "devDependencies": {
     "concurrently": "^9.1.2",

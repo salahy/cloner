@@ -59,6 +59,17 @@ const desktopBridge = {
     ipcRenderer.invoke('echoform:set-live-execution', Boolean(enable)),
 
   /**
+   * Updates Skydive/Twin-Cursor overlay mode ('act' | 'guide') and action speed.
+   */
+  setOverlayConfig: (cfg) =>
+    ipcRenderer.invoke('echoform:set-overlay-config', cfg || {}),
+
+  /**
+   * Runs the full-screen transparent 3-agent Twin-Cursor overlay demo without moving the physical mouse.
+   */
+  runTwinCursorDemo: () => ipcRenderer.invoke('echoform:run-twin-cursor-demo'),
+
+  /**
    * Subscribes to global OS shortcuts (Cmd/Ctrl+Shift+R, M, and X emergency stop).
    * Returns an unsubscribe function.
    */

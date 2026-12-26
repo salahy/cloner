@@ -1,0 +1,353 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Echoform Twin-Cursor Overlay</title>
+    <style>
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        width: 100%;
+        height: 100%;
+        background: transparent;
+        overflow: hidden;
+        pointer-events: none;
+        user-select: none;
+        font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      }
+
+      #overlay-hud {
+        position: fixed;
+        top: 14px;
+        left: 50%;
+        transform: translateX(-50%) translateY(-10px);
+        background: rgba(23, 23, 21, 0.94);
+        color: #f6f5f1;
+        border: 1px solid #3a3832;
+        border-radius: 999px;
+        padding: 7px 14px;
+        font-size: 12px;
+        font-weight: 600;
+        letter-spacing: 0.01em;
+        display: inline-flex;
+        align-items: center;
+        gap: 9px;
+        opacity: 0;
+        transition: opacity 220ms ease, transform 220ms ease;
+        box-shadow: 0 10px 28px rgba(0, 0, 0, 0.28);
+      }
+
+      #overlay-hud.is-visible {
+        opacity: 1;
+        transform: translateX(-50%) translateY(0);
+      }
+
+      .hud-dot {
+        width: 8px;
+        height: 8px;
+        border-radius: 50%;
+        background: #d9381e;
+      }
+
+      .hud-mode {
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 10px;
+        font-weight: 700;
+        padding: 2px 7px;
+        border-radius: 999px;
+        background: #eceae3;
+        color: #171715;
+      }
+
+      .hud-mode.is-guide {
+        background: #b4690e;
+        color: #ffffff;
+      }
+
+      .hud-stop {
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 10px;
+        padding: 2px 6px;
+        border-radius: 5px;
+        background: #2c2b27;
+        color: #f6f5f1;
+      }
+
+      .ai-cursor {
+        position: fixed;
+        top: 0;
+        left: 0;
+        pointer-events: none;
+        opacity: 0;
+        transform: translate3d(0, 0, 0);
+        transition: transform 220ms cubic-bezier(0.22, 1, 0.36, 1), opacity 220ms ease;
+        will-change: transform, opacity;
+      }
+
+      .ai-cursor.is-visible {
+        opacity: 1;
+      }
+
+      .cursor-arrow {
+        position: relative;
+        width: 24px;
+        height: 24px;
+        filter: drop-shadow(0 2px 5px rgba(23, 23, 21, 0.45));
+      }
+
+      .cursor-badge {
+        position: absolute;
+        left: 16px;
+        top: 15px;
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        padding: 3px 8px;
+        border-radius: 6px;
+        color: #ffffff;
+        font-size: 11px;
+        font-weight: 700;
+        white-space: nowrap;
+        box-shadow: 0 4px 12px rgba(23, 23, 21, 0.3);
+      }
+
+      .cursor-callout {
+        position: absolute;
+        left: 16px;
+        top: 42px;
+        max-width: 260px;
+        background: #171715;
+        color: #f6f5f1;
+        border: 1px solid #44423b;
+        border-radius: 8px;
+        padding: 7px 10px;
+        font-size: 11px;
+        line-height: 1.35;
+        box-shadow: 0 8px 20px rgba(0, 0, 0, 0.32);
+        display: none;
+      }
+
+      .cursor-callout.is-visible {
+        display: block;
+      }
+
+      .click-ripple {
+        position: fixed;
+        width: 36px;
+        height: 36px;
+        border-radius: 50%;
+        pointer-events: none;
+        transform: translate(-50%, -50%) scale(0.35);
+        opacity: 0.95;
+        border: 3px solid #d9381e;
+        background: rgba(217, 56, 30, 0.16);
+        animation: echoformRipple 520ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+      }
+
+      @keyframes echoformRipple {
+        0% {
+          transform: translate(-50%, -50%) scale(0.35);
+          opacity: 0.95;
+        }
+        100% {
+          transform: translate(-50%, -50%) scale(1.65);
+          opacity: 0;
+        }
+      }
+
+      .target-box {
+        position: fixed;
+        pointer-events: none;
+        border-radius: 8px;
+        border: 2px dashed #d9381e;
+        background: rgba(217, 56, 30, 0.08);
+        box-sizing: border-box;
+        transition: opacity 220ms ease;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="overlay-hud" aria-hidden="true">
+      <span class="hud-dot"></span>
+      <span>Echoform Twin-Cursor</span>
+      <span id="hud-mode-badge" class="hud-mode">ACT</span>
+      <span style="opacity: 0.8">Your Mouse Is Free</span>
+      <span class="hud-stop">Ctrl+Shift+X Stop</span>
+    </div>
+
+    <div id="boxes-layer"></div>
+    <div id="cursors-layer"></div>
+    <div id="ripples-layer"></div>
+
+    <script>
+      (function () {
+        const hud = document.getElementById('overlay-hud');
+        const hudModeBadge = document.getElementById('hud-mode-badge');
+        const boxesLayer = document.getElementById('boxes-layer');
+        const cursorsLayer = document.getElementById('cursors-layer');
+        const ripplesLayer = document.getElementById('ripples-layer');
+        const cursorMap = new Map();
+        const boxMap = new Map();
+        let hudHideTimer = null;
+
+        function showHud(mode) {
+          if (!hud || !hudModeBadge) return;
+          const isGuide = mode === 'guide';
+          hudModeBadge.textContent = isGuide ? 'GUIDE' : 'ACT';
+          hudModeBadge.classList.toggle('is-guide', isGuide);
+          hud.classList.add('is-visible');
+          if (hudHideTimer) clearTimeout(hudHideTimer);
+          hudHideTimer = setTimeout(() => {
+            hud.classList.remove('is-visible');
+          }, 4500);
+        }
+
+        function speedDurationMs(speed) {
+          if (speed === 'deliberate') return 850;
+          if (speed === 'balanced') return 420;
+          return 190;
+        }
+
+        function getOrCreateCursor(cursorId, label, color) {
+          let entry = cursorMap.get(cursorId);
+          if (!entry) {
+            const el = document.createElement('div');
+            el.className = 'ai-cursor';
+            el.innerHTML =
+              '<svg class="cursor-arrow" viewBox="0 0 24 24" fill="none">' +
+              '<path d="M4 3L19 11L12.5 13L10 20L4 3Z" fill="' +
+              (color || '#D9381E') +
+              '" stroke="#FFFFFF" stroke-width="1.8" stroke-linejoin="round"/></svg>' +
+              '<div class="cursor-badge"></div>' +
+              '<div class="cursor-callout"></div>';
+            cursorsLayer.appendChild(el);
+            entry = {
+              el,
+              badge: el.querySelector('.cursor-badge'),
+              callout: el.querySelector('.cursor-callout'),
+              pathEl: el.querySelector('path'),
+              idleTimer: null,
+            };
+            cursorMap.set(cursorId, entry);
+          }
+          if (color) {
+            entry.pathEl.setAttribute('fill', color);
+            entry.badge.style.background = color;
+          }
+          if (label) {
+            entry.badge.textContent = label;
+          }
+          return entry;
+        }
+
+        function spawnRipple(x, y, color) {
+          const ring = document.createElement('div');
+          ring.className = 'click-ripple';
+          ring.style.left = Math.round(x) + 'px';
+          ring.style.top = Math.round(y) + 'px';
+          ring.style.borderColor = color || '#D9381E';
+          ring.style.background = (color || '#D9381E') + '26';
+          ripplesLayer.appendChild(ring);
+          setTimeout(() => {
+            ring.remove();
+          }, 560);
+        }
+
+        function updateBox(cursorId, box, color) {
+          const prev = boxMap.get(cursorId);
+          if (prev) {
+            prev.el.remove();
+            if (prev.timer) clearTimeout(prev.timer);
+            boxMap.delete(cursorId);
+          }
+          if (!box || !box.width || !box.height) return;
+          const el = document.createElement('div');
+          el.className = 'target-box';
+          el.style.left = Math.round(box.left) + 'px';
+          el.style.top = Math.round(box.top) + 'px';
+          el.style.width = Math.round(box.width) + 'px';
+          el.style.height = Math.round(box.height) + 'px';
+          el.style.borderColor = color || '#D9381E';
+          el.style.background = (color || '#D9381E') + '14';
+          boxesLayer.appendChild(el);
+          const timer = setTimeout(() => {
+            el.style.opacity = '0';
+            setTimeout(() => el.remove(), 240);
+            boxMap.delete(cursorId);
+          }, 2600);
+          boxMap.set(cursorId, { el, timer });
+        }
+
+        function clearAll() {
+          for (const entry of cursorMap.values()) {
+            if (entry.idleTimer) clearTimeout(entry.idleTimer);
+            entry.el.remove();
+          }
+          cursorMap.clear();
+          for (const entry of boxMap.values()) {
+            if (entry.timer) clearTimeout(entry.timer);
+            entry.el.remove();
+          }
+          boxMap.clear();
+          ripplesLayer.innerHTML = '';
+          if (hud) hud.classList.remove('is-visible');
+          if (hudHideTimer) clearTimeout(hudHideTimer);
+        }
+
+        function handleOverlayEvent(data) {
+          if (!data || typeof data !== 'object') return;
+          if (data.type === 'clear') {
+            clearAll();
+            return;
+          }
+
+          showHud(data.mode || 'act');
+          const id = data.cursorId || 'default-ai';
+          const color = data.color || '#D9381E';
+          const entry = getOrCreateCursor(id, data.label || '[AI] Echoform', color);
+          const dur = speedDurationMs(data.speed);
+          entry.el.style.transition =
+            'transform ' + dur + 'ms cubic-bezier(0.22, 1, 0.36, 1), opacity 220ms ease';
+
+          if (typeof data.x === 'number' && typeof data.y === 'number') {
+            entry.el.style.transform =
+              'translate3d(' + Math.round(data.x) + 'px, ' + Math.round(data.y) + 'px, 0)';
+            entry.el.classList.add('is-visible');
+          }
+
+          if (data.box) {
+            updateBox(id, data.box, color);
+          }
+
+          if (data.callout) {
+            entry.callout.textContent = data.callout;
+            entry.callout.classList.add('is-visible');
+          } else {
+            entry.callout.classList.remove('is-visible');
+          }
+
+          if (data.type === 'click') {
+            spawnRipple(data.x || 0, data.y || 0, color);
+          }
+
+          if (entry.idleTimer) clearTimeout(entry.idleTimer);
+          entry.idleTimer = setTimeout(() => {
+            entry.el.classList.remove('is-visible');
+            entry.callout.classList.remove('is-visible');
+          }, data.type === 'guide' ? 3200 : 4200);
+        }
+
+        if (window.echoformOverlay && typeof window.echoformOverlay.onEvent === 'function') {
+          window.echoformOverlay.onEvent(handleOverlayEvent);
+        }
+        window.addEventListener('message', (ev) => {
+          if (ev && ev.data && ev.data.__echoformOverlay) {
+            handleOverlayEvent(ev.data.payload);
+          }
+        });
+      })();
+    </script>
+  </body>
+</html>
