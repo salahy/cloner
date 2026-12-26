@@ -2,6 +2,8 @@
 
 **Production-Hardened, Dual-App Enterprise Workflow Capture & Universal AI Agent Platform** — turning recorded human desktop/mobile work OR direct templates into **all 8 classes of AI Agents** with AES-256-GCM encryption, signed authentication & Four-Eyes RBAC, live MCP JSON-RPC 2.0 tool discovery, RAG Knowledge Bases, persistent Long-Term Memory, Conversational Agent Chat, Cron scheduling, HMAC-SHA256 webhooks, a 64 MB `worker_threads` heap-isolated transform sandbox, a **Visual Fast-Cursor Replay Stage**, an **opt-in Live Windows Win32/UIA Smooth-Cursor Worker** (`Ctrl+Shift+X` emergency kill-switch), and a tamper-evident SHA-256 audit chain.
 
+> **📖 Illustrated System & Operations Guidebook:** See **[docs/GUIDEBOOK.md](./docs/GUIDEBOOK.md)** for the full 8-chapter walkthrough with 14 live screenshots covering Capture, Understanding, Interview, all 8 AI Agent Archetypes, Visual DAGs, Four-Eyes Approvals, Twin-Cursor/Skydive Co-Working, Connectors/MCP, Security Readiness, and Audit Verification.
+
 ---
 
 ## Two Dedicated Applications, One Enterprise Control Plane
