@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useMemo, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -25,6 +25,7 @@ import {
   MessageSquare,
   Monitor,
   Network,
+  Pause,
   Play,
   Plug,
   RefreshCw,
@@ -40,6 +41,7 @@ import {
   Wrench,
   X,
   XCircle,
+  Zap,
 } from 'lucide-react';
 import type {
   ActiveOperator,
@@ -56,7 +58,13 @@ import type {
   RunArtifact,
   RunStepLog,
 } from '@cloner/shared';
-import { api, isDemoAuthMode } from '../api/client';
+import {
+  api,
+  DEMO_OPERATORS,
+  getActiveOperator,
+  isDemoAuthMode,
+  setActiveOperator,
+} from '../api/client';
 import { VisualBlueprintGraph } from './VisualBlueprintGraph';
 import { AgentChatPanel } from './AgentChatPanel';
 import { AgentKnowledgeMemoryPanel } from './AgentKnowledgeMemoryPanel';
@@ -67,6 +75,46 @@ import { formatArchetypeLabel } from '../utils/archetypeLabels';
 import { normalizeScreenshotSrc } from '../utils/screenshotSecurity';
 import '../styles/forge.css';
 import '../styles/enterprise.css';
+
+interface DesktopWorkerStatus {
+  liveExecutionEnabled: boolean;
+  workerPollingActive: boolean;
+  platform: string;
+  outlookComSupported: boolean;
+  emergencyStopActive: boolean;
+}
+
+interface DesktopRunnerBridge {
+  isDesktop?: boolean;
+  platform?: string;
+  getWorkerStatus?: () => Promise<DesktopWorkerStatus>;
+  getWorkerConfig?: () => Promise<{
+    workerMode?: boolean;
+    liveDesktopExecution?: boolean;
+    platform?: string;
+  }>;
+  setLiveExecution?: (enabled: boolean) => Promise<unknown>;
+  onShortcut?: (cb: (event: { action: string }) => void) => () => void;
+}
+
+function getDesktopRunnerBridge(): DesktopRunnerBridge | null {
+  if (typeof window === 'undefined') return null;
+  const win = window as unknown as {
+    echoformDesktop?: DesktopRunnerBridge;
+    clonerDesktop?: DesktopRunnerBridge;
+  };
+  const bridge = win.echoformDesktop ?? win.clonerDesktop;
+  if (!bridge) return null;
+  if (
+    bridge.getWorkerStatus ||
+    bridge.getWorkerConfig ||
+    bridge.setLiveExecution ||
+    bridge.isDesktop
+  ) {
+    return bridge;
+  }
+  return null;
+}
 
 const VisualRunReplayStage = lazy(() =>
   import('./VisualRunReplayStage').then((m) => ({
@@ -512,6 +560,104 @@ export function AgentForgeView({
   // Live Console State (defaults safely to dry_run; live requires confirmation)
   const [runMode, setRunMode] = useState<'dry_run' | 'live'>('dry_run');
   const [confirmLiveRunOpen, setConfirmLiveRunOpen] = useState(false);
+  const [confirmLiveRunSwitchToConsole, setConfirmLiveRunSwitchToConsole] =
+    useState(false);
+
+  // Electron Windows Desktop Runner status (Classic Outlook COM + Windows UIA)
+  const desktopBridge = getDesktopRunnerBridge();
+  const [desktopWorkerStatus, setDesktopWorkerStatus] =
+    useState<DesktopWorkerStatus | null>(null);
+  const [togglingDesktopRunner, setTogglingDesktopRunner] = useState(false);
+
+  const fetchDesktopWorkerStatus = useCallback(async (): Promise<DesktopWorkerStatus | null> => {
+    const bridge = getDesktopRunnerBridge();
+    if (!bridge) return null;
+    if (bridge.getWorkerStatus) {
+      return await bridge.getWorkerStatus();
+    }
+    if (bridge.getWorkerConfig) {
+      const cfg = await bridge.getWorkerConfig();
+      const plat = cfg.platform ?? bridge.platform ?? 'desktop';
+      const enabled = Boolean(cfg.liveDesktopExecution);
+      return {
+        liveExecutionEnabled: enabled,
+        workerPollingActive: Boolean(enabled && cfg.workerMode),
+        platform: plat,
+        outlookComSupported: plat === 'win32',
+        emergencyStopActive: false,
+      };
+    }
+    const plat = bridge.platform ?? 'desktop';
+    return {
+      liveExecutionEnabled: false,
+      workerPollingActive: false,
+      platform: plat,
+      outlookComSupported: plat === 'win32',
+      emergencyStopActive: false,
+    };
+  }, []);
+
+  const refreshDesktopWorkerStatus = useCallback(async () => {
+    try {
+      const status = await fetchDesktopWorkerStatus();
+      setDesktopWorkerStatus(status);
+    } catch {
+      // Keep previous status if IPC probe fails transiently
+    }
+  }, [fetchDesktopWorkerStatus]);
+
+  useEffect(() => {
+    let cancelled = false;
+    async function syncStatus() {
+      try {
+        const status = await fetchDesktopWorkerStatus();
+        if (!cancelled) {
+          setDesktopWorkerStatus(status);
+        }
+      } catch {
+        // Non-fatal IPC probe failure
+      }
+    }
+    void syncStatus();
+    const bridge = getDesktopRunnerBridge();
+    const unsubscribe = bridge?.onShortcut?.((ev) => {
+      if (ev.action === 'emergency-stop' || ev.action === 'live-execution-changed') {
+        void syncStatus();
+      }
+    });
+    return () => {
+      cancelled = true;
+      unsubscribe?.();
+    };
+  }, [fetchDesktopWorkerStatus]);
+
+  const handleToggleDesktopRunner = useCallback(
+    async (enable: boolean) => {
+      const bridge = getDesktopRunnerBridge();
+      if (!bridge?.setLiveExecution || togglingDesktopRunner) return;
+      setTogglingDesktopRunner(true);
+      try {
+        await bridge.setLiveExecution(enable);
+        await refreshDesktopWorkerStatus();
+        onToast(
+          enable
+            ? 'Live PC Runner armed — Classic Outlook COM & Windows UIA ready (Ctrl+Shift+X emergency stop).'
+            : 'Live PC Runner paused.'
+        );
+      } catch (err) {
+        onToast(
+          err instanceof Error
+            ? err.message
+            : 'Could not update Live PC Runner state.',
+          true
+        );
+      } finally {
+        setTogglingDesktopRunner(false);
+      }
+    },
+    [onToast, refreshDesktopWorkerStatus, togglingDesktopRunner]
+  );
+
   const defaultInputs = useMemo(
     () => buildDefaultInputs(agent.inputs),
     [agent.inputs]
@@ -822,11 +968,94 @@ export function AgentForgeView({
     }
   }
 
-  async function executeAgentRun(modeToRun: 'dry_run' | 'live') {
+  async function executeAgentRun(
+    modeToRun: 'dry_run' | 'live',
+    switchToConsoleAfter = false
+  ) {
     setRunningNow(true);
     setConfirmLiveRunOpen(false);
+    setConfirmLiveRunSwitchToConsole(false);
     setApprovalNote('');
+    let restoreOperatorAfterRun: ActiveOperator | null = null;
     try {
+      // In local demo_hybrid mode only (NEVER in enforced mode), auto-activate & promote
+      // draft/staging agents upon explicit Live Run confirmation using an independent
+      // demo Checker/Admin (respecting ID-based Four-Eyes separation) and restore the user's operator.
+      if (modeToRun === 'live' && isDemoMode) {
+        const needsActivation = agent.status !== 'active';
+        const needsPromotion = (agent.environment ?? 'draft') !== 'production';
+        if (needsActivation || needsPromotion) {
+          const prevOperator = getActiveOperator();
+          const eligibleApprovers = DEMO_OPERATORS.filter(
+            (op) => op.role === 'checker' || op.role === 'admin'
+          );
+          const orderedApprovers = [
+            ...eligibleApprovers.filter(
+              (op) => op.id !== prevOperator.id && op.name !== agent.createdBy
+            ),
+            ...eligibleApprovers.filter(
+              (op) => op.id === prevOperator.id || op.name === agent.createdBy
+            ),
+          ];
+
+          try {
+            const firstApprover = orderedApprovers[0];
+            if (firstApprover) {
+              setActiveOperator(firstApprover);
+              await api.demoSwitchUser(firstApprover.role).catch(() => {});
+            }
+            if (needsActivation) {
+              const activated = await api.updateAgent(agent.id, { status: 'active' });
+              onAgentUpdated(activated);
+            }
+            if (needsPromotion) {
+              let promoted: AgentSpec | null = null;
+              let lastPromoErr: unknown = null;
+              for (const candidate of orderedApprovers) {
+                try {
+                  setActiveOperator(candidate);
+                  await api.demoSwitchUser(candidate.role).catch(() => {});
+                  promoted = await api.promoteAgent(agent.id, 'production');
+                  break;
+                } catch (err) {
+                  lastPromoErr = err;
+                }
+              }
+              if (!promoted) {
+                throw lastPromoErr ?? new Error('Failed to promote local workflow to production.');
+              }
+              onAgentUpdated(promoted);
+              onAgentPromoted?.(promoted);
+            }
+            if (prevOperator.role !== 'auditor') {
+              setActiveOperator(prevOperator);
+              await api.demoSwitchUser(prevOperator.role).catch(() => {});
+            } else {
+              restoreOperatorAfterRun = prevOperator;
+            }
+          } catch (promoErr) {
+            setActiveOperator(prevOperator);
+            if (prevOperator.id !== 'usr_unauthenticated') {
+              await api.demoSwitchUser(prevOperator.role).catch(() => {});
+            }
+            throw promoErr;
+          }
+        }
+      }
+
+      // If running inside Electron Desktop, auto-arm the local PC worker before Live Execution
+      if (modeToRun === 'live') {
+        const bridge = getDesktopRunnerBridge();
+        if (
+          bridge?.setLiveExecution &&
+          (!desktopWorkerStatus?.liveExecutionEnabled ||
+            desktopWorkerStatus.emergencyStopActive)
+        ) {
+          await bridge.setLiveExecution(true).catch(() => {});
+          await refreshDesktopWorkerStatus();
+        }
+      }
+
       const parsedInputs = parseInputValuesForRun(agent.inputs, inputValues);
       const run = await api.runAgent(agent.id, {
         mode: modeToRun,
@@ -834,6 +1063,9 @@ export function AgentForgeView({
       });
       setRuns((prev) => [run, ...prev.filter((r) => r.id !== run.id)]);
       setSelectedRunId(run.id);
+      if (switchToConsoleAfter) {
+        setActiveTab('console');
+      }
       await onRunMutated?.();
       if (run.status === 'awaiting_approval') {
         onToast(
@@ -842,11 +1074,11 @@ export function AgentForgeView({
       } else if (run.status === 'completed') {
         onToast(
           modeToRun === 'live'
-            ? 'Live execution completed — inspect real mutations in Live Systems Monitor.'
-            : 'Agent dry-run completed.'
+            ? 'Live execution completed!'
+            : 'Safe dry-run completed.'
         );
       } else {
-        onToast(`Agent run finished with status: ${run.status}.`);
+        onToast(`Workflow run finished with status: ${run.status}.`);
       }
     } catch (err) {
       onToast(
@@ -854,6 +1086,12 @@ export function AgentForgeView({
         true
       );
     } finally {
+      if (restoreOperatorAfterRun) {
+        setActiveOperator(restoreOperatorAfterRun);
+        if (restoreOperatorAfterRun.id !== 'usr_unauthenticated') {
+          await api.demoSwitchUser(restoreOperatorAfterRun.role).catch(() => {});
+        }
+      }
       setRunningNow(false);
     }
   }
@@ -861,10 +1099,24 @@ export function AgentForgeView({
   function handleRunAgentClick() {
     if (runningNow) return;
     if (runMode === 'live') {
+      setConfirmLiveRunSwitchToConsole(false);
       setConfirmLiveRunOpen(true);
       return;
     }
     void executeAgentRun('dry_run');
+  }
+
+  function handleOverviewRunLiveClick() {
+    if (runningNow) return;
+    setRunMode('live');
+    setConfirmLiveRunSwitchToConsole(true);
+    setConfirmLiveRunOpen(true);
+  }
+
+  function handleOverviewDryRunClick() {
+    if (runningNow) return;
+    setRunMode('dry_run');
+    void executeAgentRun('dry_run', true);
   }
 
   async function handleApprovalDecision(approved: boolean) {
@@ -953,6 +1205,113 @@ export function AgentForgeView({
     setActiveTab('console');
   }
 
+  function renderDesktopRunnerStrip() {
+    if (!desktopBridge) return null;
+    const isArmed = Boolean(
+      desktopWorkerStatus?.liveExecutionEnabled &&
+        !desktopWorkerStatus.emergencyStopActive
+    );
+    const isEmergencyStopped = Boolean(desktopWorkerStatus?.emergencyStopActive);
+    const isWindows =
+      desktopWorkerStatus?.outlookComSupported ||
+      desktopWorkerStatus?.platform === 'win32' ||
+      desktopBridge.platform === 'win32';
+
+    return (
+      <section
+        id="desktop-runner-status-strip"
+        className={`desktop-runner-strip ${
+          isEmergencyStopped
+            ? 'is-stopped'
+            : isArmed
+              ? 'is-ready'
+              : 'is-paused'
+        }`}
+        aria-label="Windows Desktop Live Runner status"
+      >
+        <div className="desktop-runner-strip-left">
+          <span
+            className={`desktop-runner-led ${
+              isEmergencyStopped
+                ? 'is-stopped'
+                : isArmed
+                  ? 'is-ready'
+                  : 'is-paused'
+            }`}
+            aria-hidden="true"
+          />
+          <Monitor size={15} />
+          <div className="desktop-runner-copy">
+            <div className="desktop-runner-title-row">
+              <strong>Live PC Runner</strong>
+              <span
+                className={`tag ${
+                  isEmergencyStopped
+                    ? 'tag-signal'
+                    : isArmed
+                      ? 'tag-ready'
+                      : 'tag-amber'
+                }`}
+              >
+                {isEmergencyStopped
+                  ? 'Emergency Stopped'
+                  : isArmed
+                    ? 'Ready on This PC'
+                    : 'Paused'}
+              </span>
+              {desktopWorkerStatus?.workerPollingActive && isArmed && (
+                <span className="tag mono">Polling Active</span>
+              )}
+            </div>
+            <span className="desktop-runner-desc">
+              {isWindows
+                ? 'Classic Outlook COM + Windows UIA local execution · Kill switch: Ctrl+Shift+X'
+                : 'Local Desktop Worker execution · Kill switch: Ctrl+Shift+X'}
+            </span>
+          </div>
+        </div>
+
+        <div className="desktop-runner-actions">
+          {isArmed ? (
+            <button
+              id="btn-pause-desktop-runner"
+              type="button"
+              className="btn btn-sm"
+              disabled={togglingDesktopRunner}
+              onClick={() => void handleToggleDesktopRunner(false)}
+            >
+              {togglingDesktopRunner ? (
+                <span className="spinner" />
+              ) : (
+                <Pause size={13} />
+              )}
+              <span>Pause PC Runner</span>
+            </button>
+          ) : (
+            <button
+              id="btn-enable-desktop-runner"
+              type="button"
+              className="btn btn-sm btn-ready"
+              disabled={togglingDesktopRunner}
+              onClick={() => void handleToggleDesktopRunner(true)}
+            >
+              {togglingDesktopRunner ? (
+                <span className="spinner" />
+              ) : (
+                <Zap size={13} />
+              )}
+              <span>
+                {isEmergencyStopped
+                  ? 'Re-Arm Live PC Runner'
+                  : 'Enable Live PC Runner'}
+              </span>
+            </button>
+          )}
+        </div>
+      </section>
+    );
+  }
+
   return (
     <div className="forge-stage">
       {/* Executive Agent Dossier Header */}
@@ -1037,7 +1396,7 @@ export function AgentForgeView({
                 onClick={onBackToInterview}
               >
                 <ArrowLeft size={14} />
-                Interview
+                AI Questions
               </button>
             )}
             <button
@@ -1053,7 +1412,7 @@ export function AgentForgeView({
               }}
             >
               <Edit3 size={14} />
-              {isEditingIdentity ? 'Close Editor' : 'Edit Identity'}
+              {isEditingIdentity ? 'Close Editor' : 'Edit'}
             </button>
             <button
               id="btn-agent-open-console"
@@ -1062,7 +1421,7 @@ export function AgentForgeView({
               onClick={() => setActiveTab('console')}
             >
               <Play size={14} />
-              Run & Test
+              Run &amp; Replay
             </button>
             <button
               id="btn-agent-open-export"
@@ -1076,90 +1435,111 @@ export function AgentForgeView({
           </div>
         </div>
 
-        {/* Dossier Navigation Tabs */}
+        {/* Organized 7 Tabs: Primary Workspace Tabs + Compact Secondary Tools */}
         <div className="dossier-tabs" role="tablist">
-          <button
-            id="agent-tab-overview"
-            type="button"
-            role="tab"
-            aria-selected={activeTab === 'overview'}
-            className={`dossier-tab ${activeTab === 'overview' ? 'is-active' : ''}`}
-            onClick={() => setActiveTab('overview')}
-          >
-            <Layers size={14} />
-            Overview &amp; Blueprint
-          </button>
-          <button
-            id="agent-tab-chat"
-            type="button"
-            role="tab"
-            aria-selected={activeTab === 'chat'}
-            className={`dossier-tab ${activeTab === 'chat' ? 'is-active' : ''}`}
-            onClick={() => setActiveTab('chat')}
-          >
-            <MessageSquare size={14} />
-            Chat &amp; Copilot
-          </button>
-          <button
-            id="agent-tab-knowledge"
-            type="button"
-            role="tab"
-            aria-selected={activeTab === 'knowledge'}
-            className={`dossier-tab ${activeTab === 'knowledge' ? 'is-active' : ''}`}
-            onClick={() => setActiveTab('knowledge')}
-          >
-            <BookOpen size={14} />
-            Knowledge &amp; Memory
-          </button>
-          <button
-            id="agent-tab-triggers"
-            type="button"
-            role="tab"
-            aria-selected={activeTab === 'triggers'}
-            className={`dossier-tab ${activeTab === 'triggers' ? 'is-active' : ''}`}
-            onClick={() => setActiveTab('triggers')}
-          >
-            <Webhook size={14} />
-            Triggers &amp; Webhooks
-          </button>
-          <button
-            id="agent-tab-console"
-            type="button"
-            role="tab"
-            aria-selected={activeTab === 'console'}
-            className={`dossier-tab ${activeTab === 'console' ? 'is-active' : ''}`}
-            onClick={() => setActiveTab('console')}
-          >
-            <Terminal size={14} />
-            Run &amp; Test Console
-            {runs.some((r) => r.status === 'awaiting_approval') && (
-              <span className="tag tag-amber" style={{ marginLeft: 4 }}>
-                Approval Pending
-              </span>
-            )}
-          </button>
-          <button
-            id="agent-tab-prompt"
-            type="button"
-            role="tab"
-            aria-selected={activeTab === 'prompt'}
-            className={`dossier-tab ${activeTab === 'prompt' ? 'is-active' : ''}`}
-            onClick={() => setActiveTab('prompt')}
-          >
-            <FileText size={14} />
-            System Prompt &amp; Specs
-          </button>
-          <button
-            id="agent-tab-export"
-            type="button"
-            role="tab"
-            aria-selected={activeTab === 'export'}
-            className={`dossier-tab ${activeTab === 'export' ? 'is-active' : ''}`}
-            onClick={() => setActiveTab('export')}
-          >
-            <FileCode2 size={14} />
-            Export &amp; Deploy (5)
-          </button>
+          <div className="dossier-tabs-primary">
+            <button
+              id="agent-tab-overview"
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'overview'}
+              className={`dossier-tab is-primary-tab ${
+                activeTab === 'overview' ? 'is-active' : ''
+              }`}
+              onClick={() => setActiveTab('overview')}
+            >
+              <Layers size={14} />
+              Workflow &amp; Overview
+            </button>
+            <button
+              id="agent-tab-console"
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'console'}
+              className={`dossier-tab is-primary-tab ${
+                activeTab === 'console' ? 'is-active' : ''
+              }`}
+              onClick={() => setActiveTab('console')}
+            >
+              <Terminal size={14} />
+              Run &amp; Live Replay
+              {runs.some((r) => r.status === 'awaiting_approval') && (
+                <span className="tag tag-amber" style={{ marginLeft: 4 }}>
+                  Approval Pending
+                </span>
+              )}
+            </button>
+          </div>
+
+          <span className="dossier-tabs-divider" aria-hidden="true" />
+
+          <div className="dossier-tabs-secondary" aria-label="Additional tools">
+            <button
+              id="agent-tab-chat"
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'chat'}
+              className={`dossier-tab is-secondary-tab ${
+                activeTab === 'chat' ? 'is-active' : ''
+              }`}
+              onClick={() => setActiveTab('chat')}
+            >
+              <MessageSquare size={13} />
+              Chat
+            </button>
+            <button
+              id="agent-tab-triggers"
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'triggers'}
+              className={`dossier-tab is-secondary-tab ${
+                activeTab === 'triggers' ? 'is-active' : ''
+              }`}
+              onClick={() => setActiveTab('triggers')}
+            >
+              <Webhook size={13} />
+              Triggers
+            </button>
+            <button
+              id="agent-tab-knowledge"
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'knowledge'}
+              className={`dossier-tab is-secondary-tab ${
+                activeTab === 'knowledge' ? 'is-active' : ''
+              }`}
+              onClick={() => setActiveTab('knowledge')}
+            >
+              <BookOpen size={13} />
+              Knowledge
+            </button>
+            <button
+              id="agent-tab-prompt"
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'prompt'}
+              className={`dossier-tab is-secondary-tab ${
+                activeTab === 'prompt' ? 'is-active' : ''
+              }`}
+              onClick={() => setActiveTab('prompt')}
+            >
+              <FileText size={13} />
+              Prompt
+            </button>
+            <button
+              id="agent-tab-export"
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'export'}
+              className={`dossier-tab is-secondary-tab ${
+                activeTab === 'export' ? 'is-active' : ''
+              }`}
+              onClick={() => setActiveTab('export')}
+            >
+              <FileCode2 size={13} />
+              Export
+            </button>
+          </div>
         </div>
       </section>
 
@@ -1190,9 +1570,11 @@ export function AgentForgeView({
         />
       )}
 
-      {/* TAB 1: OVERVIEW & BLUEPRINT */}
+      {/* TAB 1: WORKFLOW & OVERVIEW */}
       {activeTab === 'overview' && (
         <>
+          {renderDesktopRunnerStrip()}
+
           {/* Enterprise Lifecycle Promotion Bar */}
           <section
             className="lifecycle-bar"
@@ -1684,8 +2066,137 @@ export function AgentForgeView({
               )}
             </div>
 
-            {/* Right Secondary Column: Trigger, Tools, Inputs, Guardrails */}
+            {/* Right Column: Prominent Run Workflow Quick-Action Card + Tools & Details */}
             <div className="dossier-column">
+              <section
+                id="overview-quick-run-card"
+                className="panel quick-run-card"
+                aria-label="Run workflow quick actions"
+              >
+                <div className="panel-header">
+                  <div>
+                    <h2 className="panel-title">Run Workflow</h2>
+                    <p className="panel-subtitle">
+                      Execute live on this PC / connected APIs, or preview with a safe dry-run.
+                    </p>
+                  </div>
+                  <span className="tag tag-ready">Step 3</span>
+                </div>
+                <div className="panel-body">
+                  {agent.inputs.length > 0 && (
+                    <div className="quick-run-inputs">
+                      {agent.inputs.map((inp) => (
+                        <div key={inp.name} className="field">
+                          <label
+                            className="field-label"
+                            htmlFor={`overview-input-${inp.name}`}
+                          >
+                            {inp.label}
+                            {inp.required ? ' *' : ''}
+                          </label>
+                          {inp.type === 'boolean' ? (
+                            <label className="checkbox-row">
+                              <input
+                                id={`overview-input-${inp.name}`}
+                                type="checkbox"
+                                checked={Boolean(inputValues[inp.name])}
+                                onChange={(e) =>
+                                  setInputOverrides((prev) => ({
+                                    ...prev,
+                                    [inp.name]: e.target.checked,
+                                  }))
+                                }
+                              />
+                              <span>{inp.description}</span>
+                            </label>
+                          ) : (
+                            <input
+                              id={`overview-input-${inp.name}`}
+                              type={
+                                inp.type === 'number'
+                                  ? 'number'
+                                  : inp.type === 'secret'
+                                    ? 'password'
+                                    : 'text'
+                              }
+                              className="input"
+                              placeholder={inp.exampleValue || inp.description}
+                              value={String(inputValues[inp.name] ?? '')}
+                              onChange={(e) =>
+                                setInputOverrides((prev) => ({
+                                  ...prev,
+                                  [inp.name]: e.target.value,
+                                }))
+                              }
+                            />
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  <div className="quick-run-actions">
+                    <button
+                      id="btn-overview-run-live"
+                      type="button"
+                      className="btn btn-signal btn-lg"
+                      style={{ flex: 1 }}
+                      disabled={runningNow}
+                      onClick={handleOverviewRunLiveClick}
+                    >
+                      {runningNow && runMode === 'live' ? (
+                        <>
+                          <span className="spinner" />
+                          <span>Running Live…</span>
+                        </>
+                      ) : (
+                        <>
+                          <Zap size={15} />
+                          <span>Run Live</span>
+                        </>
+                      )}
+                    </button>
+
+                    <button
+                      id="btn-overview-run-dry"
+                      type="button"
+                      className="btn btn-ready"
+                      disabled={runningNow}
+                      onClick={handleOverviewDryRunClick}
+                    >
+                      {runningNow && runMode === 'dry_run' ? (
+                        <>
+                          <span className="spinner" />
+                          <span>Testing…</span>
+                        </>
+                      ) : (
+                        <>
+                          <Play size={14} />
+                          <span>Dry-Run</span>
+                        </>
+                      )}
+                    </button>
+                  </div>
+
+                  {runs.length > 0 && (
+                    <div className="quick-run-last-row">
+                      <span className="quick-run-last-meta">
+                        Last run:{' '}
+                        <strong>{formatRunStatus(runs[0].status).label}</strong> ·{' '}
+                        {runs[0].mode === 'live' ? 'LIVE' : 'DRY-RUN'}
+                      </span>
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-ghost"
+                        onClick={() => handleOpenRunInConsole(runs[0].id)}
+                      >
+                        View Live Replay →
+                      </button>
+                    </div>
+                  )}
+                </div>
+              </section>
+
               <section className="panel">
                 <div className="panel-header">
                   <h2 className="panel-title">Trigger & Persona</h2>
@@ -1983,9 +2494,11 @@ export function AgentForgeView({
         </div>
       )}
 
-      {/* TAB 3: RUN & TEST CONSOLE */}
+      {/* TAB 3: RUN & LIVE REPLAY CONSOLE */}
       {activeTab === 'console' && (
-        <div className="console-grid">
+        <>
+          {renderDesktopRunnerStrip()}
+          <div className="console-grid">
           {/* Left Column: Launch Form + Run History */}
           <div className="dossier-column">
             <section className="panel">
@@ -2558,6 +3071,7 @@ export function AgentForgeView({
             )}
           </div>
         </div>
+        </>
       )}
 
       {/* TAB 4: EXPORT & DEPLOY (5 FORMATS) */}
@@ -2688,11 +3202,32 @@ export function AgentForgeView({
             </div>
             <div className="modal-body">
               <p className="panel-subtitle">
-                Live mode executes against connected enterprise systems and
+                Live mode executes against your connected apps, APIs, and local
                 desktop workers (environment:{' '}
                 <strong className="mono">{currentEnv.toUpperCase()}</strong>).
-                High-risk steps still pause at Maker-Checker approval gates.
+                High-risk steps still pause at approval gates.
               </p>
+              {isDemoMode && (currentEnv !== 'production' || agent.status !== 'active') && (
+                <div className="quick-run-modal-note">
+                  <CheckCircle2 size={14} color="var(--accent-ready)" />
+                  <span>
+                    Local Studio mode: confirming will automatically activate this
+                    workflow for live execution.
+                  </span>
+                </div>
+              )}
+              {desktopBridge?.setLiveExecution &&
+                (!desktopWorkerStatus?.liveExecutionEnabled ||
+                  desktopWorkerStatus.emergencyStopActive) && (
+                  <div className="quick-run-modal-note">
+                    <Monitor size={14} color="var(--accent-slate)" />
+                    <span>
+                      Live PC Runner (Classic Outlook COM &amp; Windows UIA) will be
+                      armed automatically. Press <code className="mono">Ctrl+Shift+X</code>{' '}
+                      anytime to emergency-stop.
+                    </span>
+                  </div>
+                )}
               <div className="identity-editor-actions" style={{ marginTop: 12 }}>
                 <button
                   type="button"
@@ -2707,7 +3242,9 @@ export function AgentForgeView({
                   type="button"
                   className="btn btn-signal"
                   disabled={runningNow}
-                  onClick={() => void executeAgentRun('live')}
+                  onClick={() =>
+                    void executeAgentRun('live', confirmLiveRunSwitchToConsole)
+                  }
                 >
                   {runningNow ? <span className="spinner" /> : <Play size={14} />}
                   Confirm Live Execution

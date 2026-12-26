@@ -197,9 +197,10 @@ function annotateWindowPrivacy(info) {
   };
 }
 
-// Per-request timeouts for the persistent PowerShell host (active window probe vs live UIA action).
+// Per-request timeouts for the persistent PowerShell host (active window probe vs live UIA / Outlook COM action).
 const ACTIVE_WINDOW_TIMEOUT_MS = 5000;
 const PS_ACTION_TIMEOUT_MS = 15000;
+const PS_OUTLOOK_TIMEOUT_MS = 25000;
 const PS_BOOT_TIMEOUT_MS = 10000;
 
 const PS_READY_SENTINEL = '__ECHOFORM_PS_READY__';
@@ -348,6 +349,290 @@ public class EchoformWin32 {
 }
 
 [EchoformWin32]::EnableDpiAwareness()
+
+function ConvertTo-EchoformAsciiJson {
+  param([string]$Json)
+  if ([string]::IsNullOrEmpty($Json)) { return $Json }
+  $evaluator = [System.Text.RegularExpressions.MatchEvaluator]{
+    param($m)
+    '\\u' + ([int][char]$m.Value[0]).ToString('x4')
+  }
+  return [System.Text.RegularExpressions.Regex]::Replace($Json, '[^\\x00-\\x7F]', $evaluator)
+}
+
+function Normalize-EchoformSearchText {
+  param([string]$Text)
+  if ([string]::IsNullOrWhiteSpace($Text)) { return '' }
+  $s = $Text.ToLowerInvariant()
+  # Strip Arabic diacritics (tashkeel) and tatweel
+  $s = [System.Text.RegularExpressions.Regex]::Replace($s, '[\\u064B-\\u065F\\u0670\\u0640]', '')
+  # Normalize Arabic letter variants (Alef with Hamza/Madda -> Alef, Teh Marbuta -> Heh, Alef Maksura -> Yeh)
+  $s = [System.Text.RegularExpressions.Regex]::Replace($s, '[\\u0622\\u0623\\u0625]', ([string][char]0x0627))
+  $s = $s.Replace([char]0x0629, [char]0x0647)
+  $s = $s.Replace([char]0x0649, [char]0x064A)
+  $s = [System.Text.RegularExpressions.Regex]::Replace($s, '\\s+', ' ').Trim()
+  return $s
+}
+
+function Test-EchoformQueryMatch {
+  param(
+    [string]$Haystack,
+    [string]$Query
+  )
+  $normQuery = Normalize-EchoformSearchText $Query
+  if (-not $normQuery) { return $true }
+  $normHay = Normalize-EchoformSearchText $Haystack
+  if (-not $normHay) { return $false }
+  if ($normHay.IndexOf($normQuery, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+    return $true
+  }
+  $tokens = @($normQuery.Split([char[]]@(' '), [System.StringSplitOptions]::RemoveEmptyEntries))
+  if ($tokens.Count -le 1) { return $false }
+  foreach ($tok in $tokens) {
+    if ($normHay.IndexOf($tok, [System.StringComparison]::OrdinalIgnoreCase) -lt 0) {
+      return $false
+    }
+  }
+  return $true
+}
+
+function Get-EchoformOutlookApp {
+  $outlook = $null
+  $connectErr = ''
+  try {
+    $outlook = [System.Runtime.InteropServices.Marshal]::GetActiveObject('Outlook.Application')
+  } catch {
+    $connectErr = if ($_.Exception -and $_.Exception.Message) { [string]$_.Exception.Message } else { [string]$_ }
+    $outlook = $null
+  }
+  if ($null -eq $outlook) {
+    try {
+      $outlook = New-Object -ComObject Outlook.Application
+    } catch {
+      $newErr = if ($_.Exception -and $_.Exception.Message) { [string]$_.Exception.Message } else { [string]$_ }
+      throw ("Classic Outlook Desktop COM is unavailable (GetActiveObject: " + $connectErr + "; New-Object: " + $newErr + "). Make sure Classic Microsoft Outlook (not New Outlook) is installed and running under the same user session.")
+    }
+  }
+  $ns = $outlook.GetNamespace('MAPI')
+  if ($null -eq $ns) {
+    throw 'Classic Outlook Desktop MAPI namespace could not be opened.'
+  }
+  try {
+    [void]$ns.GetDefaultFolder(6)
+  } catch {
+    try {
+      [void]$ns.Logon('', '', $false, $false)
+      [void]$ns.GetDefaultFolder(6)
+    } catch {
+      $mapiErr = if ($_.Exception -and $_.Exception.Message) { [string]$_.Exception.Message } else { [string]$_ }
+      throw ("Classic Outlook MAPI mailbox is not accessible (" + $mapiErr + "). Open Classic Outlook and sign in to your mail profile first.")
+    }
+  }
+  return @{ outlook = $outlook; ns = $ns }
+}
+
+function Search-EchoformOutlookFolderTree {
+  param(
+    $ParentFolder,
+    [string]$TargetNorm,
+    [bool]$SubstringMode,
+    [int]$Depth,
+    [int]$MaxDepth,
+    [string]$SkipEntryId
+  )
+  if ($null -eq $ParentFolder -or $Depth -gt $MaxDepth) { return $null }
+  $subFolders = $null
+  try { $subFolders = $ParentFolder.Folders } catch { return $null }
+  if ($null -eq $subFolders) { return $null }
+  $count = 0
+  try { $count = [int]$subFolders.Count } catch { return $null }
+  for ($i = 1; $i -le $count; $i++) {
+    $child = $null
+    try { $child = $subFolders.Item($i) } catch { continue }
+    if ($null -eq $child) { continue }
+    $childId = ''
+    try { $childId = [string]$child.EntryID } catch {}
+    if ($SkipEntryId -and $childId -eq $SkipEntryId) { continue }
+
+    $childName = ''
+    try { $childName = [string]$child.Name } catch {}
+    $childNorm = Normalize-EchoformSearchText $childName
+    if ($childNorm) {
+      if (-not $SubstringMode -and $childNorm -eq $TargetNorm) {
+        return $child
+      }
+      if ($SubstringMode -and $childNorm.IndexOf($TargetNorm, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+        return $child
+      }
+    }
+
+    if ($Depth -lt $MaxDepth) {
+      $nested = Search-EchoformOutlookFolderTree -ParentFolder $child -TargetNorm $TargetNorm -SubstringMode $SubstringMode -Depth ($Depth + 1) -MaxDepth $MaxDepth -SkipEntryId $SkipEntryId
+      if ($null -ne $nested) { return $nested }
+    }
+  }
+  return $null
+}
+
+function Find-EchoformOutlookFolder {
+  param(
+    $Ns,
+    [string]$FolderName,
+    [bool]$CreateIfMissing = $false
+  )
+  $inbox = $Ns.GetDefaultFolder(6)
+  $rawName = if ($null -ne $FolderName) { $FolderName.Trim() } else { '' }
+  if (-not $rawName) {
+    return $inbox
+  }
+
+  $normName = Normalize-EchoformSearchText $rawName
+  $arabicInboxNorm = Normalize-EchoformSearchText 'البريد الوارد'
+  $inboxActualNorm = Normalize-EchoformSearchText ([string]$inbox.Name)
+  if ($normName -eq 'inbox' -or $normName -eq $arabicInboxNorm -or ($inboxActualNorm -and $normName -eq $inboxActualNorm)) {
+    return $inbox
+  }
+
+  $cleanTarget = $rawName
+  if ($cleanTarget -match '[/\\\\]') {
+    $segments = @($cleanTarget -split '[/\\\\]' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    if ($segments.Count -gt 0) {
+      $firstNorm = Normalize-EchoformSearchText $segments[0]
+      if ($firstNorm -eq 'inbox' -or $firstNorm -eq $arabicInboxNorm -or ($inboxActualNorm -and $firstNorm -eq $inboxActualNorm)) {
+        if ($segments.Count -eq 1) { return $inbox }
+        $cleanTarget = $segments[$segments.Count - 1]
+      } else {
+        $cleanTarget = $segments[$segments.Count - 1]
+      }
+    }
+  }
+  $targetNorm = Normalize-EchoformSearchText $cleanTarget
+  if (-not $targetNorm) { return $inbox }
+
+  $root = $null
+  try { $root = $inbox.Parent } catch { $root = $null }
+  $inboxId = ''
+  try { $inboxId = [string]$inbox.EntryID } catch {}
+
+  # Pass 1: exact case-insensitive (and Arabic-normalized) match across Inbox.Folders and Inbox.Parent.Folders (depth up to 3)
+  $found = Search-EchoformOutlookFolderTree -ParentFolder $inbox -TargetNorm $targetNorm -SubstringMode $false -Depth 1 -MaxDepth 3 -SkipEntryId ''
+  if ($null -ne $found) { return $found }
+  if ($null -ne $root) {
+    $found = Search-EchoformOutlookFolderTree -ParentFolder $root -TargetNorm $targetNorm -SubstringMode $false -Depth 1 -MaxDepth 3 -SkipEntryId $inboxId
+    if ($null -ne $found) { return $found }
+  }
+
+  # Pass 2: substring match across Inbox.Folders and Inbox.Parent.Folders (depth up to 3)
+  $found = Search-EchoformOutlookFolderTree -ParentFolder $inbox -TargetNorm $targetNorm -SubstringMode $true -Depth 1 -MaxDepth 3 -SkipEntryId ''
+  if ($null -ne $found) { return $found }
+  if ($null -ne $root) {
+    $found = Search-EchoformOutlookFolderTree -ParentFolder $root -TargetNorm $targetNorm -SubstringMode $true -Depth 1 -MaxDepth 3 -SkipEntryId $inboxId
+    if ($null -ne $found) { return $found }
+  }
+
+  if ($CreateIfMissing) {
+    try {
+      return $inbox.Folders.Add($cleanTarget)
+    } catch {
+      if ($null -ne $root) {
+        try {
+          return $root.Folders.Add($cleanTarget)
+        } catch {
+          $retry = Search-EchoformOutlookFolderTree -ParentFolder $inbox -TargetNorm $targetNorm -SubstringMode $false -Depth 1 -MaxDepth 3 -SkipEntryId ''
+          if ($null -ne $retry) { return $retry }
+          $retryRoot = Search-EchoformOutlookFolderTree -ParentFolder $root -TargetNorm $targetNorm -SubstringMode $false -Depth 1 -MaxDepth 3 -SkipEntryId ''
+          if ($null -ne $retryRoot) { return $retryRoot }
+          throw
+        }
+      }
+      throw
+    }
+  }
+
+  return $null
+}
+
+function Find-EchoformOutlookEmails {
+  param(
+    $Folder,
+    [string]$SenderQuery = '',
+    [string]$SubjectQuery = '',
+    [int]$MaxScan = 200
+  )
+  $foundEmails = New-Object System.Collections.ArrayList
+  if ($null -eq $Folder) { return $foundEmails.ToArray() }
+
+  $items = $Folder.Items
+  if ($null -eq $items) { return $foundEmails.ToArray() }
+  try {
+    [void]$items.Sort('[ReceivedTime]', $true)
+  } catch {
+    # Continue scanning even if a virtual/special folder refuses Sort
+  }
+
+  $total = 0
+  try { $total = [int]$items.Count } catch { $total = 0 }
+  if ($total -le 0) { return $foundEmails.ToArray() }
+
+  $scanLimit = [Math]::Min($total, $MaxScan)
+  $hasSenderQ = -not [string]::IsNullOrWhiteSpace($SenderQuery)
+  $hasSubjectQ = -not [string]::IsNullOrWhiteSpace($SubjectQuery)
+
+  for ($i = 1; $i -le $scanLimit; $i++) {
+    $item = $null
+    try { $item = $items.Item($i) } catch { continue }
+    if ($null -eq $item) { continue }
+
+    $itemClass = 0
+    try { $itemClass = [int]$item.Class } catch { continue }
+    if ($itemClass -ne 43) { continue }
+
+    $senderName = ''
+    $senderEmail = ''
+    $subject = ''
+    try { $senderName = [string]$item.SenderName } catch {}
+    try { $senderEmail = [string]$item.SenderEmailAddress } catch {}
+    try { $subject = [string]$item.Subject } catch {}
+
+    if ($hasSenderQ) {
+      $senderHaystack = ($senderName + ' ' + $senderEmail + ' ' + $subject)
+      if (-not (Test-EchoformQueryMatch -Haystack $senderHaystack -Query $SenderQuery)) {
+        continue
+      }
+    }
+
+    if ($hasSubjectQ) {
+      if (-not (Test-EchoformQueryMatch -Haystack $subject -Query $SubjectQuery)) {
+        continue
+      }
+    }
+
+    [void]$foundEmails.Add($item)
+  }
+
+  return $foundEmails.ToArray()
+}
+
+function Focus-EchoformOutlookWindow {
+  param($Outlook, $Item = $null)
+  if ($null -ne $Item) {
+    try {
+      $insp = $Item.GetInspector
+      if ($null -ne $insp) { [void]$insp.Activate() }
+    } catch {}
+  } elseif ($null -ne $Outlook) {
+    try {
+      $exp = $Outlook.ActiveExplorer()
+      if ($null -ne $exp) { [void]$exp.Activate() }
+    } catch {}
+  }
+  try {
+    $proc = Get-Process -Name 'OUTLOOK' -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
+    if ($null -ne $proc) {
+      [void][EchoformWin32]::TryFocusWindow($proc.MainWindowHandle)
+    }
+  } catch {}
+}
 
 function Invoke-EchoformOp {
   param(
@@ -663,6 +948,322 @@ function Invoke-EchoformOp {
     }
   }
 
+  if ($Op -eq 'outlook_action') {
+    $action = if ($null -ne $Params -and $null -ne $Params.outlookAction) { ([string]$Params.outlookAction).Trim().ToLowerInvariant() } else { '' }
+    $senderQuery = if ($null -ne $Params -and $null -ne $Params.senderQuery) { ([string]$Params.senderQuery).Trim() } else { '' }
+    $subjectQuery = if ($null -ne $Params -and $null -ne $Params.subjectQuery) { ([string]$Params.subjectQuery).Trim() } else { '' }
+    $sourceFolder = if ($null -ne $Params -and $null -ne $Params.sourceFolder -and ([string]$Params.sourceFolder).Trim()) { ([string]$Params.sourceFolder).Trim() } else { 'Inbox' }
+    $targetFolder = if ($null -ne $Params -and $null -ne $Params.targetFolder) { ([string]$Params.targetFolder).Trim() } else { '' }
+    $createFolderIfMissing = if ($null -ne $Params -and $null -ne $Params.createFolderIfMissing) { [bool]$Params.createFolderIfMissing } else { $true }
+    $openAfterMove = if ($null -ne $Params -and $null -ne $Params.openAfterMove) { [bool]$Params.openAfterMove } else { $false }
+    $moveAll = if ($null -ne $Params -and $null -ne $Params.moveAll) { [bool]$Params.moveAll } else { $false }
+    $replyBody = if ($null -ne $Params -and $null -ne $Params.replyBody) { [string]$Params.replyBody } else { '' }
+    $recipient = if ($null -ne $Params -and $null -ne $Params.recipient) { ([string]$Params.recipient).Trim() } else { '' }
+    $autoSend = if ($null -ne $Params -and $null -ne $Params.autoSend) { [bool]$Params.autoSend } else { $false }
+
+    if (-not $action) {
+      return @{
+        ok = $false
+        failed = $true
+        method = 'outlook_com'
+        action = ''
+        error = 'outlookAction is required (expected: move_email, open_email, read_email, reply_email, send_email, list_folders).'
+      }
+    }
+
+    try {
+      $conn = Get-EchoformOutlookApp
+      $outlook = $conn.outlook
+      $ns = $conn.ns
+
+      if ($action -eq 'list_folders') {
+        $inbox = $ns.GetDefaultFolder(6)
+        $topFolders = New-Object System.Collections.ArrayList
+        $inboxSubfolders = New-Object System.Collections.ArrayList
+        try {
+          $rootFolders = $inbox.Parent.Folders
+          for ($i = 1; $i -le $rootFolders.Count; $i++) {
+            try { [void]$topFolders.Add([string]$rootFolders.Item($i).Name) } catch {}
+          }
+        } catch {}
+        try {
+          $inFolders = $inbox.Folders
+          for ($i = 1; $i -le $inFolders.Count; $i++) {
+            try { [void]$inboxSubfolders.Add([string]$inFolders.Item($i).Name) } catch {}
+          }
+        } catch {}
+        return @{
+          ok = $true
+          failed = $false
+          method = 'outlook_com'
+          action = 'list_folders'
+          inboxName = [string]$inbox.Name
+          topLevelFolders = @($topFolders.ToArray())
+          inboxSubfolders = @($inboxSubfolders.ToArray())
+        }
+      }
+
+      if ($action -eq 'send_email') {
+        if ($autoSend -and -not $recipient) {
+          return @{
+            ok = $false
+            failed = $true
+            method = 'outlook_com'
+            action = 'send_email'
+            error = 'recipient is required when autoSend is true.'
+          }
+        }
+        if (-not $recipient -and -not $subjectQuery -and -not $replyBody) {
+          return @{
+            ok = $false
+            failed = $true
+            method = 'outlook_com'
+            action = 'send_email'
+            error = 'send_email requires at least one of recipient, subjectQuery, or replyBody.'
+          }
+        }
+        $mail = $outlook.CreateItem(0)
+        if ($recipient) { $mail.To = $recipient }
+        if ($subjectQuery) { $mail.Subject = $subjectQuery }
+        if ($replyBody) { $mail.Body = $replyBody }
+        $mailTo = try { [string]$mail.To } catch { $recipient }
+        $mailSubject = try { [string]$mail.Subject } catch { $subjectQuery }
+        $sent = $false
+        if ($autoSend) {
+          [void]$mail.Send()
+          $sent = $true
+        } else {
+          [void]$mail.Display()
+          Focus-EchoformOutlookWindow -Outlook $outlook -Item $mail
+        }
+        return @{
+          ok = $true
+          failed = $false
+          method = 'outlook_com'
+          action = 'send_email'
+          to = $mailTo
+          subject = $mailSubject
+          sent = $sent
+          draftOpened = (-not $sent)
+        }
+      }
+
+      if ($action -eq 'move_email' -or $action -eq 'open_email' -or $action -eq 'read_email' -or $action -eq 'reply_email') {
+        if ($action -eq 'move_email' -and -not $targetFolder) {
+          return @{
+            ok = $false
+            failed = $true
+            method = 'outlook_com'
+            action = 'move_email'
+            error = 'targetFolder is required for move_email.'
+          }
+        }
+        if ($action -eq 'move_email' -and -not $senderQuery -and -not $subjectQuery) {
+          return @{
+            ok = $false
+            failed = $true
+            method = 'outlook_com'
+            action = 'move_email'
+            error = 'move_email requires senderQuery or subjectQuery so Echoform never moves an arbitrary email.'
+          }
+        }
+
+        $srcFolder = Find-EchoformOutlookFolder -Ns $ns -FolderName $sourceFolder -CreateIfMissing $false
+        if ($null -eq $srcFolder) {
+          return @{
+            ok = $false
+            failed = $true
+            method = 'outlook_com'
+            action = $action
+            error = ("Source Outlook folder '" + $sourceFolder + "' was not found.")
+          }
+        }
+
+        $matched = @(Find-EchoformOutlookEmails -Folder $srcFolder -SenderQuery $senderQuery -SubjectQuery $subjectQuery -MaxScan 200)
+        if ($matched.Count -eq 0) {
+          $queryParts = @()
+          if ($senderQuery) { $queryParts += ("sender='" + $senderQuery + "'") }
+          if ($subjectQuery) { $queryParts += ("subject='" + $subjectQuery + "'") }
+          $queryDesc = if ($queryParts.Count -gt 0) { $queryParts -join ', ' } else { 'any email' }
+          return @{
+            ok = $false
+            failed = $true
+            method = 'outlook_com'
+            action = $action
+            sourceFolder = [string]$srcFolder.Name
+            error = ("No matching email found in '" + [string]$srcFolder.Name + "' for " + $queryDesc + " (scanned up to 200 most recent emails).")
+          }
+        }
+
+        if ($action -eq 'move_email') {
+          $destFolder = Find-EchoformOutlookFolder -Ns $ns -FolderName $targetFolder -CreateIfMissing $createFolderIfMissing
+          if ($null -eq $destFolder) {
+            return @{
+              ok = $false
+              failed = $true
+              method = 'outlook_com'
+              action = 'move_email'
+              error = ("Target Outlook folder '" + $targetFolder + "' was not found and createFolderIfMissing is false.")
+            }
+          }
+
+          $toMove = if ($moveAll) { $matched } else { @($matched[0]) }
+          $sameFolder = $false
+          try { $sameFolder = ([string]$srcFolder.EntryID -eq [string]$destFolder.EntryID) } catch {}
+
+          $hasFirst = $false
+          $firstSubject = ''
+          $firstSender = ''
+          $firstReceived = ''
+          $firstMovedItem = $null
+          $movedCount = 0
+
+          foreach ($item in $toMove) {
+            $subj = try { [string]$item.Subject } catch { '' }
+            $sndr = try { [string]$item.SenderName } catch { '' }
+            $rcvd = try { ([datetime]$item.ReceivedTime).ToString('o') } catch { try { [string]$item.ReceivedTime } catch { '' } }
+            if (-not $hasFirst) {
+              $hasFirst = $true
+              $firstSubject = $subj
+              $firstSender = $sndr
+              $firstReceived = $rcvd
+            }
+            if ($sameFolder) {
+              if ($null -eq $firstMovedItem) { $firstMovedItem = $item }
+            } else {
+              $movedRef = $item.Move($destFolder)
+              if ($null -eq $firstMovedItem) { $firstMovedItem = $movedRef }
+              $movedCount += 1
+            }
+          }
+
+          try {
+            $exp = $outlook.ActiveExplorer()
+            if ($null -ne $exp) {
+              $exp.CurrentFolder = $destFolder
+            }
+          } catch {}
+
+          if ($openAfterMove -and $null -ne $firstMovedItem) {
+            try {
+              [void]$firstMovedItem.Display()
+              Focus-EchoformOutlookWindow -Outlook $outlook -Item $firstMovedItem
+            } catch {}
+          }
+
+          return @{
+            ok = $true
+            failed = $false
+            method = 'outlook_com'
+            action = 'move_email'
+            movedCount = $movedCount
+            matchedCount = $matched.Count
+            matchedSubject = $firstSubject
+            matchedSender = $firstSender
+            receivedTime = $firstReceived
+            sourceFolder = [string]$srcFolder.Name
+            targetFolder = [string]$destFolder.Name
+            alreadyInTargetFolder = $sameFolder
+          }
+        }
+
+        if ($action -eq 'open_email') {
+          $item = $matched[0]
+          $subj = try { [string]$item.Subject } catch { '' }
+          $sndr = try { [string]$item.SenderName } catch { '' }
+          $rcvd = try { ([datetime]$item.ReceivedTime).ToString('o') } catch { try { [string]$item.ReceivedTime } catch { '' } }
+          [void]$item.Display()
+          Focus-EchoformOutlookWindow -Outlook $outlook -Item $item
+          return @{
+            ok = $true
+            failed = $false
+            method = 'outlook_com'
+            action = 'open_email'
+            matchedCount = $matched.Count
+            matchedSubject = $subj
+            matchedSender = $sndr
+            receivedTime = $rcvd
+            sourceFolder = [string]$srcFolder.Name
+          }
+        }
+
+        if ($action -eq 'read_email') {
+          $item = $matched[0]
+          $subj = try { [string]$item.Subject } catch { '' }
+          $sndr = try { [string]$item.SenderName } catch { '' }
+          $sndrEmail = try { [string]$item.SenderEmailAddress } catch { '' }
+          $rcvd = try { ([datetime]$item.ReceivedTime).ToString('o') } catch { try { [string]$item.ReceivedTime } catch { '' } }
+          $rawBody = try { if ($null -ne $item.Body) { [string]$item.Body } else { '' } } catch { '' }
+          $bodyPreview = if ($rawBody.Length -gt 0) { $rawBody.Substring(0, [Math]::Min(500, $rawBody.Length)) } else { '' }
+          return @{
+            ok = $true
+            failed = $false
+            method = 'outlook_com'
+            action = 'read_email'
+            matchedCount = $matched.Count
+            matchedSubject = $subj
+            matchedSender = $sndr
+            senderEmail = $sndrEmail
+            receivedTime = $rcvd
+            sourceFolder = [string]$srcFolder.Name
+            bodyPreview = $bodyPreview
+          }
+        }
+
+        if ($action -eq 'reply_email') {
+          $item = $matched[0]
+          $subj = try { [string]$item.Subject } catch { '' }
+          $sndr = try { [string]$item.SenderName } catch { '' }
+          $reply = $item.Reply()
+          if ($recipient) { $reply.To = $recipient }
+          if ($replyBody) {
+            $existingBody = try { [string]$reply.Body } catch { '' }
+            $reply.Body = $replyBody + [Environment]::NewLine + [Environment]::NewLine + $existingBody
+          }
+          $replySubj = try { [string]$reply.Subject } catch { '' }
+          $replyTo = try { [string]$reply.To } catch { $recipient }
+          $sent = $false
+          if ($autoSend) {
+            [void]$reply.Send()
+            $sent = $true
+          } else {
+            [void]$reply.Display()
+            Focus-EchoformOutlookWindow -Outlook $outlook -Item $reply
+          }
+          return @{
+            ok = $true
+            failed = $false
+            method = 'outlook_com'
+            action = 'reply_email'
+            matchedSubject = $subj
+            matchedSender = $sndr
+            replySubject = $replySubj
+            to = $replyTo
+            sent = $sent
+            draftOpened = (-not $sent)
+          }
+        }
+      }
+
+      return @{
+        ok = $false
+        failed = $true
+        method = 'outlook_com'
+        action = $action
+        error = ("Unsupported outlookAction '" + $action + "'. Expected one of: move_email, open_email, read_email, reply_email, send_email, list_folders.")
+      }
+    } catch {
+      $errMsg = if ($_.Exception -and $_.Exception.Message) { [string]$_.Exception.Message } else { [string]$_ }
+      return @{
+        ok = $false
+        failed = $true
+        method = 'outlook_com'
+        action = $action
+        error = $errMsg
+      }
+    }
+  }
+
   throw ("Unknown PowerShell host operation: " + $Op)
 }
 `;
@@ -697,7 +1298,7 @@ while ($true) {
     $errMsg = if ($_.Exception -and $_.Exception.Message) { [string]$_.Exception.Message } else { [string]$_ }
     $envelope = @{ ok = $false; id = $reqId; error = $errMsg }
   }
-  $jsonOut = $envelope | ConvertTo-Json -Compress -Depth 6
+  $jsonOut = ConvertTo-EchoformAsciiJson ($envelope | ConvertTo-Json -Compress -Depth 6)
   [Console]::Out.WriteLine(('${PS_RES_PREFIX}' + $reqId + '__') + $jsonOut)
   [Console]::Out.WriteLine(('${PS_DONE_PREFIX}' + $reqId + '__'))
   [Console]::Out.Flush()
@@ -717,7 +1318,7 @@ try {
   $errMsg = if ($_.Exception -and $_.Exception.Message) { [string]$_.Exception.Message } else { [string]$_ }
   $envelope = @{ ok = $false; id = $reqId; error = $errMsg }
 }
-$jsonOut = $envelope | ConvertTo-Json -Compress -Depth 6
+$jsonOut = ConvertTo-EchoformAsciiJson ($envelope | ConvertTo-Json -Compress -Depth 6)
 [Console]::Out.WriteLine(('${PS_RES_PREFIX}' + $reqId + '__') + $jsonOut)
 [Console]::Out.WriteLine(('${PS_DONE_PREFIX}' + $reqId + '__'))
 [Console]::Out.Flush()
@@ -1244,11 +1845,15 @@ class PsHostSession {
     const priority = options.priority || (op === 'get_active_window' ? 'normal' : 'high');
     const timeoutMs =
       options.timeoutMs ??
-      (op === 'get_active_window' ? ACTIVE_WINDOW_TIMEOUT_MS : PS_ACTION_TIMEOUT_MS);
+      (op === 'get_active_window'
+        ? ACTIVE_WINDOW_TIMEOUT_MS
+        : op === 'outlook_action'
+          ? PS_OUTLOOK_TIMEOUT_MS
+          : PS_ACTION_TIMEOUT_MS);
     const isAction =
       options.isAction !== undefined
         ? Boolean(options.isAction)
-        : op === 'locate_window' || op === 'execute_action';
+        : op === 'locate_window' || op === 'execute_action' || op === 'outlook_action';
 
     if (this.disposed) {
       const err = new Error('PowerShell host is shut down');
@@ -1312,10 +1917,14 @@ class PsHostSession {
     const isAction =
       options.isAction !== undefined
         ? Boolean(options.isAction)
-        : op === 'locate_window' || op === 'execute_action';
+        : op === 'locate_window' || op === 'execute_action' || op === 'outlook_action';
     const timeoutMs =
       options.timeoutMs ??
-      (isActiveWindow ? ACTIVE_WINDOW_TIMEOUT_MS : PS_ACTION_TIMEOUT_MS);
+      (isActiveWindow
+        ? ACTIVE_WINDOW_TIMEOUT_MS
+        : op === 'outlook_action'
+          ? PS_OUTLOOK_TIMEOUT_MS
+          : PS_ACTION_TIMEOUT_MS);
 
     if (isActiveWindow && this.activeWindowCoalesced) {
       return this.activeWindowCoalesced;
@@ -2028,6 +2637,23 @@ function killActivePowerShellChildren() {
   }
 }
 
+const VALID_OUTLOOK_ACTIONS = new Set([
+  'move_email',
+  'open_email',
+  'read_email',
+  'reply_email',
+  'send_email',
+  'list_folders',
+]);
+
+function isOutlookComSpec(spec) {
+  if (!spec || typeof spec !== 'object') return false;
+  return (
+    String(spec.automationStrategy || '').trim().toLowerCase() === 'outlook_com' ||
+    Boolean(String(spec.outlookAction || '').trim())
+  );
+}
+
 function parseRpaSpec(actionScript) {
   if (!actionScript || typeof actionScript !== 'string') {
     return { executionMode: 'dry_run' };
@@ -2038,7 +2664,53 @@ function parseRpaSpec(actionScript) {
   }
   try {
     const parsed = JSON.parse(match[1]);
-    return parsed && typeof parsed === 'object' ? parsed : { executionMode: 'dry_run' };
+    if (!parsed || typeof parsed !== 'object') {
+      return { executionMode: 'dry_run' };
+    }
+    const spec = { ...parsed };
+    if (typeof parsed.automationStrategy === 'string' && parsed.automationStrategy.trim()) {
+      spec.automationStrategy = parsed.automationStrategy.trim();
+    }
+    if (typeof parsed.outlookAction === 'string' && parsed.outlookAction.trim()) {
+      spec.outlookAction = parsed.outlookAction.trim().toLowerCase();
+    }
+    if (isOutlookComSpec(spec)) {
+      if (!spec.automationStrategy) {
+        spec.automationStrategy = 'outlook_com';
+      }
+      if (typeof parsed.senderQuery === 'string') {
+        spec.senderQuery = parsed.senderQuery.trim();
+      }
+      if (typeof parsed.subjectQuery === 'string') {
+        spec.subjectQuery = parsed.subjectQuery.trim();
+      }
+      spec.sourceFolder =
+        typeof parsed.sourceFolder === 'string' && parsed.sourceFolder.trim()
+          ? parsed.sourceFolder.trim()
+          : 'Inbox';
+      if (typeof parsed.targetFolder === 'string') {
+        spec.targetFolder = parsed.targetFolder.trim();
+      }
+      spec.createFolderIfMissing =
+        typeof parsed.createFolderIfMissing === 'boolean'
+          ? parsed.createFolderIfMissing
+          : true;
+      spec.openAfterMove =
+        typeof parsed.openAfterMove === 'boolean' ? parsed.openAfterMove : false;
+      spec.moveAll = typeof parsed.moveAll === 'boolean' ? parsed.moveAll : false;
+      spec.autoSend = typeof parsed.autoSend === 'boolean' ? parsed.autoSend : false;
+      if (typeof parsed.replyBody === 'string') {
+        spec.replyBody = parsed.replyBody;
+      } else if (typeof parsed.body === 'string') {
+        spec.replyBody = parsed.body;
+      }
+      if (typeof parsed.recipient === 'string') {
+        spec.recipient = parsed.recipient.trim();
+      } else if (typeof parsed.to === 'string') {
+        spec.recipient = parsed.to.trim();
+      }
+    }
+    return spec;
   } catch {
     return { executionMode: 'dry_run' };
   }
@@ -2304,16 +2976,369 @@ async function locateWindow(targetSpec, timeoutMs = PS_ACTION_TIMEOUT_MS) {
   );
 }
 
+function describeOutlookTarget(spec) {
+  const sender = String(spec?.senderQuery || '').trim();
+  const subject = String(spec?.subjectQuery || '').trim();
+  if (sender && subject) return `"${sender}" (${subject})`;
+  if (sender) return `${sender}'s`;
+  if (subject) return `"${subject}"`;
+  return 'matching';
+}
+
+function buildOutlookStartStatus(action, spec) {
+  const target = describeOutlookTarget(spec);
+  const dest = String(spec?.targetFolder || '').trim() || 'target folder';
+  if (action === 'move_email') {
+    return `Outlook COM: Moving ${target} email to ${dest}...`;
+  }
+  if (action === 'open_email') {
+    return `Outlook COM: Opening ${target} email in Outlook...`;
+  }
+  if (action === 'read_email') {
+    return `Outlook COM: Reading ${target} email in Outlook...`;
+  }
+  if (action === 'reply_email') {
+    return `Outlook COM: Drafting reply to ${target} email...`;
+  }
+  if (action === 'send_email') {
+    const to = String(spec?.recipient || '').trim() || 'recipient';
+    return `Outlook COM: ${spec?.autoSend ? 'Sending' : 'Drafting'} email to ${to}...`;
+  }
+  if (action === 'list_folders') {
+    return 'Outlook COM: Listing Outlook folders...';
+  }
+  return `Outlook COM: Running ${action}...`;
+}
+
+function buildOutlookCompleteStatus(action, res) {
+  const subj = res?.matchedSubject
+    ? ` ("${String(res.matchedSubject).slice(0, 48)}")`
+    : '';
+  if (action === 'move_email') {
+    const count = Number(res?.movedCount || 0);
+    const folder = String(res?.targetFolder || 'destination');
+    if (res?.alreadyInTargetFolder) {
+      return `Outlook COM: Email already in ${folder}${subj}`;
+    }
+    return `Outlook COM: Moved ${count} email${count === 1 ? '' : 's'} to ${folder}${subj}`;
+  }
+  if (action === 'open_email') {
+    return `Outlook COM: Opened email${subj}`;
+  }
+  if (action === 'read_email') {
+    return `Outlook COM: Read email${subj}`;
+  }
+  if (action === 'reply_email') {
+    return `Outlook COM: ${res?.sent ? 'Sent' : 'Opened draft'} reply${subj}`;
+  }
+  if (action === 'send_email') {
+    return `Outlook COM: ${res?.sent ? 'Sent' : 'Opened draft'} email`;
+  }
+  if (action === 'list_folders') {
+    const topCount = Array.isArray(res?.topLevelFolders)
+      ? res.topLevelFolders.length
+      : 0;
+    const subCount = Array.isArray(res?.inboxSubfolders)
+      ? res.inboxSubfolders.length
+      : 0;
+    return `Outlook COM: Listed ${topCount + subCount} Outlook folders`;
+  }
+  return `Outlook COM: ${action} completed`;
+}
+
+function resolveOutlookAction(spec) {
+  const explicit = String(spec?.outlookAction || '').trim().toLowerCase();
+  if (explicit) return explicit;
+  if (String(spec?.targetFolder || '').trim()) return 'move_email';
+  const rawAction = String(spec?.action || '').trim().toLowerCase();
+  if (rawAction.includes('move') || rawAction.includes('folder')) return 'move_email';
+  if (rawAction.includes('reply')) return 'reply_email';
+  if (rawAction.includes('send')) return 'send_email';
+  if (rawAction.includes('read')) return 'read_email';
+  if (rawAction.includes('list')) return 'list_folders';
+  if (rawAction.includes('open')) return 'open_email';
+  return '';
+}
+
+function getOutlookOverlayAnchor() {
+  try {
+    ensureOverlayWindow();
+    const display =
+      screen && typeof screen.getPrimaryDisplay === 'function'
+        ? screen.getPrimaryDisplay()
+        : null;
+    const b =
+      display && display.bounds
+        ? display.bounds
+        : { x: 0, y: 0, width: 1280, height: 720 };
+    const dipX = Math.round(b.x + (b.width || 1280) * 0.5);
+    const dipY = Math.round(b.y + 84);
+    return toOverlayLocalCoords(dipX, dipY, null);
+  } catch {
+    return { x: 640, y: 84, box: undefined };
+  }
+}
+
+async function executeOutlookComAction(job, rpaSpec) {
+  if (emergencyStopActive) {
+    return {
+      ok: false,
+      blocked: true,
+      emergencyStop: true,
+      failed: true,
+      method: 'outlook_com',
+      mode: 'outlook_com',
+      physicalMouseMoved: false,
+      error: 'emergency_stop',
+      reason: 'Emergency stop active — Outlook COM automation aborted.',
+    };
+  }
+
+  const targetApp = String(rpaSpec?.appName || job?.targetApp || 'Outlook Desktop');
+  const targetWin = String(rpaSpec?.windowTitle || '');
+  const privacyContext = [
+    targetWin,
+    String(rpaSpec?.subjectQuery || ''),
+    String(rpaSpec?.targetFolder || ''),
+  ]
+    .filter(Boolean)
+    .join(' ');
+  const blockedSpec = matchSensitiveBlocklist(targetApp, privacyContext);
+  if (blockedSpec) {
+    return {
+      ok: false,
+      blocked: true,
+      failed: true,
+      method: 'outlook_com',
+      mode: 'outlook_com',
+      physicalMouseMoved: false,
+      error: `Sensitive window blocklist matched "${blockedSpec}" — Outlook COM automation aborted.`,
+      reason: `Sensitive window blocklist matched "${blockedSpec}" — Outlook COM automation aborted.`,
+    };
+  }
+
+  const activeNow = await getActiveWindowInfo();
+  if (activeNow && activeNow.isSensitiveWindow) {
+    const rule = activeNow.matchedBlocklistRule || activeNow.appName;
+    return {
+      ok: false,
+      blocked: true,
+      failed: true,
+      method: 'outlook_com',
+      mode: 'outlook_com',
+      physicalMouseMoved: false,
+      error: `Active window matched sensitive blocklist "${rule}" — Outlook COM automation aborted.`,
+      reason: `Active window matched sensitive blocklist "${rule}" — Outlook COM automation aborted.`,
+    };
+  }
+
+  const outlookAction = resolveOutlookAction(rpaSpec);
+  if (!outlookAction || !VALID_OUTLOOK_ACTIONS.has(outlookAction)) {
+    const errMsg = outlookAction
+      ? `Unsupported outlookAction "${outlookAction}". Expected one of: ${Array.from(VALID_OUTLOOK_ACTIONS).join(', ')}.`
+      : 'outlookAction is required for Outlook COM automation.';
+    return {
+      ok: false,
+      failed: true,
+      method: 'outlook_com',
+      mode: 'outlook_com',
+      action: outlookAction,
+      physicalMouseMoved: false,
+      error: errMsg,
+      reason: errMsg,
+    };
+  }
+
+  const cursorId = (job && job.agentId) || 'echoform-outlook';
+  const cursorLabel = '[AI] Outlook COM';
+  const anchor = getOutlookOverlayAnchor();
+  const startStatus = buildOutlookStartStatus(outlookAction, rpaSpec);
+
+  await emitOverlayEvent({
+    type: 'move',
+    cursorId,
+    label: cursorLabel,
+    color: '#2C4A6E',
+    mode: 'act',
+    speed: overlayActionSpeed,
+    x: anchor.x,
+    y: anchor.y,
+    callout: startStatus,
+    hudStatus: startStatus,
+  });
+
+  if (emergencyStopActive) {
+    return {
+      ok: false,
+      blocked: true,
+      emergencyStop: true,
+      failed: true,
+      method: 'outlook_com',
+      mode: 'outlook_com',
+      action: outlookAction,
+      physicalMouseMoved: false,
+      error: 'emergency_stop',
+      reason: 'Emergency stop triggered before Outlook COM execution.',
+    };
+  }
+
+  const params = {
+    outlookAction,
+    senderQuery: String(rpaSpec?.senderQuery || ''),
+    subjectQuery: String(rpaSpec?.subjectQuery || ''),
+    sourceFolder: String(rpaSpec?.sourceFolder || 'Inbox'),
+    targetFolder: String(rpaSpec?.targetFolder || ''),
+    createFolderIfMissing: rpaSpec?.createFolderIfMissing !== false,
+    openAfterMove: Boolean(rpaSpec?.openAfterMove),
+    moveAll: Boolean(rpaSpec?.moveAll),
+    replyBody: String(rpaSpec?.replyBody || ''),
+    recipient: String(rpaSpec?.recipient || ''),
+    autoSend: Boolean(rpaSpec?.autoSend),
+  };
+
+  let res;
+  try {
+    res = await psHost.request('outlook_action', params, {
+      priority: 'high',
+      timeoutMs: PS_OUTLOOK_TIMEOUT_MS,
+      isAction: true,
+    });
+  } catch (err) {
+    if (emergencyStopActive || err?.code === 'EMERGENCY_STOP') {
+      return {
+        ok: false,
+        blocked: true,
+        emergencyStop: true,
+        failed: true,
+        method: 'outlook_com',
+        mode: 'outlook_com',
+        action: outlookAction,
+        physicalMouseMoved: false,
+        error: 'emergency_stop',
+        reason: 'Emergency stop terminated active Outlook COM action.',
+      };
+    }
+    const errMsg = err instanceof Error ? err.message : String(err);
+    await emitOverlayEvent({
+      type: 'move',
+      cursorId,
+      label: cursorLabel,
+      color: '#D9381E',
+      mode: 'act',
+      speed: overlayActionSpeed,
+      x: anchor.x,
+      y: anchor.y,
+      callout: `Outlook COM failed: ${errMsg.slice(0, 140)}`,
+      hudStatus: `Outlook COM failed: ${errMsg.slice(0, 90)}`,
+    });
+    return {
+      ok: false,
+      failed: true,
+      method: 'outlook_com',
+      mode: 'outlook_com',
+      action: outlookAction,
+      physicalMouseMoved: false,
+      error: errMsg,
+      reason: errMsg,
+    };
+  }
+
+  if (emergencyStopActive) {
+    return {
+      ok: false,
+      blocked: true,
+      emergencyStop: true,
+      failed: true,
+      method: 'outlook_com',
+      mode: 'outlook_com',
+      action: outlookAction,
+      physicalMouseMoved: false,
+      error: 'emergency_stop',
+      reason: 'Emergency stop triggered during Outlook COM execution.',
+    };
+  }
+
+  if (!res || typeof res !== 'object') {
+    const errMsg = 'Unexpected non-object response from Outlook COM PowerShell host.';
+    return {
+      ok: false,
+      failed: true,
+      method: 'outlook_com',
+      mode: 'outlook_com',
+      action: outlookAction,
+      physicalMouseMoved: false,
+      error: errMsg,
+      reason: errMsg,
+    };
+  }
+
+  if (res.ok === false || res.failed === true || res.error) {
+    const errMsg = String(res.error || res.reason || 'Outlook COM automation failed.');
+    await emitOverlayEvent({
+      type: 'move',
+      cursorId,
+      label: cursorLabel,
+      color: '#D9381E',
+      mode: 'act',
+      speed: overlayActionSpeed,
+      x: anchor.x,
+      y: anchor.y,
+      callout: `Outlook COM failed: ${errMsg.slice(0, 140)}`,
+      hudStatus: `Outlook COM failed: ${errMsg.slice(0, 90)}`,
+    });
+    return {
+      ...res,
+      ok: false,
+      failed: true,
+      method: 'outlook_com',
+      mode: 'outlook_com',
+      action: res.action || outlookAction,
+      physicalMouseMoved: false,
+      error: errMsg,
+      reason: errMsg,
+    };
+  }
+
+  const doneStatus = buildOutlookCompleteStatus(outlookAction, res);
+  await emitOverlayEvent({
+    type: 'click',
+    cursorId,
+    label: cursorLabel,
+    color: '#1D6F52',
+    mode: 'act',
+    speed: overlayActionSpeed,
+    x: anchor.x,
+    y: anchor.y,
+    callout: doneStatus,
+    hudStatus: doneStatus,
+  });
+
+  return {
+    ...res,
+    ok: true,
+    failed: false,
+    method: 'outlook_com',
+    mode: 'outlook_com',
+    action: res.action || outlookAction,
+    physicalMouseMoved: false,
+    invokedVia: 'outlook_com',
+  };
+}
+
 async function executeWin32DesktopAction(job, rpaSpec) {
   if (emergencyStopActive) {
     return {
       blocked: true,
       emergencyStop: true,
-      mode: 'twin_cursor_uia',
+      mode: isOutlookComSpec(rpaSpec) ? 'outlook_com' : 'twin_cursor_uia',
       physicalMouseMoved: false,
       error: 'emergency_stop',
       reason: 'Emergency stop active — OS input aborted.',
     };
+  }
+
+  if (isOutlookComSpec(rpaSpec)) {
+    return executeOutlookComAction(job, rpaSpec);
   }
 
   const targetApp = String(rpaSpec.appName || job.targetApp || 'Desktop Application');
@@ -2730,11 +3755,13 @@ async function pollDesktopWorkerJobsOnce() {
       }
 
       const targetApp = job.targetApp || rpaSpec.appName || 'Desktop Application';
-      const actionPreview = rpaSpec.action
-        ? String(rpaSpec.action).slice(0, 120)
-        : job.actionScript
-          ? String(job.actionScript).slice(0, 120)
-          : 'uia.execute';
+      const actionPreview = rpaSpec.outlookAction
+        ? `outlook.${rpaSpec.outlookAction}`
+        : rpaSpec.action
+          ? String(rpaSpec.action).slice(0, 120)
+          : job.actionScript
+            ? String(job.actionScript).slice(0, 120)
+            : 'uia.execute';
       console.log(
         `[Echoform Worker] Claimed job ${job.id} (${executionMode}, ${targetApp}: ${actionPreview})`
       );
@@ -2780,10 +3807,12 @@ async function pollDesktopWorkerJobsOnce() {
           } catch (err) {
             finalStatus = 'failed';
             const isStop = emergencyStopActive || err?.code === 'EMERGENCY_STOP';
+            const isOutlook = isOutlookComSpec(rpaSpec);
             resultOutput = JSON.stringify({
               workerId: WORKER_ID,
               simulated: false,
-              mode: 'win32_live_uia',
+              mode: isOutlook ? 'outlook_com' : 'win32_live_uia',
+              ...(isOutlook ? { ok: false, failed: true, method: 'outlook_com' } : {}),
               targetApp,
               action: actionPreview,
               timestamp: new Date().toISOString(),
@@ -2820,15 +3849,23 @@ async function pollDesktopWorkerJobsOnce() {
   }
 }
 
-function startDesktopWorkerPoller() {
-  if (!WORKER_MODE || workerPollTimer !== null || emergencyStopActive) return;
+function startDesktopWorkerPoller(options = {}) {
+  const force = Boolean(options && options.force);
+  if (
+    (!WORKER_MODE && !liveDesktopExecution && !force) ||
+    workerPollTimer !== null ||
+    emergencyStopActive
+  ) {
+    return false;
+  }
   console.log(
-    `[Echoform Worker] Starting background desktop worker poller (${WORKER_ID}) every ${WORKER_POLL_MS}ms (liveDesktopExecution=${liveDesktopExecution}, auth=${describeWorkerAuthMode()}, heartbeatMs=${WORKER_HEARTBEAT_MS})`
+    `[Echoform Worker] Starting background desktop worker poller (${WORKER_ID}) every ${WORKER_POLL_MS}ms (liveDesktopExecution=${liveDesktopExecution}, workerMode=${WORKER_MODE}, auth=${describeWorkerAuthMode()}, heartbeatMs=${WORKER_HEARTBEAT_MS})`
   );
   void pollDesktopWorkerJobsOnce();
   workerPollTimer = setInterval(() => {
     void pollDesktopWorkerJobsOnce();
   }, WORKER_POLL_MS);
+  return true;
 }
 
 function stopDesktopWorkerPoller() {
@@ -2836,6 +3873,41 @@ function stopDesktopWorkerPoller() {
     clearInterval(workerPollTimer);
     workerPollTimer = null;
   }
+}
+
+function getWorkerStatusSnapshot() {
+  return {
+    liveExecutionEnabled: Boolean(liveDesktopExecution),
+    workerPollingActive: workerPollTimer !== null,
+    platform: process.platform,
+    outlookComSupported: process.platform === 'win32',
+    emergencyStopActive: Boolean(emergencyStopActive),
+  };
+}
+
+function setLiveExecutionEnabled(enabled) {
+  const next = Boolean(enabled);
+  liveDesktopExecution = next;
+  if (next) {
+    emergencyStopActive = false;
+    skippedLiveJobIds.clear();
+    ensureEmergencyStopShortcutRegistered({ warnOnFailure: false });
+    if (process.platform === 'win32') {
+      psHost.warmup();
+    }
+    startDesktopWorkerPoller({ force: true });
+  } else if (!WORKER_MODE) {
+    stopDesktopWorkerPoller();
+  }
+  console.log(
+    `[Echoform Worker] Live desktop Win32/UIA & Outlook COM execution set to ${liveDesktopExecution} (workerPollingActive=${workerPollTimer !== null}, emergencyStopHotkey=${emergencyStopAccelerator || 'UNAVAILABLE'})`
+  );
+  return {
+    ok: true,
+    liveDesktopExecution,
+    ...getWorkerStatusSnapshot(),
+    emergencyStopHotkey: emergencyStopAccelerator || 'UNAVAILABLE',
+  };
 }
 
 function triggerEmergencyStop() {
@@ -2963,6 +4035,8 @@ function registerIpcHandlers() {
       workerId: WORKER_ID,
       workerAuthMode: getWorkerBearerToken() ? 'bearer_token' : 'session_cookie',
       liveDesktopExecution,
+      workerPollingActive: workerPollTimer !== null,
+      outlookComSupported: process.platform === 'win32',
       emergencyStopActive,
       overlayMode,
       overlayActionSpeed,
@@ -2971,19 +4045,14 @@ function registerIpcHandlers() {
     };
   });
 
+  ipcMain.handle('echoform:get-worker-status', (event) => {
+    assertAllowedIpcSender(event);
+    return getWorkerStatusSnapshot();
+  });
+
   ipcMain.handle('echoform:set-live-execution', (event, enabled) => {
     assertAllowedIpcSender(event);
-    const next = Boolean(enabled);
-    liveDesktopExecution = next;
-    if (next) {
-      emergencyStopActive = false;
-      skippedLiveJobIds.clear();
-      startDesktopWorkerPoller();
-    }
-    console.log(
-      `[Echoform Worker] Live desktop Win32/UIA execution set to ${liveDesktopExecution}`
-    );
-    return { ok: true, liveDesktopExecution };
+    return setLiveExecutionEnabled(enabled);
   });
 
   ipcMain.handle('echoform:set-overlay-config', (event, cfg) => {
@@ -3040,8 +4109,39 @@ function registerFirstAvailableShortcut(accelerators, handler, label) {
   return null;
 }
 
+function ensureEmergencyStopShortcutRegistered(options = {}) {
+  const warnOnFailure = Boolean(options && options.warnOnFailure);
+  if (emergencyStopAccelerator) {
+    return emergencyStopAccelerator;
+  }
+  if (typeof app?.isReady === 'function' && !app.isReady()) {
+    return null;
+  }
+  // Emergency kill-switch: immediately disables live OS execution, kills in-flight PowerShell, and clears AI cursors
+  const registered = registerFirstAvailableShortcut(
+    ['CommandOrControl+Shift+X', 'CommandOrControl+Alt+Shift+X'],
+    triggerEmergencyStop,
+    'emergency-stop-worker'
+  );
+  emergencyStopAccelerator = registered
+    ? formatAcceleratorForDisplay(registered)
+    : null;
+
+  if (!emergencyStopAccelerator && warnOnFailure) {
+    try {
+      dialog.showErrorBox(
+        'Echoform kill-switch hotkey unavailable',
+        'Could not register global Ctrl+Shift+X (or Ctrl+Alt+Shift+X) for the live worker emergency stop because another application owns it. Close the conflicting app or disable Live Execution before running live desktop jobs.'
+      );
+    } catch {
+      // Dialog may be unavailable in headless mode
+    }
+  }
+  return emergencyStopAccelerator;
+}
+
 function registerGlobalShortcuts() {
-  // Scope capture hotkeys to Capture mode and kill-switch to Worker mode so
+  // Scope capture hotkeys to Capture mode and kill-switch to Worker/Live mode so
   // running desktop:capture and desktop:workforce:live together never collides.
   if (APP_MODE === 'capture') {
     registerFirstAvailableShortcut(
@@ -3073,23 +4173,8 @@ function registerGlobalShortcuts() {
     );
   }
 
-  if (WORKER_MODE) {
-    // Emergency kill-switch: immediately disables live OS execution, kills in-flight PowerShell, and clears AI cursors
-    const registered = registerFirstAvailableShortcut(
-      ['CommandOrControl+Shift+X', 'CommandOrControl+Alt+Shift+X'],
-      triggerEmergencyStop,
-      'emergency-stop-worker'
-    );
-    emergencyStopAccelerator = registered
-      ? formatAcceleratorForDisplay(registered)
-      : null;
-
-    if (!emergencyStopAccelerator && liveDesktopExecution) {
-      dialog.showErrorBox(
-        'Echoform kill-switch hotkey unavailable',
-        'Could not register global Ctrl+Shift+X (or Ctrl+Alt+Shift+X) for the live worker emergency stop because another application owns it. Close the conflicting app or disable Live Execution before running live desktop jobs.'
-      );
-    }
+  if (WORKER_MODE || liveDesktopExecution) {
+    ensureEmergencyStopShortcutRegistered({ warnOnFailure: liveDesktopExecution });
   }
 }
 
@@ -3177,7 +4262,9 @@ module.exports = {
   PS_DONE_PREFIX,
   ACTIVE_WINDOW_TIMEOUT_MS,
   PS_ACTION_TIMEOUT_MS,
+  PS_OUTLOOK_TIMEOUT_MS,
   WORKER_HEARTBEAT_MS,
+  VALID_OUTLOOK_ACTIONS,
   serializeJsonAsciiSafe,
   buildPsHostBootstrapCommand,
   parseFramedPsResponse,
@@ -3191,10 +4278,17 @@ module.exports = {
   matchSensitiveBlocklist,
   isBlockedSendKeysCode,
   translateHotkeyToSendKeys,
+  isOutlookComSpec,
   parseRpaSpec,
   locateWindow,
+  executeOutlookComAction,
   executeWin32DesktopAction,
   getActiveWindowInfo,
+  startDesktopWorkerPoller,
+  stopDesktopWorkerPoller,
+  getWorkerStatusSnapshot,
+  setLiveExecutionEnabled,
+  ensureEmergencyStopShortcutRegistered,
   triggerEmergencyStop,
   psHost,
 };

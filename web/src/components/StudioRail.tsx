@@ -1,7 +1,10 @@
+import { useState } from 'react';
 import type { ActiveOperator, AppMode, UserRole } from '@cloner/shared';
 import {
   Activity,
   Bot,
+  ChevronDown,
+  ChevronRight,
   FileText,
   FolderKanban,
   Globe,
@@ -48,6 +51,18 @@ export interface StudioRailProps {
   connectorCount: number;
   activeProvider: string;
   isDesktopApp: boolean;
+}
+
+const ADVANCED_NAV_SECTIONS = new Set<NavSection>([
+  'approvals',
+  'governance',
+  'audit',
+  'intake',
+  'live_systems',
+]);
+
+function isCaptureNavSection(nav: NavSection): nav is CaptureNavSection {
+  return nav === 'capture' || nav === 'sessions' || nav === 'capture_settings';
 }
 
 function formatProviderLabel(provider: string): string {
@@ -106,12 +121,24 @@ export function StudioRail({
   activeProvider,
   isDesktopApp,
 }: StudioRailProps) {
-  const isCaptureMode = appMode === 'capture';
+  const [advancedOpen, setAdvancedOpen] = useState(false);
+
+  const isSettingsActive =
+    activeNav === 'capture_settings' || activeNav === 'workforce_settings';
+  const isAdvancedActive = ADVANCED_NAV_SECTIONS.has(activeNav);
+
+  const handleNavClick = (nav: NavSection) => {
+    const targetMode: AppMode = isCaptureNavSection(nav) ? 'capture' : 'workforce';
+    if (targetMode !== appMode) {
+      onSwitchAppMode(targetMode);
+    }
+    onSelectNav(nav);
+  };
 
   return (
     <>
       <aside className="studio-rail" aria-label="Echoform studio navigation">
-        {/* Brand Header */}
+        {/* Unified Brand Header */}
         <div className="rail-brand">
           <div className="rail-emblem" aria-hidden="true">
             <svg width="22" height="22" viewBox="0 0 64 64" fill="none">
@@ -147,170 +174,153 @@ export function StudioRail({
           </div>
           <div className="rail-brand-text">
             <span className="rail-wordmark">Echoform</span>
-            <span
-              className={`rail-kicker ${
-                isCaptureMode ? 'is-capture' : 'is-workforce'
-              }`}
-            >
-              {isCaptureMode ? 'CAPTURE APP' : 'WORKFORCE APP'}
-            </span>
+            <span className="rail-kicker">AUTOMATION STUDIO</span>
           </div>
         </div>
 
-        {/* Dual-App Mode Switcher */}
-        <div
-          className="app-mode-switcher"
-          role="tablist"
-          aria-label="Echoform application switcher"
-        >
+        {/* Primary CTA */}
+        <div className="rail-cta-wrap">
           <button
-            id="switch-app-capture"
+            id="rail-new-recording-btn"
             type="button"
-            role="tab"
-            aria-selected={isCaptureMode}
-            className={`app-mode-segment ${isCaptureMode ? 'is-active' : ''}`}
-            onClick={() => onSwitchAppMode('capture')}
-            title="Echoform Capture — Read-only workflow recorder with zero execution rights"
+            className="btn btn-signal rail-record-btn"
+            onClick={onNewCapture}
           >
-            <span className="app-mode-dot is-signal" aria-hidden="true" />
-            <span>Capture</span>
-          </button>
-          <button
-            id="switch-app-workforce"
-            type="button"
-            role="tab"
-            aria-selected={!isCaptureMode}
-            className={`app-mode-segment ${!isCaptureMode ? 'is-active' : ''}`}
-            onClick={() => onSwitchAppMode('workforce')}
-            title="Echoform Workforce — Enterprise AI agent forge, approvals, live systems & admin"
-          >
-            <span>Workforce</span>
-            {pendingApprovalCount > 0 && isCaptureMode && (
-              <span
-                className="app-mode-alert-pip"
-                aria-label={`${pendingApprovalCount} pending approvals`}
-              >
-                {pendingApprovalCount}
-              </span>
-            )}
+            <Plus size={15} strokeWidth={2.4} />
+            <span>New Automation</span>
           </button>
         </div>
 
-        {/* Scrollable Navigation Region */}
+        {/* Unified Scrollable Navigation */}
         <div className="rail-nav-scroll">
-          {isCaptureMode ? (
-            <>
-              <div className="rail-cta-wrap">
-                <button
-                  id="rail-new-recording-btn"
-                  type="button"
-                  className="btn btn-signal rail-record-btn"
-                  onClick={onNewCapture}
-                >
-                  <Plus size={15} strokeWidth={2.4} />
-                  <span>New Recording</span>
-                </button>
-              </div>
+          <div className="rail-group-label">Workspace</div>
+          <nav className="rail-nav" aria-label="Echoform primary navigation">
+            <button
+              id="nav-capture"
+              type="button"
+              className={`rail-nav-btn ${
+                activeNav === 'capture' ? 'is-active' : ''
+              }`}
+              onClick={() => handleNavClick('capture')}
+            >
+              <span className="rail-nav-left">
+                <Radio size={15} strokeWidth={1.9} />
+                <span>Create / Record</span>
+              </span>
+            </button>
 
-              <div className="rail-group-label">Capture Workspace</div>
-              <nav className="rail-nav" aria-label="Echoform Capture sections">
-                <button
-                  id="nav-capture"
-                  type="button"
-                  className={`rail-nav-btn ${
-                    activeNav === 'capture' ? 'is-active' : ''
-                  }`}
-                  onClick={() => onSelectNav('capture')}
-                >
-                  <span className="rail-nav-left">
-                    <Radio size={15} strokeWidth={1.9} />
-                    <span>Capture Studio</span>
+            <button
+              id="nav-agents"
+              type="button"
+              className={`rail-nav-btn ${
+                activeNav === 'agents' ? 'is-active' : ''
+              }`}
+              onClick={() => handleNavClick('agents')}
+            >
+              <span className="rail-nav-left">
+                <Bot size={15} strokeWidth={1.9} />
+                <span>My Automations</span>
+              </span>
+              <span className="rail-count">{agentCount}</span>
+            </button>
+
+            <button
+              id="nav-sessions"
+              type="button"
+              className={`rail-nav-btn ${
+                activeNav === 'sessions' ? 'is-active' : ''
+              }`}
+              onClick={() => handleNavClick('sessions')}
+            >
+              <span className="rail-nav-left">
+                <FolderKanban size={15} strokeWidth={1.9} />
+                <span>Recordings</span>
+              </span>
+              <span className="rail-count">{sessionCount}</span>
+            </button>
+
+            <button
+              id="nav-connectors"
+              type="button"
+              className={`rail-nav-btn ${
+                activeNav === 'connectors' ? 'is-active' : ''
+              }`}
+              onClick={() => handleNavClick('connectors')}
+            >
+              <span className="rail-nav-left">
+                <Plug size={15} strokeWidth={1.9} />
+                <span>API Connectors</span>
+              </span>
+              <span className="rail-count">{connectorCount}</span>
+            </button>
+
+            <button
+              id="nav-settings"
+              type="button"
+              className={`rail-nav-btn ${isSettingsActive ? 'is-active' : ''}`}
+              onClick={() =>
+                handleNavClick(
+                  appMode === 'capture' ? 'capture_settings' : 'workforce_settings'
+                )
+              }
+            >
+              <span className="rail-nav-left">
+                <SlidersHorizontal size={15} strokeWidth={1.9} />
+                <span>Settings</span>
+              </span>
+            </button>
+          </nav>
+
+          {/* Collapsible Enterprise & Governance Accordion (collapsed by default) */}
+          <div className="rail-advanced-section">
+            <button
+              id="rail-advanced-toggle"
+              type="button"
+              className={`rail-advanced-toggle ${
+                isAdvancedActive && !advancedOpen ? 'has-active-child' : ''
+              }`}
+              aria-expanded={advancedOpen}
+              aria-controls="rail-advanced-menu"
+              onClick={() => setAdvancedOpen((prev) => !prev)}
+            >
+              <span className="rail-advanced-toggle-left">
+                {advancedOpen ? (
+                  <ChevronDown size={13} strokeWidth={2.2} />
+                ) : (
+                  <ChevronRight size={13} strokeWidth={2.2} />
+                )}
+                <span>Enterprise &amp; Governance</span>
+              </span>
+              <span className="rail-advanced-toggle-right">
+                {pendingApprovalCount > 0 && (
+                  <span
+                    className="rail-advanced-pip"
+                    title={`${pendingApprovalCount} pending approval${pendingApprovalCount === 1 ? '' : 's'}`}
+                    aria-label={`${pendingApprovalCount} pending approvals`}
+                  >
+                    {pendingApprovalCount}
                   </span>
-                </button>
+                )}
+              </span>
+            </button>
 
-                <button
-                  id="nav-sessions"
-                  type="button"
-                  className={`rail-nav-btn ${
-                    activeNav === 'sessions' ? 'is-active' : ''
-                  }`}
-                  onClick={() => onSelectNav('sessions')}
-                >
-                  <span className="rail-nav-left">
-                    <FolderKanban size={15} strokeWidth={1.9} />
-                    <span>My Recordings</span>
-                  </span>
-                  <span className="rail-count">{sessionCount}</span>
-                </button>
-
-                <button
-                  id="nav-capture-settings"
-                  type="button"
-                  className={`rail-nav-btn ${
-                    activeNav === 'capture_settings' ? 'is-active' : ''
-                  }`}
-                  onClick={() => onSelectNav('capture_settings')}
-                >
-                  <span className="rail-nav-left">
-                    <SlidersHorizontal size={15} strokeWidth={1.9} />
-                    <span>Capture Settings</span>
-                  </span>
-                </button>
-              </nav>
-
-              <div
-                className="rail-security-note"
-                title="Echoform Capture operates strictly in read-only workstation recording mode with zero production execution secrets."
+            {advancedOpen && (
+              <nav
+                id="rail-advanced-menu"
+                className="rail-nav rail-advanced-list"
+                aria-label="Enterprise and governance sections"
               >
-                <Lock size={13} strokeWidth={2} />
-                <span>Capture Only · Zero Production Credentials</span>
-              </div>
-            </>
-          ) : (
-            <>
-              <div className="rail-group-label">Operations</div>
-              <nav className="rail-nav" aria-label="Echoform Workforce operations">
-                <button
-                  id="nav-intake"
-                  type="button"
-                  className={`rail-nav-btn ${
-                    activeNav === 'intake' ? 'is-active' : ''
-                  }`}
-                  onClick={() => onSelectNav('intake')}
-                >
-                  <span className="rail-nav-left">
-                    <Inbox size={15} strokeWidth={1.9} />
-                    <span>Handoff Intake</span>
-                  </span>
-                  <span className="rail-count">{handedOffCount}</span>
-                </button>
-
-                <button
-                  id="nav-agents"
-                  type="button"
-                  className={`rail-nav-btn ${
-                    activeNav === 'agents' ? 'is-active' : ''
-                  }`}
-                  onClick={() => onSelectNav('agents')}
-                >
-                  <span className="rail-nav-left">
-                    <Bot size={15} strokeWidth={1.9} />
-                    <span>AI Agents</span>
-                  </span>
-                  <span className="rail-count">{agentCount}</span>
-                </button>
-
                 <button
                   id="nav-approvals"
                   type="button"
-                  className={`rail-nav-btn ${
+                  className={`rail-nav-btn is-compact ${
                     activeNav === 'approvals' ? 'is-active' : ''
                   }`}
-                  onClick={() => onSelectNav('approvals')}
+                  onClick={() => handleNavClick('approvals')}
                 >
                   <span className="rail-nav-left">
-                    <UserCheck size={15} strokeWidth={1.9} />
-                    <span>Approval Queue</span>
+                    <UserCheck size={14} strokeWidth={1.9} />
+                    <span>Approvals</span>
                   </span>
                   <span
                     className={
@@ -324,84 +334,67 @@ export function StudioRail({
                 </button>
 
                 <button
-                  id="nav-live-systems"
-                  type="button"
-                  className={`rail-nav-btn ${
-                    activeNav === 'live_systems' ? 'is-active' : ''
-                  }`}
-                  onClick={() => onSelectNav('live_systems')}
-                >
-                  <span className="rail-nav-left">
-                    <Activity size={15} strokeWidth={1.9} />
-                    <span>Live Bank Systems</span>
-                  </span>
-                </button>
-              </nav>
-
-              <div className="rail-group-label">Admin Portal</div>
-              <nav className="rail-nav" aria-label="Echoform Workforce administration">
-                <button
-                  id="nav-connectors"
-                  type="button"
-                  className={`rail-nav-btn ${
-                    activeNav === 'connectors' ? 'is-active' : ''
-                  }`}
-                  onClick={() => onSelectNav('connectors')}
-                >
-                  <span className="rail-nav-left">
-                    <Plug size={15} strokeWidth={1.9} />
-                    <span>Connectors Hub</span>
-                  </span>
-                  <span className="rail-count">{connectorCount}</span>
-                </button>
-
-                <button
                   id="nav-governance"
                   type="button"
-                  className={`rail-nav-btn ${
+                  className={`rail-nav-btn is-compact ${
                     activeNav === 'governance' ? 'is-active' : ''
                   }`}
-                  onClick={() => onSelectNav('governance')}
+                  onClick={() => handleNavClick('governance')}
                 >
                   <span className="rail-nav-left">
-                    <ShieldCheck size={15} strokeWidth={1.9} />
-                    <span>Security &amp; Policy</span>
+                    <ShieldCheck size={14} strokeWidth={1.9} />
+                    <span>Security &amp; Governance</span>
                   </span>
                 </button>
 
                 <button
                   id="nav-audit"
                   type="button"
-                  className={`rail-nav-btn ${
+                  className={`rail-nav-btn is-compact ${
                     activeNav === 'audit' ? 'is-active' : ''
                   }`}
-                  onClick={() => onSelectNav('audit')}
+                  onClick={() => handleNavClick('audit')}
                 >
                   <span className="rail-nav-left">
-                    <FileText size={15} strokeWidth={1.9} />
+                    <FileText size={14} strokeWidth={1.9} />
                     <span>Audit Trail</span>
                   </span>
                 </button>
 
                 <button
-                  id="nav-workforce-settings"
+                  id="nav-intake"
                   type="button"
-                  className={`rail-nav-btn ${
-                    activeNav === 'workforce_settings' ? 'is-active' : ''
+                  className={`rail-nav-btn is-compact ${
+                    activeNav === 'intake' ? 'is-active' : ''
                   }`}
-                  onClick={() => onSelectNav('workforce_settings')}
+                  onClick={() => handleNavClick('intake')}
                 >
                   <span className="rail-nav-left">
-                    <SlidersHorizontal size={15} strokeWidth={1.9} />
-                    <span>AI Engine Settings</span>
+                    <Inbox size={14} strokeWidth={1.9} />
+                    <span>Workforce Intake</span>
+                  </span>
+                  <span className="rail-count">{handedOffCount}</span>
+                </button>
+
+                <button
+                  id="nav-live-systems"
+                  type="button"
+                  className={`rail-nav-btn is-compact ${
+                    activeNav === 'live_systems' ? 'is-active' : ''
+                  }`}
+                  onClick={() => handleNavClick('live_systems')}
+                >
+                  <span className="rail-nav-left">
+                    <Activity size={14} strokeWidth={1.9} />
+                    <span>Bank Sandbox Demo</span>
                   </span>
                 </button>
               </nav>
-            </>
-          )}
+            )}
+          </div>
         </div>
 
-        {/* Footer: Active Operator / Four-Eyes Role Switcher + Runtime Status */}
+        {/* Footer: Active Operator / Demo Role Switcher + Runtime Status */}
         <div className="rail-footer">
           <div className="rail-operator-card">
             <div className="rail-operator-top">
@@ -429,7 +422,10 @@ export function StudioRail({
             </div>
 
             {showOperatorSwitcher && operators.length > 0 ? (
-              <label className="rail-operator-select-wrap" htmlFor="operator-role-select">
+              <label
+                className="rail-operator-select-wrap"
+                htmlFor="operator-role-select"
+              >
                 <span className="sr-only">Switch active operator role</span>
                 <select
                   id="operator-role-select"
@@ -493,143 +489,72 @@ export function StudioRail({
         </div>
       </aside>
 
-      {/* Responsive Mobile Bottom Bar */}
+      {/* Unified Responsive Mobile Bottom Bar */}
       <nav
-        className={`mobile-bottom-nav ${
-          isCaptureMode ? 'is-capture' : 'is-workforce'
-        }`}
+        className="mobile-bottom-nav is-unified"
         aria-label="Mobile Echoform navigation"
       >
-        {isCaptureMode ? (
-          <>
-            <button
-              id="mobile-nav-capture"
-              type="button"
-              className={`mobile-nav-btn ${
-                activeNav === 'capture' ? 'is-active' : ''
-              }`}
-              onClick={() => onSelectNav('capture')}
-            >
-              <Radio size={17} strokeWidth={1.9} />
-              <span>Capture</span>
-            </button>
+        <button
+          id="mobile-nav-capture"
+          type="button"
+          className={`mobile-nav-btn ${
+            activeNav === 'capture' ? 'is-active' : ''
+          }`}
+          onClick={() => handleNavClick('capture')}
+        >
+          <Radio size={17} strokeWidth={1.9} />
+          <span>Create</span>
+        </button>
 
-            <button
-              id="mobile-nav-sessions"
-              type="button"
-              className={`mobile-nav-btn ${
-                activeNav === 'sessions' ? 'is-active' : ''
-              }`}
-              onClick={() => onSelectNav('sessions')}
-            >
-              <FolderKanban size={17} strokeWidth={1.9} />
-              <span>Recordings ({sessionCount})</span>
-            </button>
+        <button
+          id="mobile-nav-agents"
+          type="button"
+          className={`mobile-nav-btn ${
+            activeNav === 'agents' ? 'is-active' : ''
+          }`}
+          onClick={() => handleNavClick('agents')}
+        >
+          <Bot size={17} strokeWidth={1.9} />
+          <span>Automations</span>
+        </button>
 
-            <button
-              id="mobile-nav-capture-settings"
-              type="button"
-              className={`mobile-nav-btn ${
-                activeNav === 'capture_settings' ? 'is-active' : ''
-              }`}
-              onClick={() => onSelectNav('capture_settings')}
-            >
-              <SlidersHorizontal size={17} strokeWidth={1.9} />
-              <span>Settings</span>
-            </button>
+        <button
+          id="mobile-nav-sessions"
+          type="button"
+          className={`mobile-nav-btn ${
+            activeNav === 'sessions' ? 'is-active' : ''
+          }`}
+          onClick={() => handleNavClick('sessions')}
+        >
+          <FolderKanban size={17} strokeWidth={1.9} />
+          <span>Recordings</span>
+        </button>
 
-            <button
-              id="mobile-switch-workforce"
-              type="button"
-              className="mobile-nav-btn is-app-switch"
-              onClick={() => onSwitchAppMode('workforce')}
-            >
-              <Bot size={17} strokeWidth={1.9} />
-              <span>
-                Workforce{pendingApprovalCount > 0 ? ` (${pendingApprovalCount})` : ''}
-              </span>
-            </button>
-          </>
-        ) : (
-          <>
-            <button
-              id="mobile-nav-intake"
-              type="button"
-              className={`mobile-nav-btn ${
-                activeNav === 'intake' ? 'is-active' : ''
-              }`}
-              onClick={() => onSelectNav('intake')}
-            >
-              <Inbox size={17} strokeWidth={1.9} />
-              <span>Intake</span>
-            </button>
+        <button
+          id="mobile-nav-connectors"
+          type="button"
+          className={`mobile-nav-btn ${
+            activeNav === 'connectors' ? 'is-active' : ''
+          }`}
+          onClick={() => handleNavClick('connectors')}
+        >
+          <Plug size={17} strokeWidth={1.9} />
+          <span>APIs</span>
+        </button>
 
-            <button
-              id="mobile-nav-agents"
-              type="button"
-              className={`mobile-nav-btn ${
-                activeNav === 'agents' ? 'is-active' : ''
-              }`}
-              onClick={() => onSelectNav('agents')}
-            >
-              <Bot size={17} strokeWidth={1.9} />
-              <span>Agents</span>
-            </button>
-
-            <button
-              id="mobile-nav-approvals"
-              type="button"
-              className={`mobile-nav-btn ${
-                activeNav === 'approvals' ? 'is-active' : ''
-              }`}
-              onClick={() => onSelectNav('approvals')}
-            >
-              <UserCheck size={17} strokeWidth={1.9} />
-              <span>
-                Approvals{pendingApprovalCount > 0 ? ` (${pendingApprovalCount})` : ''}
-              </span>
-            </button>
-
-            <button
-              id="mobile-nav-live-systems"
-              type="button"
-              className={`mobile-nav-btn ${
-                activeNav === 'live_systems' ? 'is-active' : ''
-              }`}
-              onClick={() => onSelectNav('live_systems')}
-            >
-              <Activity size={17} strokeWidth={1.9} />
-              <span>Systems</span>
-            </button>
-
-            <button
-              id="mobile-nav-connectors"
-              type="button"
-              className={`mobile-nav-btn ${
-                activeNav === 'connectors' ||
-                activeNav === 'governance' ||
-                activeNav === 'audit' ||
-                activeNav === 'workforce_settings'
-                  ? 'is-active'
-                  : ''
-              }`}
-              onClick={() => onSelectNav('connectors')}
-            >
-              <Plug size={17} strokeWidth={1.9} />
-              <span>Admin</span>
-            </button>
-
-            <button
-              id="mobile-switch-capture"
-              type="button"
-              className="mobile-nav-btn is-app-switch"
-              onClick={() => onSwitchAppMode('capture')}
-            >
-              <Radio size={17} strokeWidth={1.9} />
-              <span>Capture</span>
-            </button>
-          </>
-        )}
+        <button
+          id="mobile-nav-settings"
+          type="button"
+          className={`mobile-nav-btn ${isSettingsActive ? 'is-active' : ''}`}
+          onClick={() =>
+            handleNavClick(
+              appMode === 'capture' ? 'capture_settings' : 'workforce_settings'
+            )
+          }
+        >
+          <SlidersHorizontal size={17} strokeWidth={1.9} />
+          <span>Settings</span>
+        </button>
       </nav>
     </>
   );

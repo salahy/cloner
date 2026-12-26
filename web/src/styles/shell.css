@@ -1104,3 +1104,111 @@
     align-items: stretch;
   }
 }
+
+/* --------------------------------------------------------------------------
+   Unified Sidebar Collapsible Enterprise & Governance Accordion + Step 2b
+   -------------------------------------------------------------------------- */
+
+.rail-advanced-section {
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.rail-advanced-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  padding: 7px 9px;
+  border-radius: var(--radius-sm);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ink-muted);
+  font-size: 0.74rem;
+  font-weight: 650;
+  text-align: left;
+  transition:
+    background var(--duration-fast) var(--ease-snappy),
+    color var(--duration-fast) var(--ease-snappy),
+    border-color var(--duration-fast) var(--ease-snappy);
+}
+
+.rail-advanced-toggle:hover {
+  background: var(--bg-surface-subtle);
+  color: var(--ink-primary);
+}
+
+.rail-advanced-toggle.has-active-child {
+  background: var(--bg-tray);
+  border-color: var(--border-subtle);
+  color: var(--ink-primary);
+}
+
+.rail-advanced-toggle-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.rail-advanced-toggle-left span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rail-advanced-toggle-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.rail-advanced-pip {
+  font-family: var(--font-mono);
+  font-size: 0.62rem;
+  font-weight: 700;
+  line-height: 1;
+  padding: 2px 6px;
+  border-radius: var(--radius-pill);
+  background: var(--accent-amber-soft);
+  color: var(--accent-amber);
+  border: 1px solid var(--accent-amber-border);
+}
+
+.rail-advanced-list {
+  padding-left: 6px;
+  margin-top: 2px;
+}
+
+.rail-nav-btn.is-compact {
+  padding: 6px 9px 6px 10px;
+  font-size: 0.76rem;
+}
+
+.pipeline-step-subpill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 8px;
+  border-radius: var(--radius-xs);
+  background: var(--accent-amber-soft);
+  border: 1px solid var(--accent-amber-border);
+  color: var(--accent-amber);
+  font-family: var(--font-mono);
+  font-size: 0.67rem;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+@media (max-width: 960px) {
+  .mobile-bottom-nav.is-unified {
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+  }
+}
+

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ChangeEvent, DragEvent } from 'react';
 import type {
+  AgentSpec,
   DemoPresetInfo,
   PlatformType,
   ProviderSettings,
@@ -32,6 +33,7 @@ import {
   Upload,
   Video,
   X,
+  Zap,
 } from 'lucide-react';
 import { api } from '../api/client';
 import {
@@ -58,8 +60,24 @@ export interface CaptureStudioProps {
   onSessionCreated: (session: RecordingSession) => void;
   onSessionUpdated: (session: RecordingSession) => void;
   onProceedToUnderstand: (session: RecordingSession) => void;
+  onQuickAgentBuilt?: (agent: AgentSpec, session: RecordingSession) => void;
   onToast: (message: string, isError?: boolean) => void;
 }
+
+const QUICK_DESCRIBE_EXAMPLES: Array<{ label: string; text: string }> = [
+  {
+    label: 'Outlook → Move email',
+    text: "Open Majdi's email in Outlook and move it to the Payments folder",
+  },
+  {
+    label: 'عربي · نقل إيميل أوتلوك',
+    text: 'افتح إيميل مجدي في أوتلوك وانقله إلى مجلد الدفعات',
+  },
+  {
+    label: 'Excel → Daily report',
+    text: 'Open the daily invoice sheet in Excel, sum today totals, and draft a summary email in Outlook',
+  },
+];
 
 type CaptureMode = 'live' | 'upload' | 'sandbox';
 
@@ -340,8 +358,13 @@ export function CaptureStudio({
   onSessionCreated,
   onSessionUpdated,
   onProceedToUnderstand,
+  onQuickAgentBuilt,
   onToast,
 }: CaptureStudioProps) {
+  const [quickDescription, setQuickDescription] = useState('');
+  const [quickDescribeMode, setQuickDescribeMode] = useState<
+    null | 'workflow' | 'build_run'
+  >(null);
   const [mode, setMode] = useState<CaptureMode>('live');
   const [platform, setPlatform] = useState<PlatformType>(
     session?.platform ?? 'cross-platform'
@@ -1478,6 +1501,57 @@ export function CaptureStudio({
     }
   };
 
+  // Instant Quick Describe (Arabic or English -> Step 2 Visual Workflow Map or Step 3 Run Live)
+  const handleQuickDescribe = async (autoBuildAgent: boolean) => {
+    const trimmed = quickDescription.trim();
+    if (!trimmed) {
+      onToast(
+        'Describe the task you want to automate in Arabic or English first.',
+        true
+      );
+      return;
+    }
+    if (quickDescribeMode || isAnalyzing) return;
+
+    setQuickDescribeMode(autoBuildAgent ? 'build_run' : 'workflow');
+    try {
+      const result = await api.quickDescribeSession({
+        description: trimmed,
+        autoBuildAgent,
+      });
+
+      const nextSession = result.session;
+      onSessionCreated(nextSession);
+
+      if (autoBuildAgent) {
+        let builtAgent = result.agent;
+        let finalSession = nextSession;
+        if (!builtAgent) {
+          const synthesized = await api.synthesizeAgent(nextSession.id, {});
+          builtAgent = synthesized.agent;
+          finalSession = synthesized.session;
+        }
+        if (onQuickAgentBuilt) {
+          onQuickAgentBuilt(builtAgent, finalSession);
+        } else {
+          onProceedToUnderstand(finalSession);
+        }
+      } else {
+        onToast('Workflow created! Review the visual steps or connect APIs.');
+        onProceedToUnderstand(nextSession);
+      }
+    } catch (err) {
+      onToast(
+        err instanceof Error
+          ? err.message
+          : 'Could not generate workflow from description.',
+        true
+      );
+    } finally {
+      setQuickDescribeMode(null);
+    }
+  };
+
   const isRecordingOrPaused =
     recorder.state === 'recording' || recorder.state === 'paused';
 
@@ -1501,15 +1575,13 @@ export function CaptureStudio({
 
   return (
     <div className="capture-studio">
-      {/* Top Studio Header & Platform Selector */}
+      {/* Clean Welcoming Hero */}
       <div className="studio-intro-row">
         <div>
-          <h1 className="studio-heading">Show Echoform Capture how you work.</h1>
+          <h1 className="studio-heading">What would you like to automate?</h1>
           <p className="studio-lead">
-            Record desktop terminals, email clients, spreadsheets, web portals,
-            or mobile recordings while explaining your decisions aloud. Echoform
-            Capture fuses screen frames with your voice and redacts sensitive
-            data before handoff to Echoform Workforce.
+            Describe a task in Arabic or English for an instant workflow, or
+            record your screen and voice while doing it once.
           </p>
         </div>
 
@@ -1545,14 +1617,14 @@ export function CaptureStudio({
         </div>
       </div>
 
-      {/* Loaded Session Banner (e.g., when a Demo Preset or existing Session is loaded) */}
+      {/* Loaded Session Banner (e.g., when returning to an existing session) */}
       {session && (session.media.length > 0 || session.transcript.length > 0) && (
         <div className="loaded-session-banner">
           <div className="loaded-session-info">
             <div className="loaded-session-title">
               <CheckCircle2 size={16} color="var(--accent-ready)" />
               <span>Loaded Session: {session.title}</span>
-              <span className="tag tag-ready">Ready to Understand</span>
+              <span className="tag tag-ready">Ready to Review</span>
             </div>
             <div className="loaded-session-stats">
               {session.media.filter((m) => m.kind === 'keyframe').length} keyframes
@@ -1574,7 +1646,7 @@ export function CaptureStudio({
                 className="btn btn-sm"
                 onClick={() => onProceedToUnderstand(session)}
               >
-                View Understanding
+                Review Workflow
                 <ArrowRight size={13} />
               </button>
             )}
@@ -1586,75 +1658,172 @@ export function CaptureStudio({
               onClick={() => void handleUnderstandRecording()}
             >
               <Sparkles size={13} />
-              {session.analysis ? 'Re-Analyze Session' : 'Understand Now'}
+              {session.analysis ? 'Re-Analyze Session' : 'Analyze Recording'}
             </button>
           </div>
         </div>
       )}
 
-      {/* 3 Capture Mode Tabs */}
-      <div className="capture-mode-tabs" role="tablist" aria-label="Capture mode">
-        <button
-          id="mode-tab-live"
-          type="button"
-          role="tab"
-          aria-selected={mode === 'live'}
-          className={`capture-mode-tab ${mode === 'live' ? 'is-active' : ''}`}
-          onClick={() => setMode('live')}
-        >
-          <span className="capture-mode-icon">
-            <Monitor size={17} strokeWidth={1.9} />
+      {/* PRIMARY PATH 1: Quick Describe (Instant — Arabic or English) */}
+      <section
+        id="quick-describe-card"
+        className="quick-describe-card"
+        aria-label="Quick describe task automation"
+      >
+        <div className="quick-describe-head">
+          <div className="quick-describe-title-group">
+            <span className="tag tag-ready">
+              <Sparkles size={11} />
+              Instant · Arabic or English
+            </span>
+            <h2 className="quick-describe-title">Quick Describe</h2>
+          </div>
+          <span className="quick-describe-hint">
+            No screen recording needed — type what you want done
           </span>
-          <span>
-            <div className="capture-mode-title">Live Desktop &amp; Voice</div>
-            <div className="capture-mode-desc">
-              Capture any OS screen, desktop terminal, or browser window with
-              live mic narration.
-            </div>
-          </span>
-        </button>
+        </div>
 
-        <button
-          id="mode-tab-upload"
-          type="button"
-          role="tab"
-          aria-selected={mode === 'upload'}
-          className={`capture-mode-tab ${mode === 'upload' ? 'is-active' : ''}`}
-          onClick={() => setMode('upload')}
-        >
-          <span className="capture-mode-icon">
-            <Smartphone size={17} strokeWidth={1.9} />
-          </span>
-          <span>
-            <div className="capture-mode-title">
-              Mobile / File Upload + Voiceover
-            </div>
-            <div className="capture-mode-desc">
-              Drop an iOS, Android, or desktop video and record or attach spoken
-              narration.
-            </div>
-          </span>
-        </button>
+        <label className="sr-only" htmlFor="quick-describe-input">
+          Describe your task in Arabic or English
+        </label>
+        <textarea
+          id="quick-describe-input"
+          dir="auto"
+          className="textarea quick-describe-textarea"
+          rows={3}
+          placeholder="Describe your task in Arabic or English — e.g., Open Majdi's email in Outlook and move it to the Payments folder"
+          value={quickDescription}
+          disabled={Boolean(quickDescribeMode) || isAnalyzing}
+          onChange={(e) => setQuickDescription(e.target.value)}
+          onKeyDown={(e) => {
+            if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && quickDescription.trim()) {
+              e.preventDefault();
+              void handleQuickDescribe(false);
+            }
+          }}
+        />
 
-        <button
-          id="mode-tab-sandbox"
-          type="button"
-          role="tab"
-          aria-selected={mode === 'sandbox'}
-          className={`capture-mode-tab ${mode === 'sandbox' ? 'is-active' : ''}`}
-          onClick={() => setMode('sandbox')}
+        <div className="quick-describe-footer">
+          <div className="quick-describe-examples" aria-label="Example tasks">
+            <span className="quick-describe-examples-label">Try:</span>
+            {QUICK_DESCRIBE_EXAMPLES.map((ex) => (
+              <button
+                key={ex.label}
+                type="button"
+                className="quick-example-chip"
+                disabled={Boolean(quickDescribeMode) || isAnalyzing}
+                onClick={() => setQuickDescription(ex.text)}
+              >
+                {ex.label}
+              </button>
+            ))}
+          </div>
+
+          <div className="quick-describe-actions">
+            <button
+              id="btn-quick-describe-workflow"
+              type="button"
+              className="btn btn-primary"
+              disabled={
+                !quickDescription.trim() ||
+                Boolean(quickDescribeMode) ||
+                isAnalyzing
+              }
+              onClick={() => void handleQuickDescribe(false)}
+            >
+              {quickDescribeMode === 'workflow' ? (
+                <>
+                  <span className="spinner" aria-hidden="true" />
+                  <span>Creating Workflow…</span>
+                </>
+              ) : (
+                <>
+                  <span>Create Workflow</span>
+                  <ArrowRight size={15} />
+                </>
+              )}
+            </button>
+
+            <button
+              id="btn-quick-describe-build-run"
+              type="button"
+              className="btn btn-ready"
+              disabled={
+                !quickDescription.trim() ||
+                Boolean(quickDescribeMode) ||
+                isAnalyzing
+              }
+              onClick={() => void handleQuickDescribe(true)}
+            >
+              {quickDescribeMode === 'build_run' ? (
+                <>
+                  <span className="spinner" aria-hidden="true" />
+                  <span>Building Automation…</span>
+                </>
+              ) : (
+                <>
+                  <Zap size={14} />
+                  <span>Build &amp; Run Now</span>
+                </>
+              )}
+            </button>
+          </div>
+        </div>
+      </section>
+
+      {/* PRIMARY PATH 2: Record Screen & Voice (+ subtle secondary mode tabs) */}
+      <div className="capture-section-bar">
+        <div className="capture-section-heading">
+          <span className="capture-section-badge mono">OR</span>
+          <div>
+            <h2 className="capture-section-title">Record Screen &amp; Voice</h2>
+            <p className="capture-section-sub">
+              Show Echoform your clicks across desktop apps while talking aloud
+            </p>
+          </div>
+        </div>
+
+        <div
+          className="capture-mode-pills"
+          role="tablist"
+          aria-label="Capture mode"
         >
-          <span className="capture-mode-icon">
-            <Layers size={17} strokeWidth={1.9} />
-          </span>
-          <span>
-            <div className="capture-mode-title">Multi-App Ops Sandbox</div>
-            <div className="capture-mode-desc">
-              Try a live simulated Bank Ops workstation (Outlook, CoreBank,
-              Excel, Compliance).
-            </div>
-          </span>
-        </button>
+          <button
+            id="mode-tab-live"
+            type="button"
+            role="tab"
+            aria-selected={mode === 'live'}
+            className={`capture-mode-pill ${mode === 'live' ? 'is-active' : ''}`}
+            onClick={() => setMode('live')}
+          >
+            <Monitor size={13} strokeWidth={2} />
+            <span>Record Screen &amp; Voice</span>
+          </button>
+
+          <button
+            id="mode-tab-upload"
+            type="button"
+            role="tab"
+            aria-selected={mode === 'upload'}
+            className={`capture-mode-pill ${mode === 'upload' ? 'is-active' : ''}`}
+            onClick={() => setMode('upload')}
+          >
+            <Upload size={13} strokeWidth={2} />
+            <span>Upload Video</span>
+          </button>
+
+          <button
+            id="mode-tab-sandbox"
+            type="button"
+            role="tab"
+            aria-selected={mode === 'sandbox'}
+            className={`capture-mode-pill ${mode === 'sandbox' ? 'is-active' : ''}`}
+            onClick={() => setMode('sandbox')}
+          >
+            <Layers size={13} strokeWidth={2} />
+            <span>Practice Sandbox</span>
+          </button>
+        </div>
       </div>
 
       {/* Tactile Braun Studio Tape Deck */}
@@ -2623,83 +2792,84 @@ export function CaptureStudio({
         </button>
       </div>
 
-      {/* Quick-Launch Real Ops Demo Recordings Strip */}
+      {/* Optional Sample Demo Recordings (collapsed by default so Step 1 stays calm) */}
       {demoPresets.length > 0 && (
-        <section
-          className="demo-strip-section"
-          aria-label="Sample multi-platform workflow recordings"
-        >
-          <div className="demo-strip-header">
-            <div className="demo-strip-heading">
+        <details className="demo-strip-details">
+          <summary className="demo-strip-summary">
+            <span className="demo-strip-heading">
               <Layers size={15} />
-              <span>Quick-Launch Real Ops Demo Recordings</span>
-            </div>
-            <span className="demo-strip-sub">
-              Pre-recorded desktop, multi-app banking, and mobile workflows with
-              visual keyframes &amp; spoken explanation
+              <span>Try Sample Demo Workflows ({demoPresets.length})</span>
             </span>
-          </div>
+            <span className="demo-strip-sub">
+              Pre-recorded desktop &amp; banking workflows with keyframes and narration
+            </span>
+          </summary>
 
-          <div className="demo-cards-grid">
-            {demoPresets.map((preset) => {
-              const isBusy = loadingDemoId === preset.id;
-              return (
-                <article key={preset.id} className="demo-preset-card">
-                  <div>
-                    <div className="demo-preset-top">
-                      <span className="tag tag-slate">
-                        {preset.platform === 'mobile'
-                          ? 'Mobile'
-                          : preset.platform === 'desktop'
-                          ? 'Desktop'
-                          : 'Cross-Platform'}
-                      </span>
-                      <span
-                        className="mono"
-                        style={{ fontSize: '0.7rem', color: 'var(--ink-muted)' }}
-                      >
-                        {formatShortTs(preset.durationSec * 1000)}
-                      </span>
-                    </div>
-
-                    <h3 className="demo-preset-title">{preset.title}</h3>
-                    <p className="demo-preset-subtitle">{preset.description}</p>
-
-                    <div className="demo-preset-apps">
-                      {preset.apps.map((appName) => (
-                        <span key={appName} className="tag">
-                          {appName}
+          <section
+            className="demo-strip-section"
+            aria-label="Sample multi-platform workflow recordings"
+          >
+            <div className="demo-cards-grid">
+              {demoPresets.map((preset) => {
+                const isBusy = loadingDemoId === preset.id;
+                return (
+                  <article key={preset.id} className="demo-preset-card">
+                    <div>
+                      <div className="demo-preset-top">
+                        <span className="tag tag-slate">
+                          {preset.platform === 'mobile'
+                            ? 'Mobile'
+                            : preset.platform === 'desktop'
+                            ? 'Desktop'
+                            : 'Cross-Platform'}
                         </span>
-                      ))}
-                    </div>
-                  </div>
+                        <span
+                          className="mono"
+                          style={{ fontSize: '0.7rem', color: 'var(--ink-muted)' }}
+                        >
+                          {formatShortTs(preset.durationSec * 1000)}
+                        </span>
+                      </div>
 
-                  <div className="demo-preset-footer">
-                    <button
-                      id={`btn-load-demo-${preset.id}`}
-                      type="button"
-                      className="btn btn-sm"
-                      disabled={Boolean(loadingDemoId) || isAnalyzing}
-                      onClick={() => void handleLoadDemo(preset, false)}
-                    >
-                      {isBusy ? 'Loading...' : 'Load Recording'}
-                    </button>
-                    <button
-                      id={`btn-analyze-demo-${preset.id}`}
-                      type="button"
-                      className="btn btn-sm btn-primary"
-                      disabled={Boolean(loadingDemoId) || isAnalyzing}
-                      onClick={() => void handleLoadDemo(preset, true)}
-                    >
-                      Load &amp; Understand
-                      <ArrowRight size={12} />
-                    </button>
-                  </div>
-                </article>
-              );
-            })}
-          </div>
-        </section>
+                      <h3 className="demo-preset-title">{preset.title}</h3>
+                      <p className="demo-preset-subtitle">{preset.description}</p>
+
+                      <div className="demo-preset-apps">
+                        {preset.apps.map((appName) => (
+                          <span key={appName} className="tag">
+                            {appName}
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="demo-preset-footer">
+                      <button
+                        id={`btn-load-demo-${preset.id}`}
+                        type="button"
+                        className="btn btn-sm"
+                        disabled={Boolean(loadingDemoId) || isAnalyzing}
+                        onClick={() => void handleLoadDemo(preset, false)}
+                      >
+                        {isBusy ? 'Loading...' : 'Load Recording'}
+                      </button>
+                      <button
+                        id={`btn-analyze-demo-${preset.id}`}
+                        type="button"
+                        className="btn btn-sm btn-primary"
+                        disabled={Boolean(loadingDemoId) || isAnalyzing}
+                        onClick={() => void handleLoadDemo(preset, true)}
+                      >
+                        Load &amp; Understand
+                        <ArrowRight size={12} />
+                      </button>
+                    </div>
+                  </article>
+                );
+              })}
+            </div>
+          </section>
+        </details>
       )}
     </div>
   );

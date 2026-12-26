@@ -177,7 +177,7 @@
       <span class="hud-dot"></span>
       <span>Echoform Twin-Cursor</span>
       <span id="hud-mode-badge" class="hud-mode">ACT</span>
-      <span style="opacity: 0.8">Your Mouse Is Free</span>
+      <span id="hud-status-text" style="opacity: 0.85">Your Mouse Is Free</span>
       <span id="hud-stop-label" class="hud-stop">Ctrl+Shift+X Stop</span>
     </div>
 
@@ -189,6 +189,7 @@
       (function () {
         const hud = document.getElementById('overlay-hud');
         const hudModeBadge = document.getElementById('hud-mode-badge');
+        const hudStatusText = document.getElementById('hud-status-text');
         const hudStopLabel = document.getElementById('hud-stop-label');
         const boxesLayer = document.getElementById('boxes-layer');
         const cursorsLayer = document.getElementById('cursors-layer');
@@ -204,11 +205,17 @@
           return '#D9381E';
         }
 
-        function showHud(mode, stopHotkey) {
+        function showHud(mode, stopHotkey, statusText) {
           if (!hud || !hudModeBadge) return;
           const isGuide = mode === 'guide';
           hudModeBadge.textContent = isGuide ? 'GUIDE' : 'ACT';
           hudModeBadge.classList.toggle('is-guide', isGuide);
+          if (hudStatusText) {
+            hudStatusText.textContent =
+              typeof statusText === 'string' && statusText.trim()
+                ? statusText.trim()
+                : 'Your Mouse Is Free';
+          }
           if (hudStopLabel && typeof stopHotkey === 'string' && stopHotkey.trim()) {
             hudStopLabel.textContent = stopHotkey.trim() + ' Stop';
           }
@@ -336,7 +343,7 @@
             return;
           }
 
-          showHud(data.mode || 'act', data.stopHotkey);
+          showHud(data.mode || 'act', data.stopHotkey, data.hudStatus);
           const id = data.cursorId || 'default-ai';
           const color = sanitizeHexColor(data.color);
           const entry = getOrCreateCursor(id, data.label || '[AI] Echoform', color);

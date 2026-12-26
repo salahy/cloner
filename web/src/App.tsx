@@ -152,6 +152,14 @@ export interface ClonerDesktopShortcutEvent {
   activeWindow?: ClonerActiveWindowInfo | null;
 }
 
+export interface EchoformWorkerStatus {
+  liveExecutionEnabled: boolean;
+  workerPollingActive: boolean;
+  platform: string;
+  outlookComSupported: boolean;
+  emergencyStopActive: boolean;
+}
+
 export interface ClonerDesktopBridge {
   isDesktop: true;
   appMode?: AppMode;
@@ -165,6 +173,8 @@ export interface ClonerDesktopBridge {
   getActiveWindow: () => Promise<ClonerActiveWindowInfo | null>;
   toggleMiniMode: (enable?: boolean) => Promise<{ miniMode: boolean }>;
   setSensitiveBlocklist?: (patterns: string[]) => Promise<{ ok: boolean }>;
+  getWorkerStatus?: () => Promise<EchoformWorkerStatus>;
+  setLiveExecution?: (enabled: boolean) => Promise<unknown>;
   onShortcut: (
     callback: (event: ClonerDesktopShortcutEvent) => void
   ) => () => void;
@@ -198,11 +208,11 @@ function resolveInitialAppMode(): AppMode {
       return desktopMode;
     }
   }
-  return 'workforce';
+  return 'capture';
 }
 
 function defaultNavForMode(mode: AppMode): NavSection {
-  return mode === 'capture' ? 'capture' : 'intake';
+  return mode === 'capture' ? 'capture' : 'agents';
 }
 
 function isCaptureNav(nav: NavSection): nav is CaptureNavSection {
@@ -290,10 +300,7 @@ export function App() {
     if (window.location.pathname !== desiredPath) {
       window.history.replaceState(null, '', desiredPath);
     }
-    document.title =
-      appMode === 'capture'
-        ? 'Echoform Capture — Workstation Workflow Recorder'
-        : 'Echoform Workforce — Enterprise AI Agents & Operations Portal';
+    document.title = 'Echoform — Automation Studio';
   }, [appMode]);
 
   // Sync sensitive-window blocklist to Electron Desktop bridge when loaded/updated
@@ -813,10 +820,9 @@ export function App() {
         setAppMode('workforce');
       }
       setActiveNav(nav);
-      if (nav === 'agents') {
-        setInspectingAgent(false);
-      }
+      setInspectingAgent(false);
       if (
+        nav === 'agents' ||
         nav === 'intake' ||
         nav === 'approvals' ||
         nav === 'connectors' ||
@@ -912,6 +918,7 @@ export function App() {
 
   const handleAgentSynthesized = useCallback(
     (agent: AgentSpec, session: RecordingSession) => {
+      setAgents((prev) => [agent, ...prev.filter((a) => a.id !== agent.id)]);
       setActiveAgent(agent);
       setActiveSession(session);
       setAgentInitialTab('overview');
@@ -919,12 +926,28 @@ export function App() {
       setActiveNav('agents');
       setInspectingAgent(true);
       showToast(
-        `AI Agent "${agent.name}" forged in Echoform Workforce and ready for testing.`
+        `Automation "${agent.name}" is ready — connect APIs or click Run Live.`
       );
       void refreshEnterpriseState();
     },
     [refreshEnterpriseState, showToast]
   );
+
+  const handleBuildAgentDirect = useCallback(async () => {
+    const current = activeSessionRef.current;
+    if (!current) return;
+    try {
+      const result = await api.synthesizeAgent(current.id, {});
+      handleAgentSynthesized(result.agent, result.session);
+    } catch (err) {
+      showToast(
+        err instanceof Error
+          ? err.message
+          : 'Failed to build workflow automation.',
+        true
+      );
+    }
+  }, [handleAgentSynthesized, showToast]);
 
   const handleAgentUpdated = useCallback((updated: AgentSpec) => {
     setActiveAgent(updated);
@@ -966,7 +989,7 @@ export function App() {
         }
 
         setActiveStage(
-          session.stage === 'agent' ? 'interview' : session.stage
+          session.stage === 'agent' ? 'understand' : session.stage
         );
       } catch (err) {
         showToast(
@@ -1037,24 +1060,40 @@ export function App() {
           void handleOpenAgentById(activeSession.agentId);
           return;
         }
-        showToast(
-          'Complete the clarifying interview and hand off to Echoform Workforce to forge your AI agent.'
-        );
-        if (activeSession) {
-          setActiveStage('interview');
+        if (activeSession?.analysis) {
+          void handleBuildAgentDirect();
+          return;
         }
-        return;
-      }
-
-      if ((stage === 'understand' || stage === 'interview') && !activeSession) {
-        showToast('Record a workflow or load a demo preset first.');
+        showToast('Describe or record a workflow first to build and run it.');
+        setAppMode('capture');
+        setActiveNav('capture');
+        setInspectingAgent(false);
         setActiveStage('capture');
         return;
       }
 
+      if ((stage === 'understand' || stage === 'interview') && !activeSession) {
+        showToast('Describe or record a workflow first.');
+        setAppMode('capture');
+        setActiveNav('capture');
+        setInspectingAgent(false);
+        setActiveStage('capture');
+        return;
+      }
+
+      setInspectingAgent(false);
+      setAppMode('capture');
+      setActiveNav('capture');
       setActiveStage(stage);
     },
-    [activeAgent, activeSession, handleInspectAgent, handleOpenAgentById, showToast]
+    [
+      activeAgent,
+      activeSession,
+      handleBuildAgentDirect,
+      handleInspectAgent,
+      handleOpenAgentById,
+      showToast,
+    ]
   );
 
   const handleRenameSession = useCallback(
@@ -1577,13 +1616,13 @@ export function App() {
                 }}
               >
                 <Monitor size={13} />
-                {appMode === 'capture'
-                  ? 'Echoform Capture Desktop'
-                  : 'Echoform Workforce Desktop'}
+                Echoform Desktop
               </strong>
               <span>Cmd/Ctrl+Shift+R: Record</span>
               <span>·</span>
               <span>Cmd/Ctrl+Shift+M: Mark Active Window</span>
+              <span>·</span>
+              <span>Ctrl+Shift+X: Emergency Stop</span>
             </div>
             <button
               id="btn-toggle-desktop-mini-hud"
@@ -1606,10 +1645,18 @@ export function App() {
           </div>
         )}
 
-        {appMode === 'capture' && activeNav === 'capture' && (
+        {((appMode === 'capture' && activeNav === 'capture') ||
+          (appMode === 'workforce' &&
+            activeNav === 'agents' &&
+            inspectingAgent &&
+            Boolean(activeAgent))) && (
           <PipelineHeader
             session={sessionForHeader}
+            agent={activeAgent}
             appMode={appMode}
+            activeStageOverride={
+              inspectingAgent && activeAgent ? 'agent' : activeStage
+            }
             onSelectStage={handleSelectStage}
             onRenameSession={(title) => void handleRenameSession(title)}
           />
@@ -1654,7 +1701,7 @@ export function App() {
             }
           >
           {/* ============================================================== */}
-          {/* APP 1: ECHOFORM CAPTURE                                        */}
+          {/* STEPS 1 & 2: RECORD / DESCRIBE → REVIEW WORKFLOW & APIS        */}
           {/* ============================================================== */}
           {appMode === 'capture' && activeNav === 'capture' && (
             <>
@@ -1667,6 +1714,7 @@ export function App() {
                   onSessionCreated={handleSessionCreated}
                   onSessionUpdated={handleSessionUpdated}
                   onProceedToUnderstand={handleProceedToUnderstand}
+                  onQuickAgentBuilt={handleAgentSynthesized}
                   onToast={showToast}
                 />
               )}
@@ -1678,6 +1726,7 @@ export function App() {
                   privacyMode={settings?.privacyMode}
                   onSessionUpdated={handleSessionUpdated}
                   onProceedToInterview={handleProceedToInterview}
+                  onBuildAgentDirect={handleBuildAgentDirect}
                   onBackToCapture={() => setActiveStage('capture')}
                   onOpenConnectors={() =>
                     handleSwitchAppMode('workforce', 'connectors')
@@ -1765,7 +1814,7 @@ export function App() {
                     onClick={() => setInspectingAgent(false)}
                   >
                     <ArrowLeft size={14} />
-                    Back to AI Agents Roster
+                    Back to My Automations
                   </button>
                 </div>
                 <AgentForgeView

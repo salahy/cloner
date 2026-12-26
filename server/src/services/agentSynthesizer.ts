@@ -18,6 +18,62 @@ import type {
 import { createId, type InternalSettings } from '../db/database.js';
 import type { ActorContext } from './actorContext.js';
 import { callStructuredAI, getEffectiveProvider } from './aiProviders.js';
+import {
+  extractOutlookIntent,
+  isMeridianText,
+  type OutlookIntent,
+} from './workflowAnalyzer.js';
+
+export function isMeridianDemoSession(
+  session: RecordingSession,
+  analysis: WorkflowAnalysis
+): boolean {
+  const combined = [
+    session.title,
+    session.description,
+    analysis.summary,
+    analysis.goalStatement,
+    ...session.transcript.map((t) => t.text),
+    ...session.markers.map((m) => `${m.label} ${m.note ?? ''} ${m.appContext ?? ''}`),
+    ...analysis.steps.map(
+      (s) => `${s.title} ${s.appName} ${s.visualObservation} ${s.voiceIntent}`
+    ),
+    ...analysis.detectedApps.map((a) => a.name),
+  ].join(' ');
+  return isMeridianText(combined);
+}
+
+function isOutlookDesktopStep(step: ObservedStep, detectedApps: DetectedApp[]): boolean {
+  const appLower = step.appName.toLowerCase();
+  const matchedApp = detectedApps.find((a) => a.name.toLowerCase() === appLower);
+  if (matchedApp?.automationStrategy === 'outlook_com') return true;
+  return (
+    /\boutlook\b/i.test(step.appName) ||
+    /(?:اوتلوك|أوتلوك|اوت\s*لوك|أوت\s*لوك|الاوتلوك|الأوتلوك)/u.test(step.appName)
+  );
+}
+
+function resolveOutlookComAction(
+  step: ObservedStep,
+  stepHeaderIntent: OutlookIntent,
+  sessionIntent: OutlookIntent
+): 'move_email' | 'open_email' | 'read_email' {
+  if (stepHeaderIntent.wantsMove || Boolean(stepHeaderIntent.targetFolder)) {
+    return 'move_email';
+  }
+  if (
+    stepHeaderIntent.wantsOpen &&
+    (!stepHeaderIntent.wantsRead || /\bopen\b|افتح/iu.test(step.title))
+  ) {
+    return 'open_email';
+  }
+  if (stepHeaderIntent.wantsRead) {
+    return 'read_email';
+  }
+  if (sessionIntent.action === 'move_email') return 'move_email';
+  if (sessionIntent.action === 'open_email') return 'open_email';
+  return 'read_email';
+}
 
 const STUDIO_AVATAR_PALETTE = [
   '#1D6F52',
@@ -70,7 +126,9 @@ function deriveAgentName(
   session: RecordingSession,
   analysis: WorkflowAnalysis,
   questions: ClarificationQuestion[],
-  customName?: string
+  customName?: string,
+  isMeridian = true,
+  outlookIntent?: OutlookIntent
 ): string {
   if (customName && customName.trim().length >= 2) {
     return customName.trim();
@@ -87,6 +145,14 @@ function deriveAgentName(
     if (cleaned && cleaned.length >= 3 && cleaned.length <= 48) {
       return cleaned;
     }
+  }
+
+  if (!isMeridian && outlookIntent?.isOutlookOrEmail) {
+    const folder = outlookIntent.targetFolder;
+    if (folder && /^[A-Za-z0-9 _-]{2,28}$/.test(folder)) {
+      return `Outlook ${folder} Router`;
+    }
+    return 'Outlook Mail Organizer';
   }
 
   const lower = `${session.title} ${analysis.goalStatement}`.toLowerCase();
@@ -226,7 +292,11 @@ function parseTrigger(
   };
 }
 
-function mapStepToCapability(step: ObservedStep, detectedApps: DetectedApp[]): AgentCapability {
+function mapStepToCapability(
+  step: ObservedStep,
+  detectedApps: DetectedApp[],
+  isMeridian = true
+): AgentCapability {
   const appLower = step.appName.toLowerCase();
   const titleLower = `${step.title} ${step.visualObservation} ${step.voiceIntent}`.toLowerCase();
   const matchedApp = detectedApps.find((a) => a.name.toLowerCase() === appLower);
@@ -238,7 +308,20 @@ function mapStepToCapability(step: ObservedStep, detectedApps: DetectedApp[]): A
     return matchedApp.suggestedCapability;
   }
 
+  // Non-Meridian Classic Outlook Desktop open/read/move steps execute via native Windows Outlook COM
+  if (!isMeridian && isOutlookDesktopStep(step, detectedApps)) {
+    const stepHeaderIntent = extractOutlookIntent(
+      `${step.title} ${step.visualObservation} ${step.targetElement ?? ''}`
+    );
+    if (stepHeaderIntent.wantsSend && !stepHeaderIntent.wantsMove) {
+      return 'email.send';
+    }
+    return 'desktop.action';
+  }
+
   if (/\b(outlook|gmail|email|inbox|mail)\b/.test(appLower)) {
+    const stepIntent = extractOutlookIntent(`${step.title} ${step.visualObservation}`);
+    if (stepIntent.wantsMove) return isMeridian ? 'email.read' : 'desktop.action';
     return /\b(send|draft|compose|reply|forward|dispatch|prepare\s+(?:a\s+|an\s+)?(?:formal\s+|dual-control\s+)?(?:escalation\s+)?email)\b/.test(
       titleLower
     )
@@ -287,7 +370,9 @@ function buildActionParams(
   session: RecordingSession,
   decisionAnswer: string,
   outputAnswer: string,
-  detectedApps: DetectedApp[] = []
+  detectedApps: DetectedApp[] = [],
+  isMeridian = true,
+  sessionOutlookIntent?: OutlookIntent
 ): Record<string, unknown> {
   const matchedApp = detectedApps.find(
     (a) => a.name.toLowerCase() === step.appName.toLowerCase()
@@ -304,12 +389,16 @@ function buildActionParams(
     ? '{{reference_id}}'
     : hasVar('item_identifier')
       ? '{{item_identifier}}'
-      : 'REF-2026-001';
+      : isMeridian
+        ? 'REF-2026-001'
+        : '';
   const amountExpr = hasVar('transaction_amount') ? '{{transaction_amount}}' : '0';
   const thresholdExpr = hasVar('escalation_threshold') ? '{{escalation_threshold}}' : '10000';
   const recipientExpr = hasVar('recipient_email')
     ? '{{recipient_email}}'
-    : 'wire-compliance@meridianbank.internal';
+    : isMeridian
+      ? 'wire-compliance@meridianbank.internal'
+      : '';
   const counterpartyExpr = hasVar('counterparty_name')
     ? '{{counterparty_name}}'
     : 'Counterparty Record';
@@ -325,33 +414,47 @@ function buildActionParams(
       return {
         mailbox: step.appName,
         folder: 'Inbox',
-        searchFilter: `${refExpr}`,
+        searchFilter: refExpr,
         extractFields: ['sender', 'subject', 'referenceId', 'amount', 'attachments'],
-        targetElement: step.targetElement ?? 'Unread Alerts Queue',
+        targetElement: step.targetElement ?? (isMeridian ? 'Unread Alerts Queue' : 'Inbox'),
       };
 
     case 'email.send':
       return {
         provider: step.appName,
         to: recipientExpr,
-        cc: hasVar('cc_recipients') ? '{{cc_recipients}}' : 'treasury-head@meridianbank.internal',
-        subject: `[Action Required] ${session.title} — Ref ${refExpr}`,
-        body: [
-          `Hello Team,`,
-          ``,
-          `This is an automated operational escalation prepared for "${session.title}".`,
-          `• Reference ID: ${refExpr}`,
-          `• Counterparty / Subject: ${counterpartyExpr}`,
-          `• Observed Amount / Variance: $${amountExpr} (Policy Threshold: $${thresholdExpr})`,
-          `• Step Context: ${step.title}`,
-          ``,
-          `Rationale: ${step.voiceIntent}`,
-          outputAnswer ? `Format Policy: ${outputAnswer}` : '',
-          ``,
-          `Please review and confirm dual-control sign-off.`,
-        ]
-          .filter(Boolean)
-          .join('\n'),
+        ...(hasVar('cc_recipients')
+          ? { cc: '{{cc_recipients}}' }
+          : isMeridian
+            ? { cc: 'treasury-head@meridianbank.internal' }
+            : {}),
+        subject: refExpr ? `[Action Required] ${session.title} — Ref ${refExpr}` : session.title,
+        body: isMeridian
+          ? [
+              `Hello Team,`,
+              ``,
+              `This is an automated operational escalation prepared for "${session.title}".`,
+              `• Reference ID: ${refExpr}`,
+              `• Counterparty / Subject: ${counterpartyExpr}`,
+              `• Observed Amount / Variance: $${amountExpr} (Policy Threshold: $${thresholdExpr})`,
+              `• Step Context: ${step.title}`,
+              ``,
+              `Rationale: ${step.voiceIntent}`,
+              outputAnswer ? `Format Policy: ${outputAnswer}` : '',
+              ``,
+              `Please review and confirm dual-control sign-off.`,
+            ]
+              .filter(Boolean)
+              .join('\n')
+          : [
+              `Hello,`,
+              ``,
+              `Prepared email for "${session.title}" (${step.title}).`,
+              `Details: ${step.voiceIntent}`,
+              outputAnswer ? `Format Policy: ${outputAnswer}` : '',
+            ]
+              .filter(Boolean)
+              .join('\n'),
       };
 
     case 'spreadsheet.ops':
@@ -371,6 +474,64 @@ function buildActionParams(
       };
 
     case 'desktop.action': {
+      // Non-Meridian Classic Outlook Desktop COM automation
+      if (!isMeridian && isOutlookDesktopStep(step, detectedApps)) {
+        const stepHeaderIntent = extractOutlookIntent(
+          [step.title, step.visualObservation, step.targetElement ?? ''].filter(Boolean).join('\n')
+        );
+        const fallbackSessionIntent =
+          sessionOutlookIntent ??
+          extractOutlookIntent(
+            [session.title, session.description, step.voiceIntent].filter(Boolean).join('\n')
+          );
+        const outlookAction = resolveOutlookComAction(
+          step,
+          stepHeaderIntent,
+          fallbackSessionIntent
+        );
+        const varSender = inputs.find((i) =>
+          ['email_sender', 'sender_query', 'sender', 'from_sender'].includes(i.name)
+        )?.exampleValue;
+        const varFolder = inputs.find((i) =>
+          ['target_folder', 'destination_folder', 'folder_name', 'outlook_folder'].includes(i.name)
+        )?.exampleValue;
+        const varSubject = inputs.find((i) =>
+          ['email_subject', 'subject_query', 'subject'].includes(i.name)
+        )?.exampleValue;
+
+        const extractedSender =
+          stepHeaderIntent.senderQuery ?? fallbackSessionIntent.senderQuery ?? varSender;
+        const extractedFolder =
+          stepHeaderIntent.targetFolder ?? fallbackSessionIntent.targetFolder ?? varFolder;
+        const extractedSubject =
+          stepHeaderIntent.subjectQuery ?? fallbackSessionIntent.subjectQuery ?? varSubject;
+
+        return {
+          appName: 'Outlook Desktop',
+          automationStrategy: 'outlook_com',
+          outlookAction,
+          ...(extractedSender ? { senderQuery: extractedSender } : {}),
+          ...(extractedSubject ? { subjectQuery: extractedSubject } : {}),
+          sourceFolder:
+            stepHeaderIntent.sourceFolder || fallbackSessionIntent.sourceFolder || 'Inbox',
+          ...(outlookAction === 'move_email' && extractedFolder
+            ? { targetFolder: extractedFolder, createFolderIfMissing: true }
+            : {}),
+          ...(outlookAction === 'move_email' &&
+          (stepHeaderIntent.moveAll || fallbackSessionIntent.moveAll)
+            ? { moveAll: true }
+            : {}),
+          targetElement:
+            step.targetElement ??
+            (outlookAction === 'move_email' && extractedFolder
+              ? `Outlook Folder: ${extractedFolder}`
+              : extractedSender
+                ? `Inbox — Email from ${extractedSender}`
+                : 'Outlook Inbox'),
+          notes: step.visualObservation,
+        };
+      }
+
       const isTypingStep = step.actionType === 'type' || step.actionType === 'copy_paste';
       return {
         appName: step.appName,
@@ -456,9 +617,14 @@ function buildActionParams(
 export function findBestConnectorForCapability(
   capability: AgentCapability,
   connectors: EnterpriseConnector[],
-  appHint?: string
+  appHint?: string,
+  options?: { excludeSandbox?: boolean }
 ): EnterpriseConnector | undefined {
-  const candidates = connectors.filter((c) => c.capabilities.includes(capability));
+  const candidates = connectors.filter(
+    (c) =>
+      c.capabilities.includes(capability) &&
+      (!options?.excludeSandbox || !c.endpointUrl.startsWith('sandbox://'))
+  );
   if (candidates.length === 0) return undefined;
 
   const hint = (appHint ?? '').toLowerCase();
@@ -489,10 +655,27 @@ function buildToolBindings(
   blueprint: AgentBlueprintStep[],
   detectedApps: DetectedApp[],
   settings: InternalSettings,
-  connectors: EnterpriseConnector[]
+  connectors: EnterpriseConnector[],
+  isMeridian = true
 ): AgentToolBinding[] {
+  const hasOutlookComSteps =
+    !isMeridian &&
+    blueprint.some(
+      (b) =>
+        b.capability === 'desktop.action' &&
+        b.actionParams?.automationStrategy === 'outlook_com'
+    );
   const uniqueCaps = new Set<AgentCapability>(blueprint.map((b) => b.capability));
   for (const app of detectedApps) {
+    // When non-Meridian Outlook Desktop is handled via local Outlook COM desktop.action,
+    // do not pull in a redundant email.read tool binding (which could bind the Meridian Exchange sandbox).
+    if (
+      hasOutlookComSteps &&
+      app.suggestedCapability === 'email.read' &&
+      (app.automationStrategy === 'outlook_com' || /\boutlook\b/i.test(app.name))
+    ) {
+      continue;
+    }
     uniqueCaps.add(app.suggestedCapability);
   }
 
@@ -603,10 +786,28 @@ function buildToolBindings(
   return Array.from(uniqueCaps).map((cap) => {
     const info = catalog[cap];
     const stepForCap = blueprint.find((b) => b.capability === cap && b.connectorId);
+
+    // Local Windows Classic Outlook Desktop COM runs natively without an enterprise bank connector
+    if (cap === 'desktop.action' && hasOutlookComSteps && !stepForCap?.connectorId) {
+      return {
+        id: createId('tool'),
+        name: 'Classic Outlook Desktop (Windows COM)',
+        capability: cap,
+        description:
+          'Automates local Classic Outlook Desktop via Windows COM (open, read, search, and move emails into folders).',
+        configSchema: { targetApplication: 'Outlook Desktop', uiDriver: 'outlook_com' },
+        requiresApproval: blueprint.some((b) => b.capability === cap && b.requiresHumanApproval),
+        status: 'ready',
+      };
+    }
+
     const matchedConnector =
       (stepForCap?.connectorId
         ? connectors.find((c) => c.id === stepForCap.connectorId)
-        : undefined) ?? findBestConnectorForCapability(cap, connectors);
+        : undefined) ??
+      findBestConnectorForCapability(cap, connectors, undefined, {
+        excludeSandbox: !isMeridian,
+      });
 
     let status: AgentToolBinding['status'] = 'ready';
     if (matchedConnector) {
@@ -648,7 +849,23 @@ function synthesizeAgentLocally(
   connectors: EnterpriseConnector[] = [],
   actor?: ActorContext
 ): AgentSpec & { createdById?: string } {
-  const name = deriveAgentName(session, analysis, questions, overrides.customName);
+  const isMeridian = isMeridianDemoSession(session, analysis);
+  const sessionTextForOutlook = [
+    session.title,
+    session.description,
+    ...session.transcript.map((t) => t.text),
+    ...session.markers.map((m) => `${m.label}\n${m.note ?? ''}\n${m.appContext ?? ''}`),
+  ].join('\n');
+  const sessionOutlookIntent = extractOutlookIntent(sessionTextForOutlook);
+
+  const name = deriveAgentName(
+    session,
+    analysis,
+    questions,
+    overrides.customName,
+    isMeridian,
+    sessionOutlookIntent
+  );
   const codename = slugify(name);
   const avatarColor = pickAvatarColor(`${name}:${session.id}`);
   const avatarInitials = makeInitials(name);
@@ -720,8 +937,34 @@ function synthesizeAgentLocally(
 
   // Map observed steps into executable blueprint steps bound to enterprise connectors
   const blueprint: AgentBlueprintStep[] = analysis.steps.map((step, idx) => {
-    const capability = mapStepToCapability(step, analysis.detectedApps);
-    const matchedConnector = findBestConnectorForCapability(capability, connectors, step.appName);
+    const capability = mapStepToCapability(step, analysis.detectedApps, isMeridian);
+    const actionParams = buildActionParams(
+      step,
+      capability,
+      inputs,
+      session,
+      decisionAnswer,
+      outputAnswer,
+      analysis.detectedApps,
+      isMeridian,
+      sessionOutlookIntent
+    );
+
+    const isLocalOutlookComStep =
+      !isMeridian &&
+      capability === 'desktop.action' &&
+      actionParams.automationStrategy === 'outlook_com';
+    const isLowRiskOutlookAction =
+      isLocalOutlookComStep &&
+      ['open_email', 'read_email', 'move_email'].includes(String(actionParams.outlookAction ?? ''));
+
+    // Never bind Meridian Exchange / CoreBank sandbox connectors to local Outlook Desktop COM steps
+    const matchedConnector = isLocalOutlookComStep
+      ? undefined
+      : findBestConnectorForCapability(capability, connectors, step.appName, {
+          excludeSandbox: !isMeridian,
+        });
+
     const isFinalStep = idx === analysis.steps.length - 1;
     const isHighImpact =
       capability === 'email.send' ||
@@ -733,19 +976,10 @@ function synthesizeAgentLocally(
         /\b(approv|confirm|sign|reject|2fa)\b/i.test(`${step.title} ${step.voiceIntent}`)) ||
       (capability === 'http.request' && step.actionType !== 'read_data');
 
-    const requiresHumanApproval =
-      !isAutonomousNoPause &&
-      (isHighImpact || (isFinalStep && capability !== 'fs.read_write' && capability !== 'llm.reason'));
-
-    const actionParams = buildActionParams(
-      step,
-      capability,
-      inputs,
-      session,
-      decisionAnswer,
-      outputAnswer,
-      analysis.detectedApps
-    );
+    const requiresHumanApproval = isLowRiskOutlookAction
+      ? requestsGate
+      : !isAutonomousNoPause &&
+        (isHighImpact || (isFinalStep && capability !== 'fs.read_write' && capability !== 'llm.reason'));
 
     const approvalPrompt = requiresHumanApproval
       ? `Dual-Control Review Required for Step ${idx + 1} ("${step.title}" via ${
@@ -776,9 +1010,23 @@ function synthesizeAgentLocally(
     };
   });
 
+  const allStepsAreLowRiskOutlook =
+    !isMeridian &&
+    blueprint.length > 0 &&
+    blueprint.every(
+      (b) =>
+        b.capability === 'desktop.action' &&
+        b.actionParams?.automationStrategy === 'outlook_com' &&
+        ['open_email', 'read_email', 'move_email'].includes(
+          String(b.actionParams?.outlookAction ?? '')
+        )
+    );
+
   // Guarantee at least one approval checkpoint if user requested maker-checker and none was tagged
+  // (Skip for simple solo-user local Outlook open/read/move workflows unless user explicitly requested a gate)
   if (
     !isAutonomousNoPause &&
+    (!allStepsAreLowRiskOutlook || requestsGate) &&
     blueprint.length > 0 &&
     !blueprint.some((b) => b.requiresHumanApproval)
   ) {
@@ -787,52 +1035,84 @@ function synthesizeAgentLocally(
     last.approvalPrompt = `Dual-Control Approval Required: Review the final payload for "${last.title}" before completion.`;
   }
 
-  const tools = buildToolBindings(blueprint, analysis.detectedApps, settings, connectors);
+  const tools = buildToolBindings(
+    blueprint,
+    analysis.detectedApps,
+    settings,
+    connectors,
+    isMeridian
+  );
 
   const guardrails: string[] = [
-    isAutonomousNoPause
-      ? 'Log every external side-effect with immutable timestamp and input snapshot.'
-      : `Maker-Checker Dual Control: ${
-          approvalAnswer || 'Always pause for explicit human approval before external emails, portal submissions, or financial actions.'
-        }`,
+    allStepsAreLowRiskOutlook && !requestsGate
+      ? 'Local Outlook Desktop COM Scope: Only open, read, or move matching emails inside the user\'s active Outlook profile and record full audit logs.'
+      : isAutonomousNoPause
+        ? 'Log every external side-effect with immutable timestamp and input snapshot.'
+        : `Maker-Checker Dual Control: ${
+            approvalAnswer || 'Always pause for explicit human approval before external emails, portal submissions, or financial actions.'
+          }`,
     `Privacy Enforcement: Respect active data governance mode (${settings.privacyMode}); never log raw secrets, passwords, or unmasked API tokens.`,
     credentialsAnswer
       ? `Access Boundary: ${credentialsAnswer}`
       : `Least-Privilege Scope: Restrict actions strictly to ${analysis.detectedApps
           .map((a) => a.name)
           .join(', ')}.`,
-    'Idempotency Check: Detect duplicate reference IDs within the same operating day before creating tickets or sending escalations.',
+    allStepsAreLowRiskOutlook
+      ? 'Honest Failure Reporting: Never fabricate success when Outlook is unavailable or no matching email is found.'
+      : 'Idempotency Check: Detect duplicate reference IDs within the same operating day before creating tickets or sending escalations.',
   ];
   if (overrides.customNotes?.trim()) {
     guardrails.push(`Operator Directive: ${overrides.customNotes.trim()}`);
   }
 
-  const edgeCaseRules: AgentEdgeCaseRule[] = [
-    {
-      condition: 'Target desktop, web, or mobile application times out or returns HTTP 5xx',
-      action:
-        edgeCaseAnswer ||
-        'Retry up to 2 times with exponential backoff, then pause and notify the operations officer with diagnostic snapshot.',
-    },
-    {
-      condition: 'Record amount or variance exceeds configured escalation threshold',
-      action:
-        decisionAnswer ||
-        'Classify as High Priority, draft structured compliance exception evidence, and halt at maker-checker approval gate.',
-    },
-    {
-      condition: 'Duplicate reference ID or missing required supporting fields detected',
-      action:
-        'Prevent duplicate external submission, flag missing fields in run artifacts, and route to manual review queue.',
-    },
-  ];
+  const edgeCaseRules: AgentEdgeCaseRule[] = allStepsAreLowRiskOutlook
+    ? [
+        {
+          condition: 'Classic Outlook Desktop is closed or COM interface is temporarily busy',
+          action:
+            edgeCaseAnswer ||
+            'Attach to running Outlook or launch Outlook.Application via COM, retry once, and report a clear diagnostic if unavailable.',
+        },
+        {
+          condition: 'Target destination folder does not yet exist in Outlook',
+          action:
+            decisionAnswer ||
+            'Automatically create the destination folder under the user\'s Inbox before moving the matching email.',
+        },
+        {
+          condition: 'No email matching the sender or subject query is found in Inbox',
+          action:
+            'Report an explicit not-found error in run output without modifying unrelated messages.',
+        },
+      ]
+    : [
+        {
+          condition: 'Target desktop, web, or mobile application times out or returns HTTP 5xx',
+          action:
+            edgeCaseAnswer ||
+            'Retry up to 2 times with exponential backoff, then pause and notify the operations officer with diagnostic snapshot.',
+        },
+        {
+          condition: 'Record amount or variance exceeds configured escalation threshold',
+          action:
+            decisionAnswer ||
+            'Classify as High Priority, draft structured compliance exception evidence, and halt at maker-checker approval gate.',
+        },
+        {
+          condition: 'Duplicate reference ID or missing required supporting fields detected',
+          action:
+            'Prevent duplicate external submission, flag missing fields in run artifacts, and route to manual review queue.',
+        },
+      ];
 
   const successCriteria: string[] = [
     scopeAnswer ||
       `All ${blueprint.length} workflow steps across ${analysis.detectedApps
         .map((a) => a.name)
         .join(', ')} execute cleanly with complete audit artifacts.`,
-    'Every required human maker-checker approval checkpoint is explicitly signed off with officer timestamp.',
+    allStepsAreLowRiskOutlook && !requestsGate
+      ? 'Matching email(s) are processed in real Classic Outlook Desktop and the exact Outlook COM outcome is recorded.'
+      : 'Every required human maker-checker approval checkpoint is explicitly signed off with officer timestamp.',
     outputAnswer
       ? `Final output adheres to specified format: ${outputAnswer}`
       : 'Structured audit summary and evidence artifacts are persisted for compliance traceability.',
@@ -862,7 +1142,7 @@ ${blueprint
   .join('\n')}
 
 CLARIFIED OPERATING RULES & INTERVIEW POLICIES:
-${qaSummaryBlock || '- Follow observed demonstration rules and require human sign-off for external actions.'}
+${qaSummaryBlock || (allStepsAreLowRiskOutlook ? '- Execute local Outlook Desktop COM actions accurately and log outcomes.' : '- Follow observed demonstration rules and require human sign-off for external actions.')}
 ${overrides.customNotes?.trim() ? `\nADDITIONAL OPERATOR NOTES:\n${overrides.customNotes.trim()}` : ''}
 
 GUARDRAILS:
@@ -875,7 +1155,11 @@ Tone: ${persona.tone}. ${persona.communicationStyle}`;
     .slice(0, 3)
     .map((a) => a.name)
     .join(' → ')} with ${
-    isAutonomousNoPause ? 'full audit logging' : 'dual-control approval gates'
+    allStepsAreLowRiskOutlook && !requestsGate
+      ? 'native Windows Outlook COM'
+      : isAutonomousNoPause
+        ? 'full audit logging'
+        : 'dual-control approval gates'
   }`;
 
   const description = `${analysis.summary}${

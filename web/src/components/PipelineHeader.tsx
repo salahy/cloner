@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import type {
+  AgentSpec,
   AppMode,
   PlatformType,
   RecordingSession,
@@ -14,26 +15,22 @@ import {
   Pencil,
   ShieldCheck,
   Smartphone,
+  Sparkles,
 } from 'lucide-react';
 
 export interface PipelineHeaderProps {
   session: RecordingSession | null;
+  agent?: AgentSpec | null;
   appMode?: AppMode;
+  activeStageOverride?: SessionStage;
   onSelectStage: (stage: SessionStage) => void;
   onRenameSession: (title: string) => void;
 }
 
-const ALL_STAGES: Array<{ id: SessionStage; num: string; label: string }> = [
-  { id: 'capture', num: '01', label: 'Record' },
-  { id: 'understand', num: '02', label: 'Understand' },
-  { id: 'interview', num: '03', label: 'Interview' },
-  { id: 'agent', num: '04', label: 'Agent' },
-];
-
-const CAPTURE_STAGES: Array<{ id: SessionStage; num: string; label: string }> = [
-  { id: 'capture', num: '01', label: 'Record' },
-  { id: 'understand', num: '02', label: 'Understand' },
-  { id: 'interview', num: '03', label: 'Interview & Handoff' },
+const THREE_STEP_STAGES: Array<{ id: SessionStage; num: string; label: string }> = [
+  { id: 'capture', num: '1', label: 'Record or Describe' },
+  { id: 'understand', num: '2', label: 'Review Workflow & APIs' },
+  { id: 'agent', num: '3', label: 'Run Live' },
 ];
 
 const STAGE_RANK: Record<SessionStage, number> = {
@@ -69,7 +66,8 @@ function getPlatformBadge(platform: PlatformType): {
 
 export function PipelineHeader({
   session,
-  appMode = 'capture',
+  agent = null,
+  activeStageOverride,
   onSelectStage,
   onRenameSession,
 }: PipelineHeaderProps) {
@@ -100,66 +98,61 @@ export function PipelineHeader({
     }
   };
 
-  const stages = appMode === 'capture' ? CAPTURE_STAGES : ALL_STAGES;
-  const activeStage: SessionStage = session?.stage ?? 'capture';
+  const activeStage: SessionStage =
+    activeStageOverride ?? session?.stage ?? (agent ? 'agent' : 'capture');
   const activeRank = STAGE_RANK[activeStage];
+  const isInterviewStep = activeStage === 'interview';
 
   const isStageUnlocked = (stage: SessionStage): boolean => {
     if (stage === 'capture') return true;
-    if (!session) return false;
-
     if (stage === 'understand') {
+      if (!session) return false;
       return (
         Boolean(session.analysis) ||
         STAGE_RANK[session.stage] >= STAGE_RANK.understand
       );
     }
-    if (stage === 'interview') {
-      return (
-        Boolean(session.analysis) ||
-        session.questions.length > 0 ||
-        STAGE_RANK[session.stage] >= STAGE_RANK.interview
-      );
-    }
     if (stage === 'agent') {
       return (
-        Boolean(session.agentId) ||
-        session.status === 'ready_to_build' ||
-        session.status === 'handed_off' ||
-        session.status === 'agent_built' ||
-        session.stage === 'agent'
+        Boolean(agent) ||
+        Boolean(session?.agentId) ||
+        Boolean(session?.analysis) ||
+        session?.status === 'ready_to_build' ||
+        session?.status === 'handed_off' ||
+        session?.status === 'agent_built' ||
+        session?.stage === 'agent'
       );
     }
     return false;
   };
 
   const isStageCompleted = (stage: SessionStage): boolean => {
-    if (!session) return false;
     if (stage === 'capture') {
-      return (
-        session.media.length > 0 ||
-        session.transcript.length > 0 ||
-        Boolean(session.analysis)
+      return Boolean(
+        agent ||
+          (session &&
+            (session.media.length > 0 ||
+              session.transcript.length > 0 ||
+              Boolean(session.analysis)))
       );
     }
     if (stage === 'understand') {
-      return Boolean(session.analysis) && activeRank > STAGE_RANK.understand;
-    }
-    if (stage === 'interview') {
-      const answered = session.questions.filter((q) => Boolean(q.answer)).length;
       return (
-        (session.questions.length > 0 && answered === session.questions.length) ||
-        Boolean(session.handoff) ||
-        Boolean(session.agentId)
+        Boolean(agent || session?.agentId) ||
+        (Boolean(session?.analysis) && activeRank > STAGE_RANK.understand)
       );
     }
     if (stage === 'agent') {
-      return Boolean(session.agentId);
+      return Boolean(agent || session?.agentId) && activeStage !== 'agent';
     }
     return false;
   };
 
-  const platformInfo = session ? getPlatformBadge(session.platform) : null;
+  const platformInfo = session
+    ? getPlatformBadge(session.platform)
+    : agent
+      ? getPlatformBadge(agent.targetPlatform)
+      : null;
   const PlatformIcon = platformInfo?.icon ?? Layers;
 
   return (
@@ -183,7 +176,7 @@ export function PipelineHeader({
                     setEditingSessionId(null);
                   }
                 }}
-                aria-label="Session title"
+                aria-label="Workflow title"
               />
             ) : (
               <button
@@ -191,47 +184,50 @@ export function PipelineHeader({
                 type="button"
                 className="pipeline-title-btn"
                 onClick={startEditingTitle}
-                title="Click to rename recording session"
+                title="Click to rename workflow"
               >
-                <span className="pipeline-title-text">{session.title}</span>
+                <span className="pipeline-title-text">
+                  {activeStage === 'agent' && agent ? agent.name : session.title}
+                </span>
                 <Pencil size={13} className="pipeline-title-edit-icon" />
               </button>
             )
+          ) : agent ? (
+            <div className="pipeline-title-btn" style={{ cursor: 'default' }}>
+              <span className="pipeline-title-text">{agent.name}</span>
+            </div>
           ) : (
             <div className="pipeline-title-btn" style={{ cursor: 'default' }}>
-              <span className="pipeline-title-text">
-                Echoform Capture · New Workflow
-              </span>
+              <span className="pipeline-title-text">New Automation</span>
             </div>
           )}
 
           <div className="pipeline-meta-row">
-            {session && platformInfo ? (
+            {platformInfo && (session || agent) ? (
               <>
                 <span className="tag tag-slate">
                   <PlatformIcon size={11} strokeWidth={2} />
                   {platformInfo.label}
                 </span>
-                {session.durationMs > 0 && (
+                {session && session.durationMs > 0 && (
                   <span className="tag mono">
                     <Clock size={11} strokeWidth={2} />
                     {formatDurationShort(session.durationMs)}
                   </span>
                 )}
-                {session.handoff && (
+                {session?.handoff && (
                   <span
                     className="tag tag-ready mono"
                     title={`SHA-256: ${session.handoff.packageDigestSha256}`}
                   >
                     <ShieldCheck size={11} />
-                    Handed Off · {session.handoff.packageDigestSha256.slice(0, 8)}
+                    Verified · {session.handoff.packageDigestSha256.slice(0, 8)}
                   </span>
                 )}
               </>
             ) : (
               <span className="pipeline-sub-hint">
-                Record desktop, mobile, or multi-app operations with voice
-                narration and on-device privacy redaction
+                Describe a task or record your screen — build &amp; run in 3 simple steps
               </span>
             )}
           </div>
@@ -239,10 +235,12 @@ export function PipelineHeader({
       </div>
 
       <nav className="pipeline-stepper" aria-label="Workflow pipeline stages">
-        {stages.map((step, index) => {
+        {THREE_STEP_STAGES.map((step, index) => {
           const unlocked = isStageUnlocked(step.id);
           const completed = isStageCompleted(step.id);
-          const isActive = activeStage === step.id;
+          const isActive =
+            activeStage === step.id ||
+            (isInterviewStep && step.id === 'understand');
 
           return (
             <span
@@ -259,8 +257,8 @@ export function PipelineHeader({
                 onClick={() => unlocked && onSelectStage(step.id)}
                 title={
                   unlocked
-                    ? `Go to ${step.label}`
-                    : `Complete previous stage to unlock ${step.label}`
+                    ? `Go to Step ${step.num}: ${step.label}`
+                    : `Complete previous step to unlock ${step.label}`
                 }
               >
                 {completed && !isActive ? (
@@ -272,7 +270,19 @@ export function PipelineHeader({
                 )}
                 <span>{step.label}</span>
               </button>
-              {index < stages.length - 1 && (
+
+              {isInterviewStep && step.id === 'understand' && (
+                <span
+                  id="pipeline-step-interview-pill"
+                  className="pipeline-step-subpill"
+                  title="Optional AI clarification questions (Step 2b)"
+                >
+                  <Sparkles size={10} />
+                  2b · AI Q&amp;A
+                </span>
+              )}
+
+              {index < THREE_STEP_STAGES.length - 1 && (
                 <span className="pipeline-step-sep" aria-hidden="true">
                   →
                 </span>

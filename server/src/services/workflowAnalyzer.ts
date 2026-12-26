@@ -25,6 +25,491 @@ import {
   type MultimodalImageInput,
 } from './aiProviders.js';
 
+export type OutlookActionType =
+  | 'move_email'
+  | 'open_email'
+  | 'read_email'
+  | 'reply_email'
+  | 'send_email';
+
+export interface OutlookIntent {
+  isOutlookOrEmail: boolean;
+  mentionsOutlookExplicitly: boolean;
+  action: OutlookActionType;
+  wantsOpen: boolean;
+  wantsMove: boolean;
+  wantsRead: boolean;
+  wantsReply: boolean;
+  wantsSend: boolean;
+  senderQuery?: string;
+  subjectQuery?: string;
+  sourceFolder: string;
+  targetFolder?: string;
+  moveAll: boolean;
+}
+
+export function isMeridianText(text: string): boolean {
+  return /\b(meridian|core\s?bank(?:ing)?|WR-\d+|wire\s+reconciliation|wire-compliance|nostro|swift\s+mt103|apex\s+industrial)\b/i.test(
+    text
+  );
+}
+
+const SENDER_STOPWORDS = new Set([
+  // English stopwords
+  'the',
+  'a',
+  'an',
+  'my',
+  'this',
+  'that',
+  'these',
+  'those',
+  'new',
+  'last',
+  'latest',
+  'unread',
+  'recent',
+  'first',
+  'incoming',
+  'urgent',
+  'all',
+  'every',
+  'any',
+  'some',
+  'each',
+  'outlook',
+  'inbox',
+  'gmail',
+  'email',
+  'mail',
+  'message',
+  'folder',
+  'client',
+  'vendor',
+  'escalation',
+  'formal',
+  'approval',
+  'pdf',
+  'wire',
+  'alert',
+  'swift',
+  'daily',
+  'follow',
+  'send',
+  'open',
+  'move',
+  'read',
+  'check',
+  'draft',
+  'compose',
+  'reply',
+  'forward',
+  'from',
+  'to',
+  'in',
+  'on',
+  'for',
+  'of',
+  'into',
+  'with',
+  'and',
+  'then',
+  'its',
+  'their',
+  'our',
+  'your',
+  'his',
+  'her',
+  'it',
+  'them',
+  'target',
+  'matching',
+  // Arabic stopwords
+  'في',
+  'على',
+  'علي',
+  'إلى',
+  'الى',
+  'عن',
+  'مع',
+  'من',
+  'او',
+  'أو',
+  'ثم',
+  'بعدين',
+  'وبعدين',
+  'و',
+  'اللي',
+  'الي',
+  'الذي',
+  'التي',
+  'هذا',
+  'هذه',
+  'هذول',
+  'هاي',
+  'هاد',
+  'اوتلوك',
+  'أوتلوك',
+  'الاوتلوك',
+  'الأوتلوك',
+  'جيميل',
+  'فولدر',
+  'الفولدر',
+  'مجلد',
+  'المجلد',
+  'ملف',
+  'الملف',
+  'انبوكس',
+  'الوارد',
+  'صندوق',
+  'جديد',
+  'جديدة',
+  'جديده',
+  'اخير',
+  'أخير',
+  'اخر',
+  'آخر',
+  'عاجل',
+  'مهم',
+  'اليوم',
+  'امس',
+  'أمس',
+  'العمل',
+  'الشغل',
+  'الشركة',
+  'البنك',
+  'افتح',
+  'افتحه',
+  'انقل',
+  'انقله',
+  'وانقل',
+  'وانقله',
+  'ابعت',
+  'ابعته',
+  'وابعت',
+  'وابعته',
+  'ببعته',
+  'وببعته',
+  'ودي',
+  'وديه',
+  'ووديه',
+  'حط',
+  'حطه',
+  'وحطه',
+  'ارسل',
+  'ارسله',
+  'اقرا',
+  'اقرأ',
+  'شوف',
+  'رد',
+  'اعمل',
+  'ايميل',
+  'إيميل',
+  'الايميل',
+  'الإيميل',
+  'بريد',
+  'البريد',
+  'رسالة',
+  'رساله',
+]);
+
+const FOLDER_STOPWORDS = new Set([
+  'outlook',
+  'outlook desktop',
+  'gmail',
+  'email',
+  'mail',
+  'message',
+  'folder',
+  'this',
+  'that',
+  'new',
+  'my',
+  'our',
+  'the',
+  'a',
+  'an',
+  'document',
+  'documents',
+  'sent',
+  'excel',
+  'corebank',
+  'portal',
+  'team',
+  'compliance',
+  'department',
+  'head',
+  'manager',
+  'reviewer',
+  'ap',
+  'finance',
+  'me',
+  'him',
+  'her',
+  'them',
+  'us',
+  'it',
+  'someone',
+  'another',
+  'there',
+  'here',
+  'اوتلوك',
+  'أوتلوك',
+  'الاوتلوك',
+  'الأوتلوك',
+  'ايميل',
+  'إيميل',
+  'الايميل',
+  'الإيميل',
+  'فولدر',
+  'الفولدر',
+  'مجلد',
+  'المجلد',
+  'جديد',
+  'هذا',
+  'هذه',
+  'هنا',
+  'هناك',
+]);
+
+function stripArabicDiacritics(input: string): string {
+  return input.replace(/[\u064B-\u065F\u0670\u0640]/g, '');
+}
+
+function formatExtractedToken(raw: string): string {
+  const trimmed = raw.trim().replace(/^["'«»`]+|["'«»`.,!?;:،؛]+$/g, '').trim();
+  if (/^[a-z][a-z0-9_-]{1,30}$/.test(trimmed)) {
+    return trimmed.charAt(0).toUpperCase() + trimmed.slice(1);
+  }
+  return trimmed;
+}
+
+function sanitizeSenderCandidate(raw: string | undefined, targetFolder?: string): string | undefined {
+  if (!raw) return undefined;
+  let candidate = raw.trim().replace(/^["'«»`]+|["'«»`.,!?;:،؛]+$/g, '').trim();
+  if (!candidate) return undefined;
+
+  const words = candidate.split(/\s+/);
+  if (words.length > 1) {
+    const secondLower = words[1].toLowerCase();
+    const secondIsArabicConjVerb =
+      /^و(?:انقل|نقل|ببعت|ابعت|ودي|حط|احط|ارسل|افتح|اقر|شوف|بعت|حول)/u.test(words[1]);
+    if (SENDER_STOPWORDS.has(secondLower) || secondIsArabicConjVerb) {
+      candidate = words[0];
+    }
+  }
+
+  const lower = candidate.toLowerCase();
+  if (candidate.length < 2 || /^\d+$/.test(candidate)) return undefined;
+  if (SENDER_STOPWORDS.has(lower)) return undefined;
+  if (targetFolder && lower === targetFolder.toLowerCase()) return undefined;
+  return formatExtractedToken(candidate);
+}
+
+const FOLDER_CLAUSE_VERBS_RX =
+  /\b(?:move|open|read|send|locate|find|check|matching|e-?mail|mail|outlook|inbox|and|then|from|with|creating|missing)\b|(?:^|\s)(?:و|ف)?(?:ب|ح|ه)?(?:افتح|انقل|نقل|ابعت|بعت|ودي|حط|احط|ارسل|اقرا|اقرأ|شوف|ايميل|إيميل|الايميل|الإيميل|رسالة|رساله|بريد|اوتلوك|أوتلوك)(?=$|\s)/iu;
+
+function sanitizeFolderCandidate(raw: string | undefined): string | undefined {
+  if (!raw) return undefined;
+  let candidate = raw
+    .trim()
+    .replace(/^["'«»`]+|["'«»`.,!?;:،؛]+$/g, '')
+    .replace(/^(?:to|into|in|under|inside)\s+/i, '')
+    .replace(/^(?:the|a|an|my|our)\s+/i, '')
+    .replace(/^(?:فولدر|الفولدر|مجلد|المجلد|الـ)\s*/u, '')
+    .trim();
+
+  if (!candidate || candidate.length < 2 || candidate.length > 48) return undefined;
+  if (candidate.includes('@') || candidate.includes('://')) return undefined;
+  if (FOLDER_STOPWORDS.has(candidate.toLowerCase())) return undefined;
+  if (FOLDER_CLAUSE_VERBS_RX.test(candidate)) return undefined;
+  return formatExtractedToken(candidate);
+}
+
+export function extractOutlookIntent(text: string): OutlookIntent {
+  // Preserve newlines as hard clause boundaries while collapsing inline spaces
+  const clean = stripArabicDiacritics(text || '')
+    .replace(/\r\n?/g, '\n')
+    .replace(/[^\S\n]+/g, ' ')
+    .trim();
+
+  const mentionsOutlookExplicitly =
+    /\b(?:outlook|microsoft\s+mail)\b/i.test(clean) ||
+    /(?:^|[\s،,.;:!?()[\]"'«»/\\-])(?:ب|ل|و|ف)?(?:ال)?(?:اوتلوك|أوتلوك|اوت\s*لوك|أوت\s*لوك)(?=$|[\s،,.;:!?()[\]"'«»/\\-])/u.test(
+      clean
+    );
+
+  const isOutlookOrEmail =
+    mentionsOutlookExplicitly ||
+    /\b(?:e-?mail|inbox|webmail|mail)\b/i.test(clean) ||
+    /(?:ايميل|إيميل|الايميل|الإيميل|ايميلات|إيميلات|بريد|البريد|رسالة|رساله|الرسالة|الرساله|الرسائل|انبوكس|صندوق\s+الوارد)/u.test(
+      clean
+    );
+
+  // Extract targetFolder first so sender extraction never collides with folder name
+  let targetFolder: string | undefined;
+  const folderPatterns: RegExp[] = [
+    // 1. Quoted name right before "folder": into the "Payments" folder
+    /["'«»]([A-Za-z0-9\u0600-\u06FF][A-Za-z0-9\u0600-\u06FF _-]{0,39}?)["'«»][ \t]+folder\b/giu,
+    // 2. Arabic explicit folder keyword followed by name: "فولدر Payments", "مجلد المدفوعات"
+    /(?:فولدر|الفولدر|مجلد|المجلد)[ \t]+(?:اسمه[ \t]+|اسمها[ \t]+|باسم[ \t]+|الـ[ \t]*)?["'«»]?([A-Za-z0-9\u0600-\u06FF][A-Za-z0-9\u0600-\u06FF _-]{0,39}?)["'«»]?(?=[ \t]+(?:in|on|inside|from|and|then|with)\b|[ \t]+(?:في|من|ثم|بعدين|باستخدام|داخل|و|افتح|انقل|ايميل|إيميل)(?=[ \t\n]|$)|[.,!?;،؛\n]|$)/giu,
+    // 3. English explicit "Folder: Payments" or "folder called/named Payments"
+    /\bfolder(?:[ \t]*:[ \t]*|[ \t]+(?:called|named)[ \t]+)["']?([A-Za-z0-9\u0600-\u06FF][A-Za-z0-9\u0600-\u06FF _-]{0,39}?)["']?(?=[ \t]+(?:in|on|inside|from|and|then|with)\b|[.,!?;،؛\n]|$)/giu,
+    // 4. English preposition + 1-3 word "<Name> folder": "to the Payments folder", "put in payments folder"
+    /\b(?:to|into|in|under|inside)[ \t]+(?:the[ \t]+)?["']?([A-Za-z0-9\u0600-\u06FF_-]+(?:[ \t]+[A-Za-z0-9\u0600-\u06FF_-]+){0,2})["']?[ \t]+folder\b/giu,
+    // 5. Standalone English 1-2 word "<Name> folder": "Payments folder"
+    /(?:^|[\s"'«»])([A-Za-z0-9][A-Za-z0-9_-]{1,25}(?:[ \t]+[A-Za-z0-9][A-Za-z0-9_-]{1,20})?)[ \t]+folder\b/gi,
+    // 6. English "to/into folder Payments"
+    /\b(?:to|into|in)[ \t]+(?:the[ \t]+)?folder[ \t]+["']?([A-Za-z0-9\u0600-\u06FF][A-Za-z0-9\u0600-\u06FF_-]{1,30}(?:[ \t]+[A-Za-z0-9\u0600-\u06FF_-]{1,20})?)["']?(?=[ \t]+(?:in|on|inside|from|and|then|with)\b|[.,!?;،؛\n]|$)/giu,
+    // 7. Arabic move verb + preposition without explicit folder word: "انقله على Payments", "وديه على المدفوعات", "حطه في Payments"
+    /(?:^|[\s،,.;:!?])(?:و|ف)?(?:ب|ح|ه)?(?:انقل|نقل|ودي|حط|احط|ابعت|بعت|ارسل|حول|ضع|صنف|ارشف)(?:ه|ها|هم)?[ \t]+(?:على|علي|إلى|الى|ل|في|داخل)[ \t]+(?:فولدر[ \t]+|الفولدر[ \t]+|مجلد[ \t]+|المجلد[ \t]+)?["'«»]?([A-Za-z0-9\u0600-\u06FF][A-Za-z0-9\u0600-\u06FF _-]{0,34}?)["'«»]?(?=[ \t]+(?:in|on|and|then|from)\b|[ \t]+(?:في|من|ثم|بعدين|و|افتح|ايميل|إيميل)(?=[ \t\n]|$)|[.,!?;،؛\n]|$)/giu,
+    // 8. English move verb + "to/into <Folder>" without explicit folder word: "move it to Payments"
+    /\b(?:move|route|put|place|transfer|file|archive|send[ \t]+(?:it|them|this|that|the[ \t]+(?:e-?mail|message)))[ \t]+(?:(?:it|them|this|that|the[ \t]+(?:e-?mail|message))[ \t]+)?(?:to|into)[ \t]+(?:the[ \t]+)?["']?([A-Za-z0-9\u0600-\u06FF][A-Za-z0-9\u0600-\u06FF _-]{0,34}?)["']?(?=[ \t]+(?:folder|in|on|and|then|with|from)\b|[.,!?;،؛\n]|$)/giu,
+  ];
+  for (const rx of folderPatterns) {
+    for (const match of clean.matchAll(rx)) {
+      const cleaned = sanitizeFolderCandidate(match[1]);
+      if (cleaned) {
+        targetFolder = cleaned;
+        break;
+      }
+    }
+    if (targetFolder) break;
+  }
+
+  // Extract senderQuery (Arabic + English)
+  let senderQuery: string | undefined;
+  const senderPatterns: RegExp[] = [
+    // Arabic explicit "ايميل/رسالة من <Sender>"
+    /(?:ايميل|إيميل|الايميل|الإيميل|ايميلات|إيميلات|رسالة|رساله|الرسالة|الرساله|بريد|البريد)\s+(?:(?:جاي|وصل|واصل|جديد|جديدة|جديده|اخير|أخير|اخر|آخر)\s+)?من\s+(?:(?:الاستاذ|الأستاذ|استاذ|أستاذ|السيد|الاخ|الأخ)\s+)?["'«»]?([^\s"'«».,!?;:،؛]+(?:\s+[^\s"'«».,!?;:،؛]+)?)["'«»]?/u,
+    // Arabic Idafa: "ايميل مجدي" / "إيميل مجدي" / "رسالة مجدي"
+    /(?:^|[\s،,.;:!?])(?:و|ف|ب|ل)?(?:ايميل|إيميل|الايميل|الإيميل|ايميلات|إيميلات|رسالة|رساله|بريد)\s+(?:(?:الاستاذ|الأستاذ|استاذ|أستاذ|السيد|الاخ|الأخ)\s+)?["'«»]?([A-Za-z\u0600-\u06FF][A-Za-z0-9\u0600-\u06FF._@-]{1,40})["'«»]?/u,
+    // English possessive: "Majdi's email"
+    /(?:^|[\s"'«»])([A-Za-z\u0600-\u06FF][A-Za-z0-9\u0600-\u06FF._@-]{1,35})['’]s\s+(?:(?:latest|last|new|unread|recent|first)\s+)?(?:e-?mail|mail|message)s?\b/iu,
+    // English verb + "<Sender> email": "open majdi email"
+    /\b(?:open|read|find|check|move|get|select|view|show|locate|search(?:\s+for)?)\s+(?:(?:the|latest|last|new|unread|recent|first)\s+)?([A-Za-z\u0600-\u06FF][A-Za-z0-9\u0600-\u06FF._@-]{1,35})\s+(?:e-?mail|mail|message)s?\b/iu,
+    // English "email from <Sender>" or "from <Sender>"
+    /\b(?:(?:e-?mail|mail|message|alert|thread)s?\s+)?(?:sent\s+)?from\s+["']?([A-Za-z\u0600-\u06FF][A-Za-z0-9\u0600-\u06FF._@-]{1,40}(?:\s+[A-Za-z\u0600-\u06FF][A-Za-z0-9\u0600-\u06FF._-]{1,25})?)["']?(?=\s+(?:in|on|to|into|and|then|via|using|inside|at|with|about|regarding|for)\b|\s+(?:في|على|الى|إلى|و|ثم)(?:\s|$)|[.,!?;،؛]|$)/iu,
+    // Standalone Arabic "من <Sender>" inside email context
+    /(?:^|[\s،,.;:!?])من\s+(?:(?:الاستاذ|الأستاذ|استاذ|أستاذ|السيد)\s+)?["'«»]?([A-Za-z\u0600-\u06FF][A-Za-z0-9\u0600-\u06FF._@-]{1,40})["'«»]?/u,
+  ];
+  if (isOutlookOrEmail) {
+    for (const rx of senderPatterns) {
+      const match = clean.match(rx);
+      const cleaned = sanitizeSenderCandidate(match?.[1], targetFolder);
+      if (cleaned) {
+        senderQuery = cleaned;
+        break;
+      }
+    }
+  }
+
+  // Optional subjectQuery extraction
+  let subjectQuery: string | undefined;
+  if (isOutlookOrEmail) {
+    const subjMatch =
+      clean.match(
+        /\b(?:subject|titled|with\s+subject)\s*[:=]?\s*["']([^"']{2,80})["']/i
+      ) ??
+      clean.match(
+        /(?:بعنوان|موضوعه|موضوع)\s*[:=]?\s*["'«»]?([A-Za-z0-9\u0600-\u06FF][A-Za-z0-9\u0600-\u06FF _-]{1,60}?)["'«»]?(?=\s+(?:في|على|الى|إلى|و|in|to|and)\b|[.,!?;،؛]|$)/iu
+      );
+    if (subjMatch?.[1]?.trim()) {
+      subjectQuery = subjMatch[1].trim();
+    }
+  }
+
+  const hasFolderKeyword =
+    /\bfolder\b/i.test(clean) || /(?:فولدر|الفولدر|مجلد|المجلد)/u.test(clean);
+  const hasArabicMoveVerb =
+    /(?:^|[\s،,.;:!?])(?:و|ف)?(?:ب|ح|ه)?(?:انقل|نقل|ودي|حط|احط|حول|صنف|ارشف)(?:ه|ها|هم)?(?=$|[\s،,.;:!?])/u.test(
+      clean
+    );
+  const hasArabicSendToFolder =
+    /(?:^|[\s،,.;:!?])(?:و|ف)?(?:ب|ح|ه)?(?:ابعت|بعت|ارسل)(?:ه|ها|هم)?(?=$|[\s،,.;:!?])/u.test(
+      clean
+    ) &&
+    (hasFolderKeyword || Boolean(targetFolder));
+  const hasEnglishMoveVerb =
+    /\b(?:move|route|put\s+(?:it|them|this|that|the\s+(?:e-?mail|message))?\s*in(?:to)?|place\s+(?:it|them|this|that|the\s+(?:e-?mail|message))?\s*in(?:to)?|transfer|archive|send\s+(?:it|them|this|that|the\s+(?:e-?mail|message))\s+to)\b/i.test(
+      clean
+    );
+
+  const wantsMove =
+    isOutlookOrEmail &&
+    (Boolean(targetFolder) || hasArabicMoveVerb || hasArabicSendToFolder || hasEnglishMoveVerb);
+
+  const wantsOpen =
+    isOutlookOrEmail &&
+    (/\b(?:open|view|show|display|click\s+on|select)\b/i.test(clean) ||
+      /(?:^|[\s،,.;:!?])(?:و|ف)?(?:ب|ح|ه)?(?:افتح|فتح|اعرض|عرض)(?:ه|ها|هم)?(?=$|[\s،,.;:!?])/u.test(
+        clean
+      ));
+
+  const wantsRead =
+    isOutlookOrEmail &&
+    (/\b(?:read|check|extract|inspect|scan|look\s+up|search|find|fetch|summarize|list)\b/i.test(
+      clean
+    ) ||
+      /(?:^|[\s،,.;:!?])(?:و|ف)?(?:ب|ح|ه)?(?:اقرا|اقرأ|قراءة|شوف|اشوف|افحص|فحص|استخرج|ابحث|دور|تحقق|شيك|اطلع)(?:ه|ها|هم)?(?=$|[\s،,.;:!?])/u.test(
+        clean
+      ));
+
+  const wantsReply =
+    isOutlookOrEmail &&
+    (/\b(?:reply|respond|answer)\b/i.test(clean) ||
+      /(?:^|[\s،,.;:!?])(?:و|ف)?(?:ب|ح|ه)?(?:رد|ارد|جاوب|اجاوب)(?:ه|ها|هم)?(?=$|[\s،,.;:!?])/u.test(
+        clean
+      ));
+
+  const wantsSend =
+    isOutlookOrEmail &&
+    !wantsMove &&
+    (/\b(?:compose|draft|forward|write\s+(?:an?\s+)?e-?mail|send\s+(?:an?\s+)?(?:e-?mail|mail|escalation|message|notice)|email\s+to)\b/i.test(
+      clean
+    ) ||
+      /(?:^|[\s،,.;:!?])(?:و|ف)?(?:ب|ح|ه)?(?:ارسل|ابعت|اكتب)\s+(?:ايميل|إيميل|رسالة|رساله|بريد)/u.test(
+        clean
+      ));
+
+  let action: OutlookActionType = 'read_email';
+  if (wantsMove) {
+    action = 'move_email';
+  } else if (wantsReply) {
+    action = 'reply_email';
+  } else if (wantsSend) {
+    action = 'send_email';
+  } else if (wantsOpen && !wantsRead) {
+    action = 'open_email';
+  } else if (wantsRead) {
+    action = 'read_email';
+  } else if (wantsOpen) {
+    action = 'open_email';
+  }
+
+  const moveAll =
+    /\b(?:all\s+(?:e-?mails|mails|messages)|every\s+(?:e-?mail|mail|message))\b/i.test(clean) ||
+    /(?:كل\s+(?:الايميلات|الإيميلات|الرسائل|البريد)|جميع\s+(?:الايميلات|الإيميلات|الرسائل))/u.test(
+      clean
+    );
+
+  return {
+    isOutlookOrEmail,
+    mentionsOutlookExplicitly,
+    action,
+    wantsOpen,
+    wantsMove,
+    wantsRead,
+    wantsReply,
+    wantsSend,
+    senderQuery,
+    subjectQuery,
+    sourceFolder: 'Inbox',
+    targetFolder,
+    moveAll,
+  };
+}
+
 interface AppMatcher {
   name: string;
   patterns: RegExp[];
@@ -37,15 +522,20 @@ interface AppMatcher {
 const APP_CATALOG: AppMatcher[] = [
   {
     name: 'Outlook Desktop',
-    patterns: [/\boutlook\b/i, /\bmicrosoft mail\b/i, /\bexchange inbox\b/i],
+    patterns: [
+      /\boutlook\b/i,
+      /\bmicrosoft\s+mail\b/i,
+      /\bexchange\s+inbox\b/i,
+      /(?:اوتلوك|أوتلوك|اوت\s*لوك|أوت\s*لوك|الاوتلوك|الأوتلوك)/u,
+    ],
     category: 'email',
     platform: 'desktop',
     suggestedCapability: 'email.read',
-    automationStrategy: 'windows_uia',
+    automationStrategy: 'outlook_com',
   },
   {
     name: 'Gmail',
-    patterns: [/\bgmail\b/i, /\bgoogle mail\b/i],
+    patterns: [/\bgmail\b/i, /\bgoogle mail\b/i, /(?:جيميل|غيميل)/u],
     category: 'email',
     platform: 'web',
     suggestedCapability: 'email.read',
@@ -53,7 +543,13 @@ const APP_CATALOG: AppMatcher[] = [
   },
   {
     name: 'Email Client',
-    patterns: [/\bemail\b/i, /\binbox\b/i, /\bmail client\b/i, /\bwebmail\b/i],
+    patterns: [
+      /\bemail\b/i,
+      /\binbox\b/i,
+      /\bmail client\b/i,
+      /\bwebmail\b/i,
+      /(?:ايميل|إيميل|الايميل|الإيميل|ايميلات|إيميلات|بريد|البريد|صندوق\s+الوارد)/u,
+    ],
     category: 'email',
     platform: 'cross-platform',
     suggestedCapability: 'email.read',
@@ -550,6 +1046,32 @@ function detectAppsFromText(
     }
   }
 
+  // Upgrade generic Email Client to Outlook Desktop when Outlook/folder-move desktop intent is detected (without Gmail)
+  const outlookIntent = extractOutlookIntent(text);
+  if (
+    outlookIntent.isOutlookOrEmail &&
+    !seenNames.has('Outlook Desktop') &&
+    !seenNames.has('Gmail') &&
+    (outlookIntent.mentionsOutlookExplicitly ||
+      outlookIntent.wantsMove ||
+      Boolean(outlookIntent.targetFolder))
+  ) {
+    const emailIdx = found.findIndex((a) => a.name === 'Email Client');
+    const outlookApp: DetectedApp = {
+      name: 'Outlook Desktop',
+      category: 'email',
+      platform: 'desktop',
+      suggestedCapability: 'email.read',
+      automationStrategy: 'outlook_com',
+    };
+    if (emailIdx !== -1) {
+      found[emailIdx] = outlookApp;
+    } else {
+      found.unshift(outlookApp);
+    }
+    seenNames.add('Outlook Desktop');
+  }
+
   // Merge open-world discovered custom apps when session metadata/markers are available
   if (session) {
     const customApps = discoverCustomApps(session, found);
@@ -637,10 +1159,14 @@ function classifyActionType(text: string, appName: string): StepActionType {
 
   const isEmailApp = /\b(outlook|gmail|email|mail)\b/.test(appLower);
   const isWebPortalApp = /\b(portal|compliance|sanction|crm|salesforce|jira)\b/.test(appLower);
+  const outlookIntent = extractOutlookIntent(text);
+  const isMoveToFolder = outlookIntent.isOutlookOrEmail && outlookIntent.wantsMove;
   const hasExplicitSendVerb =
-    /\b(send|draft|compose|reply|forward|dispatch|prepare\s+(?:a\s+|an\s+)?(?:formal\s+|dual-control\s+)?(?:escalation\s+)?email|write\s+(?:a\s+|an\s+)?email|escalat\w*\s+(?:via\s+)?email|notify\s+via\s+email)\b/.test(
+    !isMoveToFolder &&
+    (/\b(send|draft|compose|reply|forward|dispatch|prepare\s+(?:a\s+|an\s+)?(?:formal\s+|dual-control\s+)?(?:escalation\s+)?email|write\s+(?:a\s+|an\s+)?email|escalat\w*\s+(?:via\s+)?email|notify\s+via\s+email)\b/.test(
       lower
-    );
+    ) ||
+      outlookIntent.wantsSend);
 
   if (
     hasExplicitSendVerb &&
@@ -648,6 +1174,9 @@ function classifyActionType(text: string, appName: string): StepActionType {
     (isEmailApp || /\b(email|outlook|gmail|recipient|subject|escalation\s+email|reply|follow-?up)\b/i.test(text))
   ) {
     return 'send_email';
+  }
+  if (isMoveToFolder) {
+    return 'click';
   }
   if (
     /\b(if|when|threshold|discrepancy|mismatch|exceed|over\s+\$|above\s+\$|compare|reconcil|check\s+whether|verify\s+if|screen|flag|sanction|decide|policy|rule|escalat|reject|approve)\b/.test(
@@ -668,11 +1197,15 @@ function classifyActionType(text: string, appName: string): StepActionType {
   if (
     /\b(read|lookup|look\s+up|inspect|review|pull|fetch|scan|check\s+the|view|extract|locate|find|filter)\b/.test(
       lower
-    )
+    ) ||
+    outlookIntent.wantsRead
   ) {
     return 'read_data';
   }
-  if (/\b(open|launch|switch\s+to|start\s+up|log\s+into|sign\s+in)\b/.test(lower)) {
+  if (
+    /\b(open|launch|switch\s+to|start\s+up|log\s+into|sign\s+in)\b/.test(lower) ||
+    outlookIntent.wantsOpen
+  ) {
     return 'open_app';
   }
   if (/\b(navigate|go\s+to|visit|browse|load\s+url|portal)\b/.test(lower)) {
@@ -690,6 +1223,16 @@ function classifyActionType(text: string, appName: string): StepActionType {
 function inferTargetElement(text: string, actionType: StepActionType, appName: string): string {
   const quoted = text.match(/["']([^"']{2,50})["']/);
   if (quoted?.[1]) return quoted[1];
+
+  const outlookIntent = extractOutlookIntent(text);
+  if (outlookIntent.isOutlookOrEmail && !isMeridianText(text)) {
+    if (outlookIntent.targetFolder) {
+      return `Outlook Folder: ${outlookIntent.targetFolder}`;
+    }
+    if (outlookIntent.senderQuery) {
+      return `Inbox — Email from ${outlookIntent.senderQuery}`;
+    }
+  }
 
   const lower = text.toLowerCase();
   if (actionType === 'send_email') return `${appName} — Compose / Escalation Draft`;
@@ -947,6 +1490,45 @@ function extractVariablesFromSession(
     });
   }
 
+  // 5b. Outlook Desktop sender / folder / subject variables (Arabic + English, non-Meridian)
+  const isMeridian = isMeridianText(fullText);
+  const outlookIntent = extractOutlookIntent(fullText);
+  if (!isMeridian && outlookIntent.isOutlookOrEmail) {
+    if (outlookIntent.senderQuery) {
+      addVar({
+        name: 'email_sender',
+        label: 'Email Sender Query',
+        type: 'string',
+        description: 'Sender name or email address to locate in Outlook Desktop.',
+        exampleValue: outlookIntent.senderQuery,
+        required: true,
+        source: 'voice',
+      });
+    }
+    if (outlookIntent.targetFolder) {
+      addVar({
+        name: 'target_folder',
+        label: 'Target Outlook Folder',
+        type: 'string',
+        description: 'Destination Outlook folder where matching email(s) should be moved.',
+        exampleValue: outlookIntent.targetFolder,
+        required: true,
+        source: 'voice',
+      });
+    }
+    if (outlookIntent.subjectQuery) {
+      addVar({
+        name: 'email_subject',
+        label: 'Email Subject Filter',
+        type: 'string',
+        description: 'Optional subject keywords used to match emails in Outlook Desktop.',
+        exampleValue: outlookIntent.subjectQuery,
+        required: false,
+        source: 'voice',
+      });
+    }
+  }
+
   // 6. Account / Client / Counterparty context
   if (/\b(client|customer|counterparty|beneficiary|vendor|employee)\b/i.test(fullText)) {
     addVar({
@@ -954,14 +1536,14 @@ function extractVariablesFromSession(
       label: 'Client / Counterparty Name',
       type: 'string',
       description: 'Name of the client, vendor, or counterparty associated with the record.',
-      exampleValue: 'Meridian Global Holdings Ltd.',
+      exampleValue: isMeridian ? 'Meridian Global Holdings Ltd.' : 'Example Client',
       required: true,
       source: 'voice',
     });
   }
 
-  // 7. Ensure at least 2 practical inputs exist for any custom recording
-  if (vars.length < 2) {
+  // 7. Ensure at least 2 practical inputs exist for non-Outlook custom recordings
+  if (vars.length < 2 && !(outlookIntent.isOutlookOrEmail && !isMeridian && vars.length >= 1)) {
     addVar({
       name: 'item_identifier',
       label: 'Record / Request Identifier',
@@ -1215,6 +1797,162 @@ function buildStepsLocally(
     });
   }
 
+  // Concrete Arabic/English Outlook Desktop step builder for non-Meridian quick-describe / voice Outlook tasks
+  const sessionFullText = [
+    session.title,
+    session.description,
+    ...transcripts.map((t) => t.text),
+  ]
+    .filter(Boolean)
+    .join('\n');
+  const sessionOutlookIntent = extractOutlookIntent(sessionFullText);
+  const isSingleEmailAppWorkflow =
+    detectedApps.length === 1 && detectedApps[0]?.category === 'email';
+  if (
+    markers.length === 0 &&
+    !isMeridianText(sessionFullText) &&
+    isSingleEmailAppWorkflow &&
+    sessionOutlookIntent.isOutlookOrEmail &&
+    clusters.length <= 2 &&
+    (sessionOutlookIntent.wantsMove ||
+      sessionOutlookIntent.wantsOpen ||
+      sessionOutlookIntent.wantsRead ||
+      sessionOutlookIntent.wantsReply)
+  ) {
+    const emailAppName =
+      detectedApps[0]?.name === 'Gmail' ? 'Gmail' : 'Outlook Desktop';
+    const spokenText =
+      transcripts.map((t) => t.text.trim()).filter(Boolean).join(' ') ||
+      session.description.trim() ||
+      session.title.trim();
+    const sender = sessionOutlookIntent.senderQuery;
+    const folder = sessionOutlookIntent.targetFolder;
+    const subject = sessionOutlookIntent.subjectQuery;
+    const outlookSteps: ObservedStep[] = [];
+
+    if (sessionOutlookIntent.wantsMove && folder) {
+      if (sessionOutlookIntent.wantsOpen) {
+        outlookSteps.push({
+          id: createId('stp'),
+          index: 1,
+          timestampMs: clusters[0]?.timestampMs ?? 0,
+          title: sender
+            ? `Open email from ${sender} in ${emailAppName}`
+            : `Locate & open target email in ${emailAppName}`,
+          appName: emailAppName,
+          actionType: 'read_data',
+          visualObservation: sender
+            ? `Locate the latest email from "${sender}" in ${emailAppName} (${sessionOutlookIntent.sourceFolder}) and open it.`
+            : `Locate and open the target email in ${emailAppName} (${sessionOutlookIntent.sourceFolder}).`,
+          voiceIntent: spokenText,
+          targetElement: sender
+            ? `Inbox — Email from ${sender}`
+            : `${emailAppName} Inbox`,
+          inputValues: [sender, subject].filter((v): v is string => Boolean(v)),
+          confidence: 0.92,
+          keyframeUrl: keyframes[0]?.url,
+        });
+      }
+
+      const moveIdx = outlookSteps.length + 1;
+      const moveInputs = [sender, folder, subject].filter((v): v is string => Boolean(v));
+      outlookSteps.push({
+        id: createId('stp'),
+        index: moveIdx,
+        timestampMs: clusters[1]?.timestampMs ?? (moveIdx - 1) * 4_000,
+        title: sender
+          ? `Move ${sender}'s email to ${folder} folder`
+          : `Move matching email to ${folder} folder`,
+        appName: emailAppName,
+        actionType: 'click',
+        visualObservation: sender
+          ? `Move the matching email from "${sender}" out of ${sessionOutlookIntent.sourceFolder} into the "${folder}" folder in ${emailAppName} (creating "${folder}" if missing).`
+          : `Move the matching email from ${sessionOutlookIntent.sourceFolder} into the "${folder}" folder in ${emailAppName}.`,
+        voiceIntent: spokenText,
+        targetElement: `Outlook Folder: ${folder}`,
+        inputValues: moveInputs.length > 0 ? moveInputs : undefined,
+        confidence: 0.93,
+        keyframeUrl: keyframes[Math.min(keyframes.length - 1, moveIdx - 1)]?.url,
+      });
+      return outlookSteps;
+    }
+
+    if (sessionOutlookIntent.wantsReply) {
+      return [
+        {
+          id: createId('stp'),
+          index: 1,
+          timestampMs: clusters[0]?.timestampMs ?? 0,
+          title: sender
+            ? `Reply to email from ${sender} in ${emailAppName}`
+            : `Reply to target email in ${emailAppName}`,
+          appName: emailAppName,
+          actionType: 'send_email',
+          visualObservation: sender
+            ? `Open the latest email from "${sender}" in ${emailAppName} and prepare a reply draft.`
+            : `Open the matching email in ${emailAppName} and prepare a reply draft.`,
+          voiceIntent: spokenText,
+          targetElement: sender
+            ? `Reply Draft — ${sender}`
+            : `${emailAppName} Reply Draft`,
+          inputValues: [sender, subject].filter((v): v is string => Boolean(v)),
+          confidence: 0.9,
+          keyframeUrl: keyframes[0]?.url,
+        },
+      ];
+    }
+
+    if (sessionOutlookIntent.wantsOpen && !sessionOutlookIntent.wantsRead) {
+      return [
+        {
+          id: createId('stp'),
+          index: 1,
+          timestampMs: clusters[0]?.timestampMs ?? 0,
+          title: sender
+            ? `Open email from ${sender} in ${emailAppName}`
+            : `Open target email in ${emailAppName}`,
+          appName: emailAppName,
+          actionType: 'open_app',
+          visualObservation: sender
+            ? `Locate and open the latest email from "${sender}" in ${emailAppName} (${sessionOutlookIntent.sourceFolder}).`
+            : `Locate and open the latest matching email in ${emailAppName} (${sessionOutlookIntent.sourceFolder}).`,
+          voiceIntent: spokenText,
+          targetElement: sender
+            ? `Inbox — Email from ${sender}`
+            : `${emailAppName} Inbox`,
+          inputValues: [sender, subject].filter((v): v is string => Boolean(v)),
+          confidence: 0.91,
+          keyframeUrl: keyframes[0]?.url,
+        },
+      ];
+    }
+
+    if (sessionOutlookIntent.wantsRead) {
+      return [
+        {
+          id: createId('stp'),
+          index: 1,
+          timestampMs: clusters[0]?.timestampMs ?? 0,
+          title: sender
+            ? `Read email from ${sender} in ${emailAppName}`
+            : `Read inbox emails in ${emailAppName}`,
+          appName: emailAppName,
+          actionType: 'read_data',
+          visualObservation: sender
+            ? `Read the latest email from "${sender}" in ${emailAppName} (${sessionOutlookIntent.sourceFolder}).`
+            : `Read and inspect matching emails in ${emailAppName} (${sessionOutlookIntent.sourceFolder}).`,
+          voiceIntent: spokenText,
+          targetElement: sender
+            ? `Inbox — Email from ${sender}`
+            : `${emailAppName} Inbox`,
+          inputValues: [sender, subject].filter((v): v is string => Boolean(v)),
+          confidence: 0.9,
+          keyframeUrl: keyframes[0]?.url,
+        },
+      ];
+    }
+  }
+
   // Cap at 12 clean steps
   const limited = clusters.slice(0, 12);
   let lastApp = detectedApps[0]?.name ?? 'Active Workspace';
@@ -1328,7 +2066,17 @@ function buildStepsLocally(
       ? transcriptText
       : `Demonstrated ${title.toLowerCase()} inside ${appName}.`;
 
-    const inputValues = extractInlineValues(combinedText);
+    const inlineValues = extractInlineValues(combinedText);
+    const stepOutlook = extractOutlookIntent(combinedText);
+    if (stepOutlook.isOutlookOrEmail && !isMeridianText(combinedText)) {
+      if (stepOutlook.senderQuery && !inlineValues.includes(stepOutlook.senderQuery)) {
+        inlineValues.push(stepOutlook.senderQuery);
+      }
+      if (stepOutlook.targetFolder && !inlineValues.includes(stepOutlook.targetFolder)) {
+        inlineValues.push(stepOutlook.targetFolder);
+      }
+    }
+    const inputValues = inlineValues.slice(0, 6);
     const hasBothVisualAndVoice = Boolean((cluster.marker || keyframeUrl) && transcriptText);
     const confidence = Number(
       Math.min(0.97, Math.max(0.74, (hasBothVisualAndVoice ? 0.91 : 0.81) - idx * 0.005)).toFixed(2)
@@ -1471,6 +2219,7 @@ const VALID_AMBIGUITY_CATS = new Set<AmbiguityCategory>([
 const VALID_AUTOMATION_STRATEGIES = new Set<NonNullable<DetectedApp['automationStrategy']>>([
   'api_connector',
   'excel_com_graph',
+  'outlook_com',
   'windows_uia',
   'macos_ax',
   'playwright_web',
@@ -1820,7 +2569,8 @@ Explicitly inspect:
 1. OS taskbar, active and background window headers, and proprietary .exe / custom desktop title bars.
 2. Excel formula bars (e.g., XLOOKUP, VLOOKUP, SUMIFS, INDEX/MATCH, pivots, VBA macros), sheet tabs, cell/range references, and .xlsm/.xlsx/.xlsb workbook filenames.
 3. UI controls, menus, modal dialogs, and keyboard shortcuts (Ctrl+C, Ctrl+V, Alt+S, F2, etc.).
-4. Multilingual & Arabic support + concrete specificity: Voice narration, markers, or screen text may be in Arabic (including Palestinian/Levantine, Gulf, Egyptian, or MSA), English, or mixed Arabic+English. Understand the spoken intent accurately regardless of language, read exact visible sender names, email subjects, folders (e.g., "Majdi", "Payments"), buttons, and values from keyframes, and combine them with the voice transcript so EVERY step has a concrete title, visualObservation, voiceIntent, targetElement, and inputValues — NEVER write generic placeholders like "Explained by operator." or "User navigates within Outlook." when voice or screen details exist. Keep JSON key/enum fields ("detectedVariables[].name" in ASCII snake_case, "actionType", "category", "platform", "suggestedCapability", "automationStrategy") in English and preserve exact on-screen window titles, executable names, and UI control labels verbatim.
+4. Multilingual & Arabic support + concrete specificity: Voice narration, markers, or screen text may be in Arabic (including Palestinian/Levantine, Gulf, Egyptian, or MSA), English, or mixed Arabic+English. Understand the spoken intent accurately regardless of language, read exact visible sender names, email subjects, folders (e.g., "Majdi", "مجدي", "Payments", "المدفوعات"), buttons, and values from keyframes, and combine them with the voice transcript so EVERY step has a concrete title, visualObservation, voiceIntent, targetElement, and inputValues — NEVER write generic placeholders like "Explained by operator." or "User navigates within Outlook." when voice or screen details exist.
+5. Classic Outlook Desktop specificity: When the workflow opens, reads, searches, or moves emails in Outlook Desktop, set detectedApps[].name to "Outlook Desktop" with automationStrategy "outlook_com", preserve exact senderQuery (e.g. "Majdi" / "مجدي") and targetFolder (e.g. "Payments" / "المدفوعات") verbatim in step titles, targetElement, inputValues, and detectedVariables ("email_sender", "target_folder") — never invent unrelated bank wire references. Keep JSON key/enum fields ("detectedVariables[].name" in ASCII snake_case, "actionType", "category", "platform", "suggestedCapability", "automationStrategy") in English and preserve exact on-screen window titles, executable names, and UI control labels verbatim.
 Respond ONLY with a valid JSON object matching this exact schema:
 {
   "summary": "string (2-3 crisp sentences)",
@@ -1851,7 +2601,7 @@ Respond ONLY with a valid JSON object matching this exact schema:
       "suggestedCapability": "email.read | email.send | browser.automate | spreadsheet.ops | http.request | fs.read_write | desktop.action | mobile.action | llm.reason | notify.user | schedule.cron",
       "isCustomApp": boolean,
       "executableHint": "string (optional e.g. LoanDeskPro.exe)",
-      "automationStrategy": "api_connector | excel_com_graph | windows_uia | macos_ax | playwright_web | vision_rpa"
+      "automationStrategy": "api_connector | excel_com_graph | outlook_com | windows_uia | macos_ax | playwright_web | vision_rpa"
     }
   ],
   "detectedVariables": [

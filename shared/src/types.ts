@@ -164,6 +164,7 @@ export interface DetectedApp {
   automationStrategy?:
     | 'api_connector'
     | 'excel_com_graph'
+    | 'outlook_com'
     | 'windows_uia'
     | 'macos_ax'
     | 'playwright_web'

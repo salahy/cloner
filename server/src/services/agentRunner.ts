@@ -28,6 +28,7 @@ import {
   assertSafeOutboundUrlAsync,
 } from './securityMiddleware.js';
 import { resolveConnectorSecret } from './vaultResolver.js';
+import { extractOutlookIntent } from './workflowAnalyzer.js';
 
 export { HttpError };
 
@@ -449,18 +450,47 @@ function formatEmailPreview(
     .join('\n');
 }
 
+export function isMeridianSandboxContext(
+  agent: AgentSpec,
+  step: AgentBlueprintStep,
+  resolvedParams: Record<string, unknown>,
+  ctx: ExecutionContext,
+  connector?: EnterpriseConnector
+): boolean {
+  if (connector?.endpointUrl?.startsWith('sandbox://')) {
+    return true;
+  }
+  const wireCandidate = extractWireRefCandidate(resolvedParams, ctx);
+  if (wireCandidate && /^WR-\d+$/i.test(wireCandidate)) {
+    return true;
+  }
+  const contextText = `${agent.name} ${agent.description} ${step.title} ${step.description}`;
+  return /\b(meridian|core\s?bank(?:ing)?|wire|nostro|swift\s*mt103)\b/i.test(contextText);
+}
+
+function isOutlookComParams(params: Record<string, unknown>): boolean {
+  return (
+    params.automationStrategy === 'outlook_com' ||
+    (typeof params.outlookAction === 'string' && params.outlookAction.trim().length > 0)
+  );
+}
+
 function buildDesktopAutomationScript(
   step: AgentBlueprintStep,
   params: Record<string, unknown>,
   wire?: SandboxWireRecord | null,
   executionMode: 'dry_run' | 'live' = 'dry_run'
 ): string {
-  const appName = String(params.appName ?? 'CoreBank Desktop');
-  const target = String(params.targetElement ?? 'Nostro Settlement Ledger');
+  const isOutlookCom = isOutlookComParams(params);
+  const appName = String(params.appName ?? (isOutlookCom ? 'Outlook Desktop' : 'CoreBank Desktop'));
+  const target = String(
+    params.targetElement ?? (isOutlookCom ? 'Outlook Desktop Mailbox' : 'Nostro Settlement Ledger')
+  );
   const lookup = wire?.wireRef ?? String(params.lookupValue ?? '');
-  const actionStr = String(params.action ?? step.title);
-  const shouldType =
-    typeof params.shouldType === 'boolean'
+  const actionStr = String(params.outlookAction ?? params.action ?? step.title);
+  const shouldType = isOutlookCom
+    ? false
+    : typeof params.shouldType === 'boolean'
       ? params.shouldType
       : actionStr === 'type' ||
         actionStr === 'copy_paste' ||
@@ -470,21 +500,62 @@ function buildDesktopAutomationScript(
       ? params.inputValue.trim()
       : lookup || undefined
     : undefined;
+
+  const strOpt = (val: unknown): string | undefined =>
+    typeof val === 'string' && val.trim().length > 0 ? val.trim() : undefined;
+  const boolOpt = (val: unknown): boolean | undefined =>
+    typeof val === 'boolean' ? val : undefined;
+
+  const automationStrategy = strOpt(params.automationStrategy) ?? (isOutlookCom ? 'outlook_com' : undefined);
+  const outlookAction = strOpt(params.outlookAction);
+  const senderQuery = strOpt(params.senderQuery);
+  const subjectQuery = strOpt(params.subjectQuery);
+  const sourceFolder = strOpt(params.sourceFolder) ?? (isOutlookCom ? 'Inbox' : undefined);
+  const targetFolder = strOpt(params.targetFolder);
+  const createFolderIfMissing = boolOpt(params.createFolderIfMissing);
+  const openAfterMove = boolOpt(params.openAfterMove);
+  const moveAll = boolOpt(params.moveAll);
+  const autoSend = boolOpt(params.autoSend);
+  const replyBody = strOpt(params.replyBody);
+  const recipient = strOpt(params.recipient);
+
   const rpaSpec = {
     executionMode,
     appName,
-    processName: typeof params.processName === 'string' ? params.processName : undefined,
-    windowTitle: typeof params.windowTitle === 'string' ? params.windowTitle : undefined,
+    automationStrategy,
+    outlookAction,
+    senderQuery,
+    subjectQuery,
+    sourceFolder,
+    targetFolder,
+    createFolderIfMissing,
+    openAfterMove,
+    moveAll,
+    autoSend,
+    replyBody,
+    recipient,
+    processName: strOpt(params.processName),
+    windowTitle: strOpt(params.windowTitle),
     targetElement: target,
     action: actionStr,
     shouldType,
     inputValue,
-    hotkey:
-      typeof (params.keyboardShortcut ?? params.hotkey) === 'string'
-        ? String(params.keyboardShortcut ?? params.hotkey)
-        : undefined,
-    lookupValue: lookup || undefined,
+    hotkey: strOpt(params.keyboardShortcut ?? params.hotkey),
+    lookupValue: isOutlookCom ? undefined : lookup || undefined,
   };
+
+  if (isOutlookCom) {
+    return `# ECHOFORM_RPA_SPEC: ${JSON.stringify(rpaSpec)}
+# Classic Outlook Desktop COM Automation Plan (Echoform Runtime)
+# Target App: ${appName}
+# Outlook Action: ${outlookAction ?? 'read_email'}
+# Source Folder: ${sourceFolder ?? 'Inbox'}${targetFolder ? `\n# Target Folder: ${targetFolder}` : ''}${senderQuery ? `\n# Sender Query: ${senderQuery}` : ''}${subjectQuery ? `\n# Subject Query: ${subjectQuery}` : ''}
+
+# --- Windows Classic Outlook Desktop (MAPI COM) ---
+# Attaches to Outlook.Application via GetActiveObject/ComObject and executes "${outlookAction ?? 'read_email'}" directly against the active Outlook profile.
+`;
+  }
+
   return `# ECHOFORM_RPA_SPEC: ${JSON.stringify(rpaSpec)}
 # Cross-Platform Desktop UI Automation Plan (Echoform Runtime)
 # Target App: ${appName}
@@ -650,8 +721,9 @@ async function buildApprovalPreview(
   settings: InternalSettings,
   ctx: ExecutionContext
 ): Promise<RunArtifact[]> {
-  const wireRef = extractWireRefCandidate(resolvedParams, ctx);
-  const liveWire = wireRef ? await db.getWire(wireRef) : null;
+  const isOutlookCom = isOutlookComParams(resolvedParams);
+  const wireRef = isOutlookCom ? undefined : extractWireRefCandidate(resolvedParams, ctx);
+  const liveWire = wireRef && /^WR-\d+$/i.test(wireRef) ? await db.getWire(wireRef) : null;
 
   switch (step.capability) {
     case 'email.send': {
@@ -694,7 +766,7 @@ async function buildApprovalPreview(
             ]
           : []),
         {
-          label: `Pending Desktop Action Plan (${String(resolvedParams.appName ?? 'CoreBank Desktop')})`,
+          label: `Pending Desktop Action Plan (${String(resolvedParams.appName ?? (isOutlookCom ? 'Outlook Desktop' : 'CoreBank Desktop'))})`,
           type: 'script',
           content: buildDesktopAutomationScript(step, resolvedParams, liveWire),
         },
@@ -743,13 +815,26 @@ async function buildApprovalPreview(
 function resolveStepConnector(
   bpStep: AgentBlueprintStep,
   resolvedParams: Record<string, unknown>,
-  connectors: EnterpriseConnector[]
+  connectors: EnterpriseConnector[],
+  agent?: AgentSpec,
+  ctx?: ExecutionContext
 ): EnterpriseConnector | undefined {
   if (bpStep.connectorId) {
     const exact = connectors.find((c) => c.id === bpStep.connectorId);
     if (exact) return exact;
   }
+  // Never auto-bind enterprise bank/VDI connectors to local Classic Outlook Desktop COM steps
+  if (isOutlookComParams(resolvedParams)) {
+    return undefined;
+  }
   const appHint = String(resolvedParams.appName ?? resolvedParams.mailbox ?? resolvedParams.provider ?? '');
+  if (bpStep.capability === 'email.read' && agent && ctx) {
+    if (!isMeridianSandboxContext(agent, bpStep, resolvedParams, ctx, undefined)) {
+      return findBestConnectorForCapability(bpStep.capability, connectors, appHint, {
+        excludeSandbox: true,
+      });
+    }
+  }
   return findBestConnectorForCapability(bpStep.capability, connectors, appHint);
 }
 
@@ -761,8 +846,11 @@ async function evaluateObservedVariance(
   if (typeof ctx.stepOutputs.variance_amount === 'number') {
     return Math.abs(ctx.stepOutputs.variance_amount);
   }
+  if (isOutlookComParams(resolvedParams)) {
+    return 0;
+  }
   const wireRef = extractWireRefCandidate(resolvedParams, ctx);
-  if (wireRef) {
+  if (wireRef && /^WR-\d+$/i.test(wireRef)) {
     const wire = await db.getWire(wireRef);
     if (wire) return Math.abs(wire.varianceAmount);
   }
@@ -801,6 +889,124 @@ async function executeStepCapability(
 
   switch (step.capability) {
     case 'email.read': {
+      // Only use the Meridian Bank Exchange sandbox when this run is genuinely a Meridian/wire context.
+      // Real user Outlook tasks dispatch directly to the Windows desktop worker via Outlook COM!
+      if (!isMeridianSandboxContext(agent, step, resolvedParams, ctx, connector)) {
+        const inferred = extractOutlookIntent(
+          [
+            step.title,
+            step.description,
+            String(resolvedParams.searchFilter ?? ''),
+            String(resolvedParams.targetElement ?? ''),
+            String(resolvedParams.mailbox ?? ''),
+          ]
+            .filter(Boolean)
+            .join('\n')
+        );
+        const pickStr = (...vals: unknown[]): string | undefined => {
+          for (const v of vals) {
+            if (typeof v === 'string' && v.trim() && !v.includes('{{')) {
+              return v.trim();
+            }
+          }
+          return undefined;
+        };
+
+        const targetFolder = pickStr(
+          resolvedParams.targetFolder,
+          ctx.inputs.target_folder,
+          ctx.inputs.targetFolder,
+          inferred.targetFolder
+        );
+        const senderQuery = pickStr(
+          resolvedParams.senderQuery,
+          ctx.inputs.email_sender,
+          ctx.inputs.senderQuery,
+          inferred.senderQuery,
+          resolvedParams.searchFilter
+        );
+        const subjectQuery = pickStr(
+          resolvedParams.subjectQuery,
+          ctx.inputs.email_subject,
+          ctx.inputs.subjectQuery,
+          inferred.subjectQuery
+        );
+        const sourceFolder =
+          pickStr(resolvedParams.sourceFolder, resolvedParams.folder, inferred.sourceFolder) ??
+          'Inbox';
+        const explicitAction = pickStr(resolvedParams.outlookAction);
+        const outlookAction =
+          explicitAction ??
+          (targetFolder || inferred.wantsMove
+            ? 'move_email'
+            : inferred.wantsOpen && !inferred.wantsRead
+              ? 'open_email'
+              : 'read_email');
+
+        const appName =
+          pickStr(resolvedParams.appName, resolvedParams.mailbox) ?? 'Outlook Desktop';
+        const outlookParams: Record<string, unknown> = {
+          ...resolvedParams,
+          appName,
+          automationStrategy: 'outlook_com',
+          outlookAction,
+          ...(senderQuery ? { senderQuery } : {}),
+          ...(subjectQuery ? { subjectQuery } : {}),
+          sourceFolder,
+          ...(targetFolder
+            ? {
+                targetFolder,
+                createFolderIfMissing:
+                  typeof resolvedParams.createFolderIfMissing === 'boolean'
+                    ? resolvedParams.createFolderIfMissing
+                    : true,
+              }
+            : {}),
+          ...(typeof resolvedParams.openAfterMove === 'boolean'
+            ? { openAfterMove: resolvedParams.openAfterMove }
+            : {}),
+          ...(typeof resolvedParams.moveAll === 'boolean'
+            ? { moveAll: resolvedParams.moveAll }
+            : inferred.moveAll
+              ? { moveAll: true }
+              : {}),
+        };
+
+        const script = buildDesktopAutomationScript(step, outlookParams, null, mode);
+        const workerJob = await db.createWorkerJob({
+          agentId: agent.id,
+          runId,
+          stepId: step.id,
+          platform: agent.targetPlatform,
+          targetApp: appName,
+          actionScript: script,
+        });
+
+        const detailStr = `Outlook COM (${outlookAction}${
+          senderQuery ? `, sender="${senderQuery}"` : ''
+        }${targetFolder ? ` → folder="${targetFolder}"` : ''})`;
+
+        return {
+          outputSummary: `Dispatched to Desktop Worker (job ${workerJob.id}) for ${appName} — ${detailStr} — awaiting Outlook Desktop execution result.`,
+          artifacts: [
+            {
+              label: `Outlook Desktop Worker Job (${workerJob.id})`,
+              type: 'json',
+              content: JSON.stringify({ mode, workerJob, params: outlookParams }, null, 2),
+            },
+            {
+              label: `Outlook COM RPA Payload — ${appName}`,
+              type: 'script',
+              content: script,
+            },
+          ],
+          contextPatch: {
+            worker_job_id: workerJob.id,
+          },
+          awaitingWorkerJob: workerJob,
+        };
+      }
+
       const inboxMails = await db.listSandboxMails('inbox');
       const requestedRef = extractWireRefCandidate(resolvedParams, ctx);
       const matchedMail =
@@ -898,9 +1104,12 @@ async function executeStepCapability(
     }
 
     case 'desktop.action': {
-      const wireRef = extractWireRefCandidate(resolvedParams, ctx);
-      const wire = wireRef ? await db.getWire(wireRef) : null;
-      const appName = String(resolvedParams.appName ?? 'CoreBank Desktop');
+      const isOutlookCom = isOutlookComParams(resolvedParams);
+      const wireRef = isOutlookCom ? undefined : extractWireRefCandidate(resolvedParams, ctx);
+      const wire = wireRef && /^WR-\d+$/i.test(wireRef) ? await db.getWire(wireRef) : null;
+      const appName = String(
+        resolvedParams.appName ?? (isOutlookCom ? 'Outlook Desktop' : 'CoreBank Desktop')
+      );
 
       if (wire) {
         if (mode === 'live') {
@@ -980,8 +1189,8 @@ async function executeStepCapability(
         };
       }
 
-      // Non-CoreBank thick-client desktop app -> enqueue a real DesktopWorkerJob
-      // and pause this run waiting for the worker's /result callback!
+      // Non-CoreBank thick-client desktop app (including Classic Outlook Desktop COM) ->
+      // enqueue a real DesktopWorkerJob and pause this run waiting for the worker's /result callback!
       const script = buildDesktopAutomationScript(step, resolvedParams, null, mode);
       const workerJob = await db.createWorkerJob({
         agentId: agent.id,
@@ -992,18 +1201,26 @@ async function executeStepCapability(
         actionScript: script,
       });
 
+      const targetSummary = isOutlookCom
+        ? `Outlook COM: ${String(resolvedParams.outlookAction ?? 'read_email')}${
+            resolvedParams.senderQuery ? `, sender="${String(resolvedParams.senderQuery)}"` : ''
+          }${resolvedParams.targetFolder ? ` → folder="${String(resolvedParams.targetFolder)}"` : ''}`
+        : String(resolvedParams.targetElement ?? step.title);
+
       return {
-        outputSummary: `Dispatched to Desktop/VDI Worker (job ${workerJob.id}) for ${appName} (${String(
-          resolvedParams.targetElement ?? step.title
-        )}) — awaiting worker execution result.`,
+        outputSummary: `Dispatched to Desktop/VDI Worker (job ${workerJob.id}) for ${appName} (${targetSummary}) — awaiting worker execution result.`,
         artifacts: [
           {
-            label: `Desktop Worker Job (${workerJob.id})`,
+            label: isOutlookCom
+              ? `Outlook Desktop Worker Job (${workerJob.id})`
+              : `Desktop Worker Job (${workerJob.id})`,
             type: 'json',
             content: JSON.stringify({ mode, workerJob, params: resolvedParams }, null, 2),
           },
           {
-            label: `Desktop RPA Payload — ${appName}`,
+            label: isOutlookCom
+              ? `Outlook COM RPA Payload — ${appName}`
+              : `Desktop RPA Payload — ${appName}`,
             type: 'script',
             content: script,
           },
@@ -2208,7 +2425,7 @@ async function advanceRunExecution(params: AdvanceRunParams): Promise<AgentRun> 
     stepLog.inputSnapshot = resolvedParams;
 
     // 1. Resolve live Enterprise Connector & verify it is enabled
-    const connector = resolveStepConnector(bpStep, resolvedParams, connectors);
+    const connector = resolveStepConnector(bpStep, resolvedParams, connectors, agent, ctx);
     if (connector) {
       stepLog.connectorName = connector.name;
     }
@@ -2584,11 +2801,17 @@ async function advanceRunExecution(params: AdvanceRunParams): Promise<AgentRun> 
   run.finishedAt = new Date().toISOString();
   const approvedCount = run.steps.filter((s) => s.approvalDecision?.approved).length;
   const skippedCount = run.steps.filter((s) => s.status === 'skipped').length;
+  const lastOutlookSummary = [...run.steps]
+    .reverse()
+    .find((s) => s.status === 'completed' && s.outputSummary?.startsWith('Outlook Desktop COM'))
+    ?.outputSummary;
   run.summary = `Completed all ${run.steps.length} steps in ${
     run.mode === 'live' ? 'LIVE' : 'DRY-RUN'
   } mode${
     approvedCount > 0 ? ` with ${approvedCount} dual-control approval sign-off(s)` : ''
-  }${skippedCount > 0 ? ` (${skippedCount} skipped)` : ''}.`;
+  }${skippedCount > 0 ? ` (${skippedCount} skipped)` : ''}.${
+    lastOutlookSummary ? ` ${lastOutlookSummary}` : ''
+  }`;
 
   await appendAudit(db, {
     actorId: actor.id,
@@ -2644,10 +2867,11 @@ export async function startAgentRun(
   const timeoutMs = Math.max(500, options.timeoutMs ?? DEFAULT_RUN_TIMEOUT_MS);
   const deadlineAt = new Date(startedMs + timeoutMs).toISOString();
   const connectors = await db.listConnectors();
+  const initialCtx: ExecutionContext = { inputs: payload.inputs ?? {}, stepOutputs: {} };
 
   const initialSteps: RunStepLog[] = blueprintSnapshot.map((bp, idx) => {
     const safeParams = bp.actionParams && typeof bp.actionParams === 'object' ? bp.actionParams : {};
-    const conn = resolveStepConnector(bp, safeParams, connectors);
+    const conn = resolveStepConnector(bp, safeParams, connectors, agent, initialCtx);
     return {
       stepId: bp.id || createId('bps'),
       order: typeof bp.order === 'number' ? bp.order : idx + 1,
@@ -2955,18 +3179,79 @@ export async function resumeRunFromWorkerJob(
 
   if (job.status === 'completed') {
     const simulated = isSimulatedWorkerOutput(job.output);
+    let outlookSummary: string | undefined;
+    if (!simulated && job.output) {
+      try {
+        const parsedOut = JSON.parse(job.output) as Record<string, unknown>;
+        if (parsedOut.method === 'outlook_com') {
+          const action = typeof parsedOut.action === 'string' ? parsedOut.action : '';
+          const movedCount =
+            typeof parsedOut.movedCount === 'number' ? parsedOut.movedCount : undefined;
+          const matchedSubject =
+            typeof parsedOut.matchedSubject === 'string' && parsedOut.matchedSubject.trim()
+              ? parsedOut.matchedSubject.trim()
+              : undefined;
+          const matchedSender =
+            typeof parsedOut.matchedSender === 'string' && parsedOut.matchedSender.trim()
+              ? parsedOut.matchedSender.trim()
+              : undefined;
+          const targetFolder =
+            typeof parsedOut.targetFolder === 'string' && parsedOut.targetFolder.trim()
+              ? parsedOut.targetFolder.trim()
+              : undefined;
+          const bodyPreview =
+            typeof parsedOut.bodyPreview === 'string' && parsedOut.bodyPreview.trim()
+              ? parsedOut.bodyPreview.trim()
+              : undefined;
+
+          if (matchedSubject) nextContext.outlook_matched_subject = matchedSubject;
+          if (matchedSender) nextContext.outlook_matched_sender = matchedSender;
+          if (targetFolder) nextContext.outlook_target_folder = targetFolder;
+          if (movedCount !== undefined) nextContext.outlook_moved_count = movedCount;
+          if (bodyPreview) nextContext.outlook_body_preview = bodyPreview;
+
+          const workerLabel = job.workerId ?? 'worker';
+          if (action === 'move_email' || movedCount !== undefined) {
+            const count = movedCount ?? 1;
+            outlookSummary = `Outlook Desktop COM (${workerLabel}): Moved ${count} email${
+              count === 1 ? '' : 's'
+            }${matchedSubject ? ` ("${matchedSubject}")` : ''}${
+              matchedSender ? ` from ${matchedSender}` : ''
+            } to folder "${targetFolder ?? 'target'}".`;
+          } else if (action === 'open_email') {
+            outlookSummary = `Outlook Desktop COM (${workerLabel}): Opened email${
+              matchedSubject ? ` "${matchedSubject}"` : ''
+            }${matchedSender ? ` from ${matchedSender}` : ''}.`;
+          } else if (action === 'read_email') {
+            outlookSummary = `Outlook Desktop COM (${workerLabel}): Read email${
+              matchedSubject ? ` "${matchedSubject}"` : ''
+            }${matchedSender ? ` from ${matchedSender}` : ''}.`;
+          } else {
+            outlookSummary = `Outlook Desktop COM (${workerLabel}): Completed ${
+              action || 'action'
+            } on ${job.targetApp}.`;
+          }
+        }
+      } catch {
+        // Plain-text worker output; keep default summary
+      }
+    }
+
     stepLog.status = 'completed';
     stepLog.finishedAt = finishedAt;
     stepLog.durationMs = durationMs;
     stepLog.outputSummary = simulated
       ? `[SIMULATED] Desktop/VDI Worker (${job.workerId ?? 'worker'}) acknowledged job ${job.id} (${job.targetApp}) in simulated mode.`
-      : `Desktop/VDI Worker (${job.workerId ?? 'worker'}) completed job ${job.id} (${job.targetApp}).`;
+      : outlookSummary ??
+        `Desktop/VDI Worker (${job.workerId ?? 'worker'}) completed job ${job.id} (${job.targetApp}).`;
     stepLog.artifacts = [
       ...(stepLog.artifacts ?? []),
       {
         label: simulated
           ? `Simulated Desktop Worker Result (${job.id})`
-          : `Desktop Worker Execution Result (${job.id})`,
+          : outlookSummary
+            ? `Outlook Desktop COM Result (${job.id})`
+            : `Desktop Worker Execution Result (${job.id})`,
         type: 'json',
         content: JSON.stringify(
           {

@@ -33,6 +33,7 @@ import {
   Plug,
   Plus,
   RefreshCw,
+  Rocket,
   Save,
   Settings,
   Smartphone,
@@ -50,6 +51,7 @@ export interface UnderstandingViewProps {
   privacyMode?: ProviderSettings['privacyMode'];
   onSessionUpdated: (session: RecordingSession) => void;
   onProceedToInterview: () => void;
+  onBuildAgentDirect?: () => Promise<void> | void;
   onBackToCapture: () => void;
   onOpenConnectors?: () => void;
   onOpenSettings?: () => void;
@@ -111,6 +113,8 @@ function formatAutomationStrategy(
   >['detectedApps'][number]['automationStrategy']
 ): string {
   switch (strategy) {
+    case 'outlook_com':
+      return 'Outlook COM';
     case 'windows_uia':
       return 'Windows UIA';
     case 'excel_com_graph':
@@ -134,6 +138,7 @@ export function UnderstandingView({
   privacyMode,
   onSessionUpdated,
   onProceedToInterview,
+  onBuildAgentDirect,
   onBackToCapture,
   onOpenConnectors,
   onOpenSettings,
@@ -203,6 +208,7 @@ export function UnderstandingView({
 
   const [isSaving, setIsSaving] = useState(false);
   const [isReanalyzing, setIsReanalyzing] = useState(false);
+  const [isBuildingDirect, setIsBuildingDirect] = useState(false);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
@@ -393,6 +399,24 @@ export function UnderstandingView({
     onProceedToInterview();
   };
 
+  const handleBuildDirectClick = async () => {
+    if (isBuildingDirect || isSaving) return;
+    if (isDirty) {
+      const saved = await handleSaveSteps();
+      if (!saved) return;
+    }
+    if (!onBuildAgentDirect) {
+      onProceedToInterview();
+      return;
+    }
+    setIsBuildingDirect(true);
+    try {
+      await onBuildAgentDirect();
+    } finally {
+      setIsBuildingDirect(false);
+    }
+  };
+
   // Fallback if user navigated here before analysis ran
   if (!analysis) {
     return (
@@ -441,471 +465,501 @@ export function UnderstandingView({
   }
 
   const unresolvedAmbiguities = analysis.ambiguities.filter((a) => !a.resolved);
+  const hasRecordedMedia = Boolean(
+    videoAsset || keyframes.length > 0 || voiceAsset
+  );
 
   return (
-    <div className="understanding-view">
-      {/* Left Column: Synced Media & Transcript Review */}
-      <div className="understanding-media-col">
-        <section className="media-stage-box" aria-label="Recorded visual review">
-          <div className="media-stage-header">
-            <span
-              className="mono"
-              style={{ fontSize: '0.72rem', color: 'var(--ink-on-dark-muted)' }}
-            >
-              SYNCED REVIEW · {formatShortTs(currentTimeMs)} /{' '}
-              {formatShortTs(maxTimelineMs)}
+    <div className="understanding-stage">
+      {/* Top Hero Card: Goal Summary + 1-Click Build & Open Runner CTA */}
+      <section className="panel understanding-top-banner">
+        <div className="panel-header">
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+            <span className="tag tag-ready">Workflow Blueprint</span>
+            <span className="tag tag-slate">{analysis.detectedPlatform}</span>
+            <span className="tag mono">
+              <Clock size={11} />~{analysis.estimatedTimeSavedMinutes} min saved / run
             </span>
+            <span className="tag mono">
+              <Cpu size={11} />
+              {analysis.providerUsed}
+            </span>
+          </div>
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+            <button
+              id="btn-back-to-capture"
+              type="button"
+              className="btn btn-sm btn-ghost"
+              onClick={onBackToCapture}
+            >
+              <ArrowLeft size={13} />
+              Step 1
+            </button>
+            <button
+              id="btn-reanalyze-session"
+              type="button"
+              className="btn btn-sm"
+              disabled={isReanalyzing || isBuildingDirect}
+              onClick={() => void handleReanalyze()}
+            >
+              <RefreshCw
+                size={13}
+                className={isReanalyzing ? 'spinner' : ''}
+              />
+              {isReanalyzing ? 'Re-analyzing...' : 'Re-analyze'}
+            </button>
+          </div>
+        </div>
 
-            {videoAsset && keyframes.length > 0 && (
-              <div className="media-stage-tabs">
-                <button
-                  type="button"
-                  className={`media-stage-tab ${
-                    mediaViewMode === 'video' ? 'is-active' : ''
-                  }`}
-                  onClick={() => setPreferredMediaViewMode('video')}
-                >
-                  Video
-                </button>
-                <button
-                  type="button"
-                  className={`media-stage-tab ${
-                    mediaViewMode === 'keyframes' ? 'is-active' : ''
-                  }`}
-                  onClick={() => setPreferredMediaViewMode('keyframes')}
-                >
-                  Keyframes ({keyframes.length})
-                </button>
-              </div>
-            )}
+        <div className="panel-body understanding-hero-body">
+          <div className="understanding-hero-copy">
+            <h1 className="blueprint-goal-title">{analysis.goalStatement}</h1>
+            <p className="blueprint-summary-copy">{analysis.summary}</p>
           </div>
 
-          <div className="media-visual-frame">
-            {mediaViewMode === 'video' && videoAsset ? (
-              <video
-                ref={videoRef}
-                src={videoAsset.url}
-                controls
-                onTimeUpdate={(e) => {
-                  const ms = Math.round(e.currentTarget.currentTime * 1000);
-                  setCurrentTimeMs(ms);
-                }}
-              />
-            ) : activeKeyframe ? (
-              <img
-                src={activeKeyframe.url}
-                alt={activeKeyframe.label || 'Captured keyframe'}
-              />
-            ) : (
-              <div
-                style={{
-                  padding: 24,
-                  textAlign: 'center',
-                  color: 'var(--ink-on-dark-muted)',
-                  fontSize: '0.82rem',
-                }}
+          <div className="understanding-hero-actions">
+            {onBuildAgentDirect && (
+              <button
+                id="btn-build-agent-direct"
+                type="button"
+                className="btn btn-ready btn-lg"
+                disabled={isSaving || isBuildingDirect}
+                onClick={() => void handleBuildDirectClick()}
               >
-                No visual frames uploaded for this session. Showing voice
-                narration analysis.
-              </div>
+                {isBuildingDirect ? (
+                  <>
+                    <span className="spinner" aria-hidden="true" />
+                    <span>Building Automation…</span>
+                  </>
+                ) : (
+                  <>
+                    <Rocket size={16} />
+                    <span>Build &amp; Open Runner</span>
+                    <ArrowRight size={16} />
+                  </>
+                )}
+              </button>
+            )}
+            <button
+              id="btn-refine-with-questions"
+              type="button"
+              className={onBuildAgentDirect ? 'btn' : 'btn btn-primary btn-lg'}
+              disabled={isSaving || isBuildingDirect}
+              onClick={() => void handleProceedClick()}
+            >
+              <Sparkles size={14} />
+              <span>Refine with AI Questions</span>
+            </button>
+          </div>
+        </div>
+      </section>
+
+      {/* Prominent Full-Width Visual Workflow Map right at the top of Step 2 */}
+      <section
+        id="visual-workflow-map-section"
+        className="panel wf-map-featured"
+        aria-label="Visual workflow map"
+      >
+        <div className="panel-header">
+          <div>
+            <div className="panel-title">Visual Workflow Map</div>
+            <div className="panel-subtitle">
+              End-to-end steps extracted for your automation — click any node to
+              inspect or switch a step to a direct REST / Graph / MCP API
+            </div>
+          </div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+            <span className="tag mono">{editableSteps.length} steps</span>
+            {onOpenConnectors && (
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={onOpenConnectors}
+              >
+                <Plug size={12} />
+                API Connectors ({connectors.length})
+              </button>
             )}
           </div>
-
-          {mediaViewMode === 'keyframes' && activeKeyframe && (
-            <div className="media-frame-caption">
-              <div style={{ minWidth: 0 }}>
-                <div
-                  style={{
-                    fontWeight: 600,
-                    overflow: 'hidden',
-                    textOverflow: 'ellipsis',
-                    whiteSpace: 'nowrap',
-                  }}
-                >
-                  {activeKeyframe.label || `Keyframe ${activeKeyframeIndex + 1}`}
+        </div>
+        <div className="panel-body">
+          {editableSteps.length === 0 ? (
+            <div style={{ fontSize: '0.82rem', color: 'var(--ink-muted)' }}>
+              No workflow steps yet. Add a step below or re-analyze to render the flow.
+            </div>
+          ) : (
+            <div className="wf-flow-track">
+              <div className="wf-flow-item">
+                <div className="wf-flow-endpoint-pill">
+                  <span>START</span>
+                  <span style={{ fontSize: '0.62rem', color: 'var(--ink-muted)' }}>
+                    Trigger
+                  </span>
                 </div>
-                <div
-                  className="mono"
-                  style={{ fontSize: '0.67rem', color: 'var(--ink-on-dark-muted)' }}
-                >
-                  Frame {activeKeyframeIndex + 1} of {keyframes.length} ·{' '}
-                  {formatShortTs(activeKeyframe.timestampMs ?? 0)}
-                </div>
+                <span className="wf-flow-arrow" aria-hidden="true">
+                  <ArrowRight size={15} />
+                </span>
               </div>
-              <div style={{ display: 'flex', gap: 6 }}>
-                <button
-                  type="button"
-                  className="deck-ctrl-btn"
-                  disabled={activeKeyframeIndex <= 0}
-                  onClick={() => {
-                    const prev = keyframes[activeKeyframeIndex - 1];
-                    if (prev) seekToMs(prev.timestampMs ?? 0);
-                  }}
-                  aria-label="Previous keyframe"
-                >
-                  <ChevronLeft size={14} />
-                </button>
-                <button
-                  type="button"
-                  className="deck-ctrl-btn"
-                  disabled={activeKeyframeIndex >= keyframes.length - 1}
-                  onClick={() => {
-                    const next = keyframes[activeKeyframeIndex + 1];
-                    if (next) seekToMs(next.timestampMs ?? 0);
-                  }}
-                  aria-label="Next keyframe"
-                >
-                  <ChevronRight size={14} />
-                </button>
+
+              {editableSteps.map((step, idx) => {
+                const isActive = activeStepId === step.id;
+                const isApi = step.actionType === 'api_call';
+                const hasMeaningfulVoice =
+                  Boolean(step.voiceIntent) &&
+                  step.voiceIntent !== 'Explained by operator.';
+                return (
+                  <div key={`flow-${step.id}`} className="wf-flow-item">
+                    <button
+                      type="button"
+                      className={`wf-flow-node ${isActive ? 'is-active' : ''} ${
+                        isApi ? 'is-api' : ''
+                      }`}
+                      onClick={() => seekToMs(step.timestampMs)}
+                    >
+                      <div className="wf-flow-node-top">
+                        <span className="step-index-badge">
+                          {String(idx + 1).padStart(2, '0')}
+                        </span>
+                        <span
+                          className={`tag ${isApi ? 'tag-ready' : 'tag-slate'}`}
+                          style={{ fontSize: '0.63rem' }}
+                        >
+                          {isApi ? 'API / HTTP' : formatCategoryLabel(step.actionType)}
+                        </span>
+                      </div>
+                      <div className="wf-flow-node-title">{step.title}</div>
+                      <div className="wf-flow-node-voice">
+                        {hasMeaningfulVoice
+                          ? step.voiceIntent
+                          : step.visualObservation}
+                      </div>
+                      <div className="wf-flow-node-foot">
+                        <span
+                          className="mono"
+                          style={{
+                            fontSize: '0.64rem',
+                            color: 'var(--ink-secondary)',
+                            overflow: 'hidden',
+                            textOverflow: 'ellipsis',
+                            whiteSpace: 'nowrap',
+                          }}
+                        >
+                          {step.appName}
+                        </span>
+                        <span
+                          className="mono"
+                          style={{ fontSize: '0.63rem', color: 'var(--ink-muted)' }}
+                        >
+                          {formatShortTs(step.timestampMs)}
+                        </span>
+                      </div>
+                    </button>
+                    <span className="wf-flow-arrow" aria-hidden="true">
+                      <ArrowRight size={15} />
+                    </span>
+                  </div>
+                );
+              })}
+
+              <div className="wf-flow-item">
+                <div className="wf-flow-endpoint-pill is-end">
+                  <span>RUN LIVE</span>
+                  <span style={{ fontSize: '0.62rem', opacity: 0.85 }}>
+                    Step 3
+                  </span>
+                </div>
               </div>
             </div>
           )}
+        </div>
+      </section>
 
-          {/* Scrubber + Mini Thumbnail Strip */}
-          <div className="media-scrubber-bar">
-            <div className="media-scrubber-row">
-              <span
-                className="mono"
-                style={{ fontSize: '0.68rem', color: 'var(--ink-on-dark-muted)' }}
-              >
-                {formatShortTs(currentTimeMs)}
-              </span>
-              <input
-                id="understanding-timeline-scrubber"
-                type="range"
-                min={0}
-                max={maxTimelineMs}
-                step={250}
-                value={currentTimeMs}
-                onChange={(e) => seekToMs(Number(e.target.value))}
-                className="media-range"
-                aria-label="Workflow timeline playhead"
-              />
-              <span
-                className="mono"
-                style={{ fontSize: '0.68rem', color: 'var(--ink-on-dark-muted)' }}
-              >
-                {formatShortTs(maxTimelineMs)}
-              </span>
-            </div>
+      <div
+        className={`understanding-view ${
+          hasRecordedMedia ? '' : 'is-single-col'
+        }`}
+      >
+        {/* Left Column: Synced Media & Transcript Review (shown when recording media exists) */}
+        {hasRecordedMedia && (
+          <div className="understanding-media-col">
+            <section className="media-stage-box" aria-label="Recorded visual review">
+              <div className="media-stage-header">
+                <span
+                  className="mono"
+                  style={{ fontSize: '0.72rem', color: 'var(--ink-on-dark-muted)' }}
+                >
+                  SYNCED REVIEW · {formatShortTs(currentTimeMs)} /{' '}
+                  {formatShortTs(maxTimelineMs)}
+                </span>
 
-            {keyframes.length > 0 && (
-              <div className="media-mini-strip">
-                {keyframes.map((kf, idx) => (
-                  <button
-                    key={kf.id}
-                    type="button"
-                    className={`media-mini-thumb ${
-                      idx === activeKeyframeIndex ? 'is-active' : ''
-                    }`}
-                    onClick={() => {
-                      setPreferredMediaViewMode('keyframes');
-                      seekToMs(kf.timestampMs ?? 0);
+                {videoAsset && keyframes.length > 0 && (
+                  <div className="media-stage-tabs">
+                    <button
+                      type="button"
+                      className={`media-stage-tab ${
+                        mediaViewMode === 'video' ? 'is-active' : ''
+                      }`}
+                      onClick={() => setPreferredMediaViewMode('video')}
+                    >
+                      Video
+                    </button>
+                    <button
+                      type="button"
+                      className={`media-stage-tab ${
+                        mediaViewMode === 'keyframes' ? 'is-active' : ''
+                      }`}
+                      onClick={() => setPreferredMediaViewMode('keyframes')}
+                    >
+                      Keyframes ({keyframes.length})
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              <div className="media-visual-frame">
+                {mediaViewMode === 'video' && videoAsset ? (
+                  <video
+                    ref={videoRef}
+                    src={videoAsset.url}
+                    controls
+                    onTimeUpdate={(e) => {
+                      const ms = Math.round(e.currentTarget.currentTime * 1000);
+                      setCurrentTimeMs(ms);
                     }}
-                    title={`${formatShortTs(kf.timestampMs ?? 0)} — ${
-                      kf.label || 'Frame'
-                    }`}
+                  />
+                ) : activeKeyframe ? (
+                  <img
+                    src={activeKeyframe.url}
+                    alt={activeKeyframe.label || 'Captured keyframe'}
+                  />
+                ) : (
+                  <div
+                    style={{
+                      padding: 24,
+                      textAlign: 'center',
+                      color: 'var(--ink-on-dark-muted)',
+                      fontSize: '0.82rem',
+                    }}
                   >
-                    <img src={kf.url} alt={kf.label || `Frame ${idx + 1}`} />
-                  </button>
-                ))}
+                    No visual frames uploaded for this session. Showing voice
+                    narration analysis.
+                  </div>
+                )}
+              </div>
+
+              {mediaViewMode === 'keyframes' && activeKeyframe && (
+                <div className="media-frame-caption">
+                  <div style={{ minWidth: 0 }}>
+                    <div
+                      style={{
+                        fontWeight: 600,
+                        overflow: 'hidden',
+                        textOverflow: 'ellipsis',
+                        whiteSpace: 'nowrap',
+                      }}
+                    >
+                      {activeKeyframe.label || `Keyframe ${activeKeyframeIndex + 1}`}
+                    </div>
+                    <div
+                      className="mono"
+                      style={{ fontSize: '0.67rem', color: 'var(--ink-on-dark-muted)' }}
+                    >
+                      Frame {activeKeyframeIndex + 1} of {keyframes.length} ·{' '}
+                      {formatShortTs(activeKeyframe.timestampMs ?? 0)}
+                    </div>
+                  </div>
+                  <div style={{ display: 'flex', gap: 6 }}>
+                    <button
+                      type="button"
+                      className="deck-ctrl-btn"
+                      disabled={activeKeyframeIndex <= 0}
+                      onClick={() => {
+                        const prev = keyframes[activeKeyframeIndex - 1];
+                        if (prev) seekToMs(prev.timestampMs ?? 0);
+                      }}
+                      aria-label="Previous keyframe"
+                    >
+                      <ChevronLeft size={14} />
+                    </button>
+                    <button
+                      type="button"
+                      className="deck-ctrl-btn"
+                      disabled={activeKeyframeIndex >= keyframes.length - 1}
+                      onClick={() => {
+                        const next = keyframes[activeKeyframeIndex + 1];
+                        if (next) seekToMs(next.timestampMs ?? 0);
+                      }}
+                      aria-label="Next keyframe"
+                    >
+                      <ChevronRight size={14} />
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {/* Scrubber + Mini Thumbnail Strip */}
+              <div className="media-scrubber-bar">
+                <div className="media-scrubber-row">
+                  <span
+                    className="mono"
+                    style={{ fontSize: '0.68rem', color: 'var(--ink-on-dark-muted)' }}
+                  >
+                    {formatShortTs(currentTimeMs)}
+                  </span>
+                  <input
+                    id="understanding-timeline-scrubber"
+                    type="range"
+                    min={0}
+                    max={maxTimelineMs}
+                    step={250}
+                    value={currentTimeMs}
+                    onChange={(e) => seekToMs(Number(e.target.value))}
+                    className="media-range"
+                    aria-label="Workflow timeline playhead"
+                  />
+                  <span
+                    className="mono"
+                    style={{ fontSize: '0.68rem', color: 'var(--ink-on-dark-muted)' }}
+                  >
+                    {formatShortTs(maxTimelineMs)}
+                  </span>
+                </div>
+
+                {keyframes.length > 0 && (
+                  <div className="media-mini-strip">
+                    {keyframes.map((kf, idx) => (
+                      <button
+                        key={kf.id}
+                        type="button"
+                        className={`media-mini-thumb ${
+                          idx === activeKeyframeIndex ? 'is-active' : ''
+                        }`}
+                        onClick={() => {
+                          setPreferredMediaViewMode('keyframes');
+                          seekToMs(kf.timestampMs ?? 0);
+                        }}
+                        title={`${formatShortTs(kf.timestampMs ?? 0)} — ${
+                          kf.label || 'Frame'
+                        }`}
+                      >
+                        <img src={kf.url} alt={kf.label || `Frame ${idx + 1}`} />
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </section>
+
+            {/* Dedicated Voice Audio Track Player (when recorded/uploaded) */}
+            {voiceAsset && (
+              <div
+                className="voice-player-bar"
+                title="Isolated microphone track used for OpenAI Whisper / Gemini transcription"
+              >
+                <Volume2 size={16} color="var(--ink-secondary)" />
+                <span
+                  className="mono"
+                  style={{ fontSize: '0.68rem', color: 'var(--ink-muted)', flexShrink: 0 }}
+                >
+                  Voice Track
+                </span>
+                <audio
+                  ref={audioRef}
+                  src={voiceAsset.url}
+                  controls
+                  onTimeUpdate={(e) => {
+                    const ms = Math.round(e.currentTarget.currentTime * 1000);
+                    setCurrentTimeMs(ms);
+                  }}
+                />
               </div>
             )}
-          </div>
-        </section>
 
-        {/* Dedicated Voice Audio Track Player (when recorded/uploaded) */}
-        {voiceAsset && (
-          <div className="voice-player-bar" title="Isolated microphone track used for OpenAI Whisper / Gemini transcription">
-            <Volume2 size={16} color="var(--ink-secondary)" />
-            <span className="mono" style={{ fontSize: '0.68rem', color: 'var(--ink-muted)', flexShrink: 0 }}>
-              Voice Track
-            </span>
-            <audio
-              ref={audioRef}
-              src={voiceAsset.url}
-              controls
-              onTimeUpdate={(e) => {
-                const ms = Math.round(e.currentTarget.currentTime * 1000);
-                setCurrentTimeMs(ms);
-              }}
-            />
+            {/* Synchronized Clickable Voice Transcript */}
+            <section className="panel" aria-label="Synchronized voice transcript">
+              <div className="panel-header">
+                <div>
+                  <div className="panel-title">Spoken Explanation Timeline</div>
+                  <div className="panel-subtitle">
+                    Click any quote to jump video, keyframe, and observed step
+                  </div>
+                </div>
+                <span className="tag mono">{session.transcript.length}</span>
+              </div>
+
+              {session.transcript.length === 0 ? (
+                <>
+                  {(voiceAsset || videoAsset) &&
+                    privacyMode &&
+                    privacyMode !== 'standard_cloud' && (
+                      <div className="voice-privacy-hint" role="status">
+                        <div>
+                          <strong>
+                            Voice audio was captured, but cloud transcription is paused.
+                          </strong>{' '}
+                          Privacy Mode is currently{' '}
+                          <code className="mono">{privacyMode}</code>, which blocks
+                          raw audio from being sent to OpenAI Whisper / Gemini.
+                          Switch to <strong>Standard Cloud</strong> in Settings and
+                          click <strong>Re-analyze</strong> to transcribe Arabic or
+                          English speech.
+                        </div>
+                        {onOpenSettings && (
+                          <div>
+                            <button
+                              type="button"
+                              className="btn btn-sm"
+                              onClick={onOpenSettings}
+                            >
+                              <Settings size={12} />
+                              Open AI &amp; Privacy Settings
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  <div
+                    style={{
+                      padding: '18px 20px',
+                      fontSize: '0.8rem',
+                      color: 'var(--ink-muted)',
+                    }}
+                  >
+                    No spoken transcript segments recorded for this session.
+                  </div>
+                </>
+              ) : (
+                <div className="synced-transcript-list">
+                  {session.transcript.map((seg) => {
+                    const isActive =
+                      currentTimeMs >= seg.startMs - 500 &&
+                      currentTimeMs <= seg.endMs + 1500;
+                    return (
+                      <button
+                        key={seg.id}
+                        type="button"
+                        className={`synced-transcript-row ${
+                          isActive ? 'is-active' : ''
+                        }`}
+                        onClick={() => seekToMs(seg.startMs)}
+                      >
+                        <span className="narration-ts">
+                          {formatShortTs(seg.startMs)}
+                        </span>
+                        <span style={{ color: 'var(--ink-primary)' }}>
+                          {seg.text}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </section>
           </div>
         )}
 
-        {/* Synchronized Clickable Voice Transcript */}
-        <section className="panel" aria-label="Synchronized voice transcript">
-          <div className="panel-header">
-            <div>
-              <div className="panel-title">Spoken Explanation Timeline</div>
-              <div className="panel-subtitle">
-                Click any quote to jump video, keyframe, and observed step
-              </div>
-            </div>
-            <span className="tag mono">{session.transcript.length}</span>
-          </div>
-
-          {session.transcript.length === 0 ? (
-            <>
-              {(voiceAsset || videoAsset) &&
-                privacyMode &&
-                privacyMode !== 'standard_cloud' && (
-                  <div className="voice-privacy-hint" role="status">
-                    <div>
-                      <strong>Voice audio was captured, but cloud transcription is paused.</strong>{' '}
-                      Privacy Mode is currently <code className="mono">{privacyMode}</code>, which
-                      blocks raw audio from being sent to OpenAI Whisper / Gemini. Switch to{' '}
-                      <strong>Standard Cloud</strong> in Settings and click{' '}
-                      <strong>Re-analyze</strong> to transcribe Arabic or English speech.
-                    </div>
-                    {onOpenSettings && (
-                      <div>
-                        <button
-                          type="button"
-                          className="btn btn-sm"
-                          onClick={onOpenSettings}
-                        >
-                          <Settings size={12} />
-                          Open AI & Privacy Settings
-                        </button>
-                      </div>
-                    )}
-                  </div>
-                )}
-              <div
-                style={{
-                  padding: '18px 20px',
-                  fontSize: '0.8rem',
-                  color: 'var(--ink-muted)',
-                }}
-              >
-                No spoken transcript segments recorded for this session.
-              </div>
-            </>
-          ) : (
-            <div className="synced-transcript-list">
-              {session.transcript.map((seg) => {
-                const isActive =
-                  currentTimeMs >= seg.startMs - 500 &&
-                  currentTimeMs <= seg.endMs + 1500;
-                return (
-                  <button
-                    key={seg.id}
-                    type="button"
-                    className={`synced-transcript-row ${
-                      isActive ? 'is-active' : ''
-                    }`}
-                    onClick={() => seekToMs(seg.startMs)}
-                  >
-                    <span className="narration-ts">
-                      {formatShortTs(seg.startMs)}
-                    </span>
-                    <span style={{ color: 'var(--ink-primary)' }}>
-                      {seg.text}
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
-          )}
-        </section>
-      </div>
-
-      {/* Right Column: Structured Workflow Blueprint */}
-      <div className="understanding-blueprint-col">
-        {/* Goal Summary & Metrics Panel */}
-        <section className="panel">
-          <div className="panel-header">
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-              <span className="tag tag-ready">Multimodal Blueprint</span>
-              <span className="tag tag-slate">
-                {analysis.detectedPlatform}
-              </span>
-            </div>
-            <div style={{ display: 'flex', gap: 8 }}>
-              <button
-                id="btn-back-to-capture"
-                type="button"
-                className="btn btn-sm btn-ghost"
-                onClick={onBackToCapture}
-              >
-                <ArrowLeft size={13} />
-                Capture
-              </button>
-              <button
-                id="btn-reanalyze-session"
-                type="button"
-                className="btn btn-sm"
-                disabled={isReanalyzing}
-                onClick={() => void handleReanalyze()}
-              >
-                <RefreshCw
-                  size={13}
-                  className={isReanalyzing ? 'spinner' : ''}
-                />
-                {isReanalyzing ? 'Re-analyzing...' : 'Re-analyze'}
-              </button>
-            </div>
-          </div>
-
-          <div className="panel-body">
-            <h1 className="blueprint-goal-title">{analysis.goalStatement}</h1>
-            <p className="blueprint-summary-copy">{analysis.summary}</p>
-
-            <div className="blueprint-metrics-grid">
-              <div className="blueprint-stat-cell">
-                <span className="blueprint-stat-label">
-                  Automation Feasibility
-                </span>
-                <span className="blueprint-stat-value">
-                  <span
-                    className={`tag ${
-                      analysis.automationFeasibility === 'high'
-                        ? 'tag-ready'
-                        : analysis.automationFeasibility === 'medium'
-                        ? 'tag-amber'
-                        : 'tag-slate'
-                    }`}
-                  >
-                    {analysis.automationFeasibility.toUpperCase()}
-                  </span>
-                </span>
-              </div>
-
-              <div className="blueprint-stat-cell">
-                <span className="blueprint-stat-label">Est. Time Saved</span>
-                <span className="blueprint-stat-value">
-                  <Clock size={14} color="var(--accent-ready)" />~
-                  {analysis.estimatedTimeSavedMinutes} min / run
-                </span>
-              </div>
-
-              <div className="blueprint-stat-cell">
-                <span className="blueprint-stat-label">Engine Used</span>
-                <span className="blueprint-stat-value mono">
-                  <Cpu size={14} color="var(--ink-muted)" />
-                  {analysis.providerUsed}
-                </span>
-              </div>
-            </div>
-          </div>
-        </section>
-
-        {/* Visual Workflow Flow Map */}
-        <section className="panel" aria-label="Visual workflow map">
-          <div className="panel-header">
-            <div>
-              <div className="panel-title">Visual Workflow Map</div>
-              <div className="panel-subtitle">
-                End-to-end flow extracted from your screen and voice — click any
-                node to jump the recording or switch steps to a direct API
-              </div>
-            </div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-              <span className="tag mono">{editableSteps.length} nodes</span>
-              {onOpenConnectors && (
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  onClick={onOpenConnectors}
-                >
-                  <Plug size={12} />
-                  API Connectors ({connectors.length})
-                </button>
-              )}
-            </div>
-          </div>
-          <div className="panel-body">
-            {editableSteps.length === 0 ? (
-              <div style={{ fontSize: '0.82rem', color: 'var(--ink-muted)' }}>
-                No workflow steps yet. Add a step or re-analyze to render the flow.
-              </div>
-            ) : (
-              <div className="wf-flow-track">
-                <div className="wf-flow-item">
-                  <div className="wf-flow-endpoint-pill">
-                    <span>START</span>
-                    <span style={{ fontSize: '0.62rem', color: 'var(--ink-muted)' }}>
-                      Trigger
-                    </span>
-                  </div>
-                  <span className="wf-flow-arrow" aria-hidden="true">
-                    <ArrowRight size={15} />
-                  </span>
-                </div>
-
-                {editableSteps.map((step, idx) => {
-                  const isActive = activeStepId === step.id;
-                  const isApi = step.actionType === 'api_call';
-                  const hasMeaningfulVoice =
-                    Boolean(step.voiceIntent) &&
-                    step.voiceIntent !== 'Explained by operator.';
-                  return (
-                    <div key={`flow-${step.id}`} className="wf-flow-item">
-                      <button
-                        type="button"
-                        className={`wf-flow-node ${isActive ? 'is-active' : ''} ${
-                          isApi ? 'is-api' : ''
-                        }`}
-                        onClick={() => seekToMs(step.timestampMs)}
-                      >
-                        <div className="wf-flow-node-top">
-                          <span className="step-index-badge">
-                            {String(idx + 1).padStart(2, '0')}
-                          </span>
-                          <span
-                            className={`tag ${isApi ? 'tag-ready' : 'tag-slate'}`}
-                            style={{ fontSize: '0.63rem' }}
-                          >
-                            {isApi ? 'API / HTTP' : formatCategoryLabel(step.actionType)}
-                          </span>
-                        </div>
-                        <div className="wf-flow-node-title">{step.title}</div>
-                        <div className="wf-flow-node-voice">
-                          {hasMeaningfulVoice
-                            ? step.voiceIntent
-                            : step.visualObservation}
-                        </div>
-                        <div className="wf-flow-node-foot">
-                          <span
-                            className="mono"
-                            style={{
-                              fontSize: '0.64rem',
-                              color: 'var(--ink-secondary)',
-                              overflow: 'hidden',
-                              textOverflow: 'ellipsis',
-                              whiteSpace: 'nowrap',
-                            }}
-                          >
-                            {step.appName}
-                          </span>
-                          <span
-                            className="mono"
-                            style={{ fontSize: '0.63rem', color: 'var(--ink-muted)' }}
-                          >
-                            {formatShortTs(step.timestampMs)}
-                          </span>
-                        </div>
-                      </button>
-                      <span className="wf-flow-arrow" aria-hidden="true">
-                        <ArrowRight size={15} />
-                      </span>
-                    </div>
-                  );
-                })}
-
-                <div className="wf-flow-item">
-                  <div className="wf-flow-endpoint-pill is-end">
-                    <span>AGENT</span>
-                    <span style={{ fontSize: '0.62rem', opacity: 0.8 }}>
-                      Executable
-                    </span>
-                  </div>
-                </div>
-              </div>
-            )}
-          </div>
-        </section>
+        {/* Right Column (or full width when no recording media): Structured Workflow Blueprint Details */}
+        <div className="understanding-blueprint-col">
 
         {/* Detected Multi-Platform Apps Strip */}
         <section className="panel">
@@ -1434,27 +1488,53 @@ export function UnderstandingView({
           <div className="interview-cta-bar">
             <div>
               <div style={{ fontWeight: 650, fontSize: '0.88rem' }}>
-                Ready to lock in rules, triggers &amp; guardrails?
+                Ready to run this workflow?
               </div>
               <div style={{ fontSize: '0.76rem', color: 'var(--ink-muted)' }}>
-                Answer {Math.max(1, unresolvedAmbiguities.length)} quick
-                questions by voice or click so your AI agent handles edge cases
-                safely.
+                Build and open the live runner in 1 click, or optionally refine{' '}
+                {Math.max(1, unresolvedAmbiguities.length)} edge-case{' '}
+                {unresolvedAmbiguities.length === 1 ? 'question' : 'questions'} with AI.
               </div>
             </div>
 
-            <button
-              id="btn-proceed-to-interview"
-              type="button"
-              className="btn btn-primary btn-lg"
-              disabled={isSaving}
-              onClick={() => void handleProceedClick()}
-            >
-              <span>Start Clarifying Interview</span>
-              <ArrowRight size={16} />
-            </button>
+            <div className="understanding-cta-actions">
+              <button
+                id="btn-proceed-to-interview"
+                type="button"
+                className={onBuildAgentDirect ? 'btn' : 'btn btn-primary btn-lg'}
+                disabled={isSaving || isBuildingDirect}
+                onClick={() => void handleProceedClick()}
+              >
+                <Sparkles size={14} />
+                <span>Refine with AI Questions</span>
+              </button>
+
+              {onBuildAgentDirect && (
+                <button
+                  id="btn-build-agent-direct-bottom"
+                  type="button"
+                  className="btn btn-ready btn-lg"
+                  disabled={isSaving || isBuildingDirect}
+                  onClick={() => void handleBuildDirectClick()}
+                >
+                  {isBuildingDirect ? (
+                    <>
+                      <span className="spinner" aria-hidden="true" />
+                      <span>Building Automation…</span>
+                    </>
+                  ) : (
+                    <>
+                      <Rocket size={16} />
+                      <span>Build &amp; Open Runner</span>
+                      <ArrowRight size={16} />
+                    </>
+                  )}
+                </button>
+              )}
+            </div>
           </div>
         </section>
+      </div>
       </div>
     </div>
   );

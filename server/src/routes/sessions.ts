@@ -4,7 +4,7 @@ import crypto from 'node:crypto';
 import express, { Router } from 'express';
 import multer from 'multer';
 import { z } from 'zod';
-import type { HandoffPackage, MediaKind, ObservedStep } from '@cloner/shared';
+import type { AgentSpec, HandoffPackage, MediaKind, ObservedStep, PlatformType } from '@cloner/shared';
 import type { ClonerDatabase } from '../db/database.js';
 import {
   forbidAuditorRole,
@@ -13,7 +13,11 @@ import {
 } from '../services/actorContext.js';
 import { appendAudit } from '../services/auditService.js';
 import { transcribeAudioWithProvider } from '../services/aiProviders.js';
-import { analyzeRecordingSession } from '../services/workflowAnalyzer.js';
+import { synthesizeAgentFromSession } from '../services/agentSynthesizer.js';
+import {
+  analyzeRecordingSession,
+  extractOutlookIntent,
+} from '../services/workflowAnalyzer.js';
 import { createDemoSession, DEMO_PRESETS } from '../services/demoSeeder.js';
 import {
   SAFE_RESOURCE_ID_REGEX,
@@ -201,6 +205,41 @@ const createSessionSchema = z.object({
   description: z.string().max(4000).optional(),
   platform: z.enum(['desktop', 'mobile', 'web', 'cross-platform']).default('cross-platform'),
 });
+
+const quickDescribeSchema = z.object({
+  description: z
+    .string()
+    .trim()
+    .min(5, 'Task description must be at least 5 characters')
+    .max(4000, 'Task description must be at most 4000 characters'),
+  title: z.string().trim().max(200).optional(),
+  autoBuildAgent: z.boolean().optional().default(false),
+});
+
+function deriveQuickDescribeTitle(description: string): string {
+  const normalized = description.replace(/\s+/g, ' ').trim();
+  const firstClause = normalized.split(/[\r\n.!?؟]+/)[0]?.trim() || normalized;
+  if (firstClause.length <= 72) {
+    return firstClause;
+  }
+  const cut = firstClause.slice(0, 68);
+  const lastSpace = cut.lastIndexOf(' ');
+  return `${(lastSpace > 24 ? cut.slice(0, lastSpace) : cut).trim()}…`;
+}
+
+function inferQuickDescribePlatform(description: string): PlatformType {
+  const outlookIntent = extractOutlookIntent(description);
+  if (outlookIntent.isOutlookOrEmail && !/\b(?:gmail|webmail)\b|جيميل/iu.test(description)) {
+    return 'desktop';
+  }
+  if (/\b(?:ios|android|mobile\s+app|phone\s+app)\b|موبايل|تطبيق\s+الجوال/iu.test(description)) {
+    return 'mobile';
+  }
+  if (/\b(?:https?:\/\/|browser|chrome|edge|web\s*portal|gmail)\b|متصفح|موقع|جيميل/iu.test(description)) {
+    return 'web';
+  }
+  return 'desktop';
+}
 
 // Workflow `status` is strictly server-managed and excluded from client PATCH
 const updateSessionSchema = z
@@ -465,6 +504,110 @@ export function createSessionsRouter(db: ClonerDatabase): Router {
       });
 
       res.status(201).json(session);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // Instant text-described workflow creation (Arabic, English, or mixed) with optional 1-click Agent synthesis
+  router.post('/quick-describe', async (req, res, next) => {
+    try {
+      const actor = await resolveVerifiedActor(req, db);
+      await forbidAuditorRole(actor, db, 'quick-describe workflow sessions');
+
+      const parsed = quickDescribeSchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        res.status(400).json({
+          error: parsed.error.issues[0]?.message ?? 'Invalid quick-describe payload',
+        });
+        return;
+      }
+
+      const { description, autoBuildAgent } = parsed.data;
+      const title =
+        parsed.data.title && parsed.data.title.trim().length > 0
+          ? parsed.data.title.trim()
+          : deriveQuickDescribeTitle(description);
+      const initialPlatform = inferQuickDescribePlatform(description);
+
+      const created = await db.createSession({
+        title,
+        description,
+        platform: initialPlatform,
+        recordedBy: actor.name,
+      });
+
+      await db.addTranscriptSegments(created.id, [
+        {
+          startMs: 0,
+          endMs: 8_000,
+          text: description,
+          source: 'manual',
+        },
+      ]);
+
+      const hydratedSession = (await db.getSession(created.id)) ?? created;
+      const settings = await db.getInternalSettings();
+      const analysis = await analyzeRecordingSession(hydratedSession, settings, db.uploadsDir);
+      const savedAnalysis = await db.saveAnalysis(analysis);
+
+      let updatedSession = (await db.updateSession(created.id, {
+        stage: 'understand',
+        status: 'analyzed',
+        platform: savedAnalysis.detectedPlatform,
+      }))!;
+
+      let savedAgent: AgentSpec | undefined;
+      if (autoBuildAgent) {
+        const [questions, connectors] = await Promise.all([
+          db.listQuestions(created.id),
+          db.listConnectors(),
+        ]);
+        const synthesized = await synthesizeAgentFromSession(
+          updatedSession,
+          savedAnalysis,
+          questions,
+          settings,
+          {},
+          connectors,
+          actor
+        );
+        savedAgent = await db.saveAgent({
+          ...synthesized,
+          createdById: actor.id,
+        });
+        updatedSession = (await db.updateSession(created.id, {
+          agentId: savedAgent.id,
+          stage: 'agent',
+          status: 'agent_built',
+        }))!;
+      }
+
+      await appendAudit(db, {
+        actorId: actor.id,
+        actorName: actor.name,
+        actorRole: actor.role,
+        appSource: 'capture',
+        action: 'session.quick_described',
+        resourceType: 'session',
+        resourceId: updatedSession.id,
+        summary: savedAgent
+          ? `Quick-described workflow "${updatedSession.title}" (${savedAnalysis.steps.length} step(s)) and built agent "${savedAgent.name}" (${savedAgent.id}).`
+          : `Quick-described workflow "${updatedSession.title}" (${savedAnalysis.steps.length} step(s), platform=${savedAnalysis.detectedPlatform}).`,
+        outcome: 'success',
+        metadata: {
+          platform: savedAnalysis.detectedPlatform,
+          stepCount: savedAnalysis.steps.length,
+          autoBuildAgent: Boolean(autoBuildAgent),
+          agentId: savedAgent?.id,
+        },
+      });
+
+      res.status(201).json({
+        session: updatedSession,
+        analysis: savedAnalysis,
+        ...(savedAgent ? { agent: savedAgent } : {}),
+      });
     } catch (err) {
       next(err);
     }

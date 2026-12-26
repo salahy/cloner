@@ -344,6 +344,21 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
+  quickDescribeSession: (payload: {
+    description: string;
+    title?: string;
+    autoBuildAgent?: boolean;
+  }) =>
+    apiRequest<{
+      session: RecordingSession;
+      analysis: WorkflowAnalysis;
+      agent?: AgentSpec;
+    }>('/sessions/quick-describe', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+      timeoutMs: LONG_TIMEOUT_MS,
+    }),
+
   updateSession: (
     id: string,
     payload: Partial<

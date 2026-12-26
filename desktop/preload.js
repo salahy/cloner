@@ -53,7 +53,14 @@ const desktopBridge = {
   getWorkerConfig: () => ipcRenderer.invoke('echoform:get-worker-config'),
 
   /**
-   * Enables or disables opt-in live Windows Win32/UIA smooth-cursor execution.
+   * Returns concise desktop worker runtime status including whether live execution
+   * is enabled, whether the worker poller is active, platform, Classic Outlook COM
+   * support, and emergency stop state.
+   */
+  getWorkerStatus: () => ipcRenderer.invoke('echoform:get-worker-status'),
+
+  /**
+   * Enables or disables opt-in live Windows Win32/UIA and Outlook COM execution.
    */
   setLiveExecution: (enable) =>
     ipcRenderer.invoke('echoform:set-live-execution', Boolean(enable)),

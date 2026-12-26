@@ -29,7 +29,10 @@ import {
   WEBHOOK_REPLAY_TTL_MS,
   WEBHOOK_TIMESTAMP_WINDOW_MS,
 } from '../services/triggerEngine.js';
-import { analyzeRecordingSession } from '../services/workflowAnalyzer.js';
+import {
+  analyzeRecordingSession,
+  extractOutlookIntent,
+} from '../services/workflowAnalyzer.js';
 import type {
   AgentRun,
   AgentSpec,
@@ -40,6 +43,7 @@ import type {
   RetentionRunSummary,
   RetentionStatus,
   WebhookConfigInfo,
+  WorkflowAnalysis,
 } from '@cloner/shared';
 
 const MAKER_A_HEADERS = {
@@ -1896,5 +1900,359 @@ describe('Backend Correctness & Reliability Hardening Suite', () => {
       globalThis.fetch = origFetch;
       fs.rmSync(tmpVoice, { force: true });
     }
+  });
+
+  it('parses Arabic and English Outlook intents and creates a clean non-Meridian agent via POST /api/sessions/quick-describe', async () => {
+    // 1. Direct Arabic + English + mixed intent extraction checks
+    const arMixed = extractOutlookIntent('افتح ايميل مجدي في Outlook وانقله على فولدر Payments');
+    expect(arMixed.isOutlookOrEmail).toBe(true);
+    expect(arMixed.mentionsOutlookExplicitly).toBe(true);
+    expect(arMixed.action).toBe('move_email');
+    expect(arMixed.wantsOpen).toBe(true);
+    expect(arMixed.wantsMove).toBe(true);
+    expect(arMixed.senderQuery).toBe('مجدي');
+    expect(arMixed.targetFolder).toBe('Payments');
+
+    const arLevantine = extractOutlookIntent('افتح ايميل مجدي وببعته على فولدر payments');
+    expect(arLevantine.action).toBe('move_email');
+    expect(arLevantine.wantsSend).toBe(false);
+    expect(arLevantine.senderQuery).toBe('مجدي');
+    expect(arLevantine.targetFolder).toBe('Payments');
+
+    const arPure = extractOutlookIntent('افتح إيميل من مجدي في أوتلوك وانقله إلى مجلد المدفوعات');
+    expect(arPure.action).toBe('move_email');
+    expect(arPure.senderQuery).toBe('مجدي');
+    expect(arPure.targetFolder).toBe('المدفوعات');
+
+    const enPossessive = extractOutlookIntent(
+      "Open Majdi's email in Outlook and move it to the Payments folder"
+    );
+    expect(enPossessive.action).toBe('move_email');
+    expect(enPossessive.senderQuery).toBe('Majdi');
+    expect(enPossessive.targetFolder).toBe('Payments');
+
+    const enOpen = extractOutlookIntent('open majdi email in outlook');
+    expect(enOpen.action).toBe('open_email');
+    expect(enOpen.senderQuery).toBe('Majdi');
+    expect(enOpen.targetFolder).toBeUndefined();
+
+    const enRead = extractOutlookIntent('read email from Sarah in Outlook');
+    expect(enRead.action).toBe('read_email');
+    expect(enRead.senderQuery).toBe('Sarah');
+
+    // 2. Validation & Auditor RBAC on POST /api/sessions/quick-describe
+    const tooShort = await api<{ error: string }>('/api/sessions/quick-describe', {
+      method: 'POST',
+      headers: MAKER_A_HEADERS,
+      body: JSON.stringify({ description: 'hi' }),
+    });
+    expect(tooShort.status).toBe(400);
+
+    const auditorBlocked = await api<{ error: string }>('/api/sessions/quick-describe', {
+      method: 'POST',
+      headers: {
+        'X-Echoform-Actor-Id': 'usr_auditor_ro',
+        'X-Echoform-Actor-Name': 'Eve Auditor',
+        'X-Echoform-Actor-Role': 'auditor',
+      },
+      body: JSON.stringify({
+        description: 'Open Majdi email in Outlook and move it to Payments folder',
+      }),
+    });
+    expect(auditorBlocked.status).toBe(403);
+
+    // 3. Quick Describe without autoBuildAgent -> lands in 'understand' / 'analyzed'
+    const analyzeOnly = await api<{
+      session: RecordingSession;
+      analysis: WorkflowAnalysis;
+      agent?: AgentSpec;
+    }>('/api/sessions/quick-describe', {
+      method: 'POST',
+      headers: MAKER_A_HEADERS,
+      body: JSON.stringify({
+        description: "Open Majdi's email in Outlook and move it to the Payments folder",
+        autoBuildAgent: false,
+      }),
+    });
+    expect(analyzeOnly.status).toBe(201);
+    expect(analyzeOnly.data.agent).toBeUndefined();
+    expect(analyzeOnly.data.session.stage).toBe('understand');
+    expect(analyzeOnly.data.session.status).toBe('analyzed');
+    expect(analyzeOnly.data.session.transcript).toHaveLength(1);
+    expect(analyzeOnly.data.session.transcript[0].source).toBe('manual');
+    expect(analyzeOnly.data.analysis.detectedApps[0]?.name).toBe('Outlook Desktop');
+    expect(analyzeOnly.data.analysis.detectedApps[0]?.automationStrategy).toBe('outlook_com');
+    expect(analyzeOnly.data.analysis.steps.length).toBe(2);
+
+    // 4. Quick Describe with Arabic+English input & autoBuildAgent: true
+    const quickBuild = await api<{
+      session: RecordingSession;
+      analysis: WorkflowAnalysis;
+      agent?: AgentSpec;
+    }>('/api/sessions/quick-describe', {
+      method: 'POST',
+      headers: MAKER_A_HEADERS,
+      body: JSON.stringify({
+        description: 'افتح ايميل مجدي في Outlook وانقله على فولدر Payments',
+        autoBuildAgent: true,
+      }),
+    });
+    expect(quickBuild.status).toBe(201);
+    expect(quickBuild.data.agent).toBeDefined();
+    const agent = quickBuild.data.agent!;
+    expect(quickBuild.data.session.agentId).toBe(agent.id);
+    expect(quickBuild.data.session.transcript[0]?.text).toBe(
+      'افتح ايميل مجدي في Outlook وانقله على فولدر Payments'
+    );
+
+    const moveStep = agent.blueprint.find((s) => s.actionParams?.outlookAction === 'move_email');
+    expect(moveStep).toBeDefined();
+    expect(moveStep?.capability).toBe('desktop.action');
+    expect(moveStep?.actionParams.appName).toBe('Outlook Desktop');
+    expect(moveStep?.actionParams.automationStrategy).toBe('outlook_com');
+    expect(moveStep?.actionParams.senderQuery).toBe('مجدي');
+    expect(moveStep?.actionParams.sourceFolder).toBe('Inbox');
+    expect(moveStep?.actionParams.targetFolder).toBe('Payments');
+    expect(moveStep?.actionParams.createFolderIfMissing).toBe(true);
+    expect(moveStep?.requiresHumanApproval).toBe(false);
+    expect(moveStep?.connectorId).toBeUndefined();
+
+    // ZERO Meridian Bank / fake demo wire leaks anywhere in the synthesized agent or analysis
+    const serialized = JSON.stringify({ agent, analysis: quickBuild.data.analysis });
+    expect(serialized).not.toMatch(/meridian/i);
+    expect(serialized).not.toContain('WR-88412');
+    expect(serialized).not.toContain('Apex Industrial');
+    expect(serialized).not.toContain('wire-compliance');
+    expect(serialized).not.toContain('REF-2026-001');
+    expect(serialized).not.toContain('conn_ms_graph');
+    expect(serialized).not.toContain('conn_corebank_ledger');
+  });
+
+  it('executes a Quick-Described Arabic+English Outlook agent in LIVE mode via real desktop_worker_jobs with outlook_com RPA spec', async () => {
+    const quickBuild = await api<{
+      session: RecordingSession;
+      analysis: WorkflowAnalysis;
+      agent: AgentSpec;
+    }>('/api/sessions/quick-describe', {
+      method: 'POST',
+      headers: MAKER_A_HEADERS,
+      body: JSON.stringify({
+        description: 'افتح ايميل مجدي في Outlook وانقله على فولدر Payments',
+        autoBuildAgent: true,
+      }),
+    });
+    expect(quickBuild.status).toBe(201);
+    const agent = quickBuild.data.agent;
+
+    // Promote via Checker B (also proves quick-describe persisted createdById for Four-Eyes)
+    const makerBlocked = await api<{ error: string }>(`/api/agents/${agent.id}/promote`, {
+      method: 'POST',
+      headers: MAKER_A_HEADERS,
+      body: JSON.stringify({ targetEnvironment: 'production' }),
+    });
+    expect(makerBlocked.status).toBe(403);
+
+    const promoted = await api<AgentSpec>(`/api/agents/${agent.id}/promote`, {
+      method: 'POST',
+      headers: CHECKER_B_HEADERS,
+      body: JSON.stringify({ targetEnvironment: 'production' }),
+    });
+    expect(promoted.status).toBe(200);
+    expect(promoted.data.environment).toBe('production');
+
+    // Start LIVE run — must dispatch straight to desktop_worker_jobs (NO bank Four-Eyes pause!)
+    const started = await api<AgentRun>(`/api/agents/${agent.id}/runs`, {
+      method: 'POST',
+      headers: MAKER_A_HEADERS,
+      body: JSON.stringify({ mode: 'live', inputs: {} }),
+    });
+    expect(started.status).toBe(201);
+    let activeRun = started.data;
+    expect(activeRun.status).toBe('running');
+
+    const observedSpecs: Array<Record<string, unknown>> = [];
+    let guard = 0;
+    while (activeRun.status === 'running' && guard < 10) {
+      const queuedRes = await api<DesktopWorkerJob[]>(
+        `/api/worker/jobs?status=queued&runId=${encodeURIComponent(activeRun.id)}`,
+        { headers: MAKER_A_HEADERS }
+      );
+      expect(queuedRes.status).toBe(200);
+      expect(queuedRes.data.length).toBeGreaterThan(0);
+      const job = queuedRes.data[0];
+      const specMatch = job.actionScript.match(/^#\s*ECHOFORM_RPA_SPEC:\s*(\{.*\})\s*$/m);
+      expect(specMatch?.[1]).toBeTruthy();
+      const spec = JSON.parse(specMatch![1]) as Record<string, unknown>;
+      observedSpecs.push(spec);
+
+      const claimed = await api<DesktopWorkerJob>(`/api/worker/jobs/${job.id}/claim`, {
+        method: 'POST',
+        headers: MAKER_A_HEADERS,
+        body: JSON.stringify({ workerId: 'win-outlook-com-01' }),
+      });
+      expect(claimed.status).toBe(200);
+
+      const workerPayload =
+        spec.outlookAction === 'move_email'
+          ? {
+              ok: true,
+              method: 'outlook_com',
+              movedCount: 1,
+              targetFolder: 'Payments',
+            }
+          : {
+              ok: true,
+              method: 'outlook_com',
+              action: 'open_email',
+              matchedSender: 'Majdi',
+              matchedSubject: 'Payment Confirmation',
+            };
+
+      const reported = await api<DesktopWorkerJob>(`/api/worker/jobs/${job.id}/result`, {
+        method: 'POST',
+        headers: MAKER_A_HEADERS,
+        body: JSON.stringify({
+          workerId: 'win-outlook-com-01',
+          status: 'completed',
+          output: JSON.stringify(workerPayload),
+        }),
+      });
+      expect(reported.status).toBe(200);
+
+      activeRun = (await db.getAgentRun(activeRun.id))!;
+      guard += 1;
+    }
+
+    expect(activeRun.status).toBe('completed');
+    const moveSpec = observedSpecs.find((s) => s.outlookAction === 'move_email');
+    expect(moveSpec).toBeDefined();
+    expect(moveSpec?.executionMode).toBe('live');
+    expect(moveSpec?.automationStrategy).toBe('outlook_com');
+    expect(moveSpec?.senderQuery).toBe('مجدي');
+    expect(moveSpec?.sourceFolder).toBe('Inbox');
+    expect(moveSpec?.targetFolder).toBe('Payments');
+    expect(moveSpec?.createFolderIfMissing).toBe(true);
+    expect(moveSpec?.shouldType).toBe(false);
+
+    // Completed run & step summaries reflect real Outlook COM result and ZERO Meridian sandbox data
+    expect(activeRun.summary).toContain('Outlook Desktop COM');
+    expect(activeRun.summary).toContain('Payments');
+    const moveStepLog = activeRun.steps.find((s) => s.outputSummary?.includes('Moved 1 email'));
+    expect(moveStepLog).toBeDefined();
+    const runJson = JSON.stringify(activeRun);
+    expect(runJson).not.toContain('WR-88412');
+    expect(runJson).not.toContain('Apex Industrial');
+    expect(runJson).not.toContain('Meridian Exchange');
+  });
+
+  it('dispatches non-Meridian email.read to real Outlook COM desktop worker instead of returning fake WR-88412 / Apex Industrial sandbox data', async () => {
+    const created = await api<AgentSpec>('/api/agents/create-universal', {
+      method: 'POST',
+      headers: MAKER_A_HEADERS,
+      body: JSON.stringify({
+        archetype: 'desktop_rpa',
+        name: 'Personal Outlook Inbox Reader',
+        description: 'Reads and moves personal emails in Classic Outlook Desktop',
+      }),
+    });
+    expect(created.status).toBe(201);
+    const agentId = created.data.id;
+
+    // Configure an explicit email.read step with NO Meridian/wire refs and NO sandbox connector
+    const patched = await api<AgentSpec>(`/api/agents/${agentId}`, {
+      method: 'PATCH',
+      headers: MAKER_A_HEADERS,
+      body: JSON.stringify({
+        blueprint: [
+          {
+            id: 'bps_outlook_read_real',
+            order: 1,
+            title: "Read Majdi's email in Outlook and move to Payments folder",
+            description: 'Locate latest email from Majdi in Inbox and move to Payments',
+            capability: 'email.read',
+            actionParams: {
+              mailbox: 'Outlook Desktop',
+              folder: 'Inbox',
+              senderQuery: 'Majdi',
+              targetFolder: 'Payments',
+            },
+            requiresHumanApproval: false,
+            onError: 'abort',
+            maxRetries: 0,
+          },
+        ],
+      }),
+    });
+    expect(patched.status).toBe(200);
+
+    const promoted = await api<AgentSpec>(`/api/agents/${agentId}/promote`, {
+      method: 'POST',
+      headers: CHECKER_B_HEADERS,
+      body: JSON.stringify({ targetEnvironment: 'production' }),
+    });
+    expect(promoted.status).toBe(200);
+
+    const liveRun = (
+      await api<AgentRun>(`/api/agents/${agentId}/runs`, {
+        method: 'POST',
+        headers: MAKER_A_HEADERS,
+        body: JSON.stringify({ mode: 'live', inputs: {} }),
+      })
+    ).data;
+
+    // Must pause waiting for the real Outlook desktop worker — NOT return Meridian sandbox mail!
+    expect(liveRun.status).toBe('running');
+    expect(liveRun.steps[0].status).toBe('running');
+    const preWorkerJson = JSON.stringify(liveRun);
+    expect(preWorkerJson).not.toContain('WR-88412');
+    expect(preWorkerJson).not.toContain('Apex Industrial');
+    expect(preWorkerJson).not.toContain('Meridian Exchange');
+
+    const queuedJobs = (
+      await api<DesktopWorkerJob[]>(
+        `/api/worker/jobs?status=queued&runId=${encodeURIComponent(liveRun.id)}`,
+        { headers: MAKER_A_HEADERS }
+      )
+    ).data;
+    expect(queuedJobs).toHaveLength(1);
+    const specMatch = queuedJobs[0].actionScript.match(/^#\s*ECHOFORM_RPA_SPEC:\s*(\{.*\})\s*$/m);
+    expect(specMatch?.[1]).toBeTruthy();
+    const spec = JSON.parse(specMatch![1]) as Record<string, unknown>;
+    expect(spec.automationStrategy).toBe('outlook_com');
+    expect(spec.outlookAction).toBe('move_email');
+    expect(spec.senderQuery).toBe('Majdi');
+    expect(spec.sourceFolder).toBe('Inbox');
+    expect(spec.targetFolder).toBe('Payments');
+
+    // Complete job via worker and confirm final run summary
+    await api(`/api/worker/jobs/${queuedJobs[0].id}/claim`, {
+      method: 'POST',
+      headers: MAKER_A_HEADERS,
+      body: JSON.stringify({ workerId: 'win-outlook-com-02' }),
+    });
+    await api(`/api/worker/jobs/${queuedJobs[0].id}/result`, {
+      method: 'POST',
+      headers: MAKER_A_HEADERS,
+      body: JSON.stringify({
+        workerId: 'win-outlook-com-02',
+        status: 'completed',
+        output: JSON.stringify({
+          ok: true,
+          method: 'outlook_com',
+          action: 'move_email',
+          movedCount: 1,
+          matchedSender: 'Majdi',
+          targetFolder: 'Payments',
+        }),
+      }),
+    });
+
+    const completedRun = (await db.getAgentRun(liveRun.id))!;
+    expect(completedRun.status).toBe('completed');
+    expect(completedRun.steps[0].outputSummary).toContain('Outlook Desktop COM');
+    expect(completedRun.steps[0].outputSummary).toContain('Moved 1 email');
+    expect(completedRun.steps[0].outputSummary).toContain('Payments');
+    expect(JSON.stringify(completedRun)).not.toContain('WR-88412');
+    expect(JSON.stringify(completedRun)).not.toContain('Apex Industrial');
   });
 });

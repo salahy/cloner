@@ -2174,9 +2174,9 @@
 }
 
 .wf-flow-endpoint-pill.is-end {
-  background: var(--bg-ink);
+  background: var(--bg-ink-surface);
   border-style: solid;
-  border-color: var(--bg-ink);
+  border-color: var(--bg-ink-surface);
   color: var(--ink-on-dark);
 }
 
@@ -2200,5 +2200,272 @@
   flex-direction: column;
   gap: 8px;
 }
+
+/* --------------------------------------------------------------------------
+   Step 1: Quick Describe Card & Streamlined Recording Section Bar
+   -------------------------------------------------------------------------- */
+
+.quick-describe-card {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-default);
+  border-left: 4px solid var(--accent-ready);
+  border-radius: var(--radius-md);
+  padding: 20px 22px;
+  box-shadow: var(--shadow-sm);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.quick-describe-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.quick-describe-title-group {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.quick-describe-title {
+  font-size: var(--text-md);
+  font-weight: 700;
+  color: var(--ink-primary);
+  letter-spacing: -0.01em;
+}
+
+.quick-describe-hint {
+  font-size: var(--text-xs);
+  color: var(--ink-muted);
+}
+
+.quick-describe-textarea {
+  min-height: 86px;
+  font-size: var(--text-base);
+  line-height: 1.5;
+  padding: 12px 14px;
+  background: var(--bg-surface-subtle);
+  border-color: var(--border-default);
+}
+
+.quick-describe-textarea:focus {
+  background: var(--bg-surface);
+  border-color: var(--ink-primary);
+}
+
+.quick-describe-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+
+.quick-describe-examples {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.quick-describe-examples-label {
+  font-family: var(--font-mono);
+  font-size: 0.68rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--ink-muted);
+}
+
+.quick-example-chip {
+  padding: 4px 10px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border-default);
+  background: var(--bg-surface-subtle);
+  color: var(--ink-secondary);
+  font-size: 0.72rem;
+  font-weight: 550;
+  transition:
+    background var(--duration-fast) var(--ease-snappy),
+    border-color var(--duration-fast) var(--ease-snappy),
+    color var(--duration-fast) var(--ease-snappy);
+}
+
+.quick-example-chip:hover:not(:disabled) {
+  background: var(--bg-tray);
+  border-color: var(--border-strong);
+  color: var(--ink-primary);
+}
+
+.quick-describe-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+/* Streamlined Record Screen & Voice Section Header + Subtle Secondary Mode Pills */
+.capture-section-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+  padding-top: 4px;
+}
+
+.capture-section-heading {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.capture-section-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 3px 8px;
+  border-radius: var(--radius-xs);
+  background: var(--bg-tray);
+  border: 1px solid var(--border-default);
+  color: var(--ink-muted);
+  font-size: 0.66rem;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+}
+
+.capture-section-title {
+  font-size: var(--text-md);
+  font-weight: 650;
+  color: var(--ink-primary);
+  line-height: 1.25;
+}
+
+.capture-section-sub {
+  font-size: var(--text-xs);
+  color: var(--ink-muted);
+  margin-top: 1px;
+}
+
+.capture-mode-pills {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-tray);
+  border: 1px solid var(--border-subtle);
+  flex-wrap: wrap;
+}
+
+.capture-mode-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 11px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ink-secondary);
+  font-size: 0.75rem;
+  font-weight: 600;
+  transition:
+    background var(--duration-fast) var(--ease-snappy),
+    color var(--duration-fast) var(--ease-snappy),
+    border-color var(--duration-fast) var(--ease-snappy);
+}
+
+.capture-mode-pill:hover:not(.is-active) {
+  color: var(--ink-primary);
+  background: rgba(255, 255, 255, 0.55);
+}
+
+.capture-mode-pill.is-active {
+  background: var(--bg-surface);
+  border-color: var(--border-default);
+  color: var(--ink-primary);
+  box-shadow: var(--shadow-xs);
+}
+
+/* Collapsible Sample Demo Workflows */
+.demo-strip-details {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  padding: 12px 16px;
+}
+
+.demo-strip-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  cursor: pointer;
+  list-style: none;
+}
+
+.demo-strip-summary::-webkit-details-marker {
+  display: none;
+}
+
+.demo-strip-details[open] .demo-strip-section {
+  margin-top: 14px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+/* --------------------------------------------------------------------------
+   Step 2: Prominent Top Visual Workflow Map & 1-Click Build Hero
+   -------------------------------------------------------------------------- */
+
+.understanding-stage {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.understanding-hero-body {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 20px;
+  flex-wrap: wrap;
+}
+
+.understanding-hero-copy {
+  flex: 1 1 360px;
+  min-width: 0;
+}
+
+.understanding-hero-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+}
+
+.wf-map-featured {
+  border-color: var(--border-default);
+  box-shadow: var(--shadow-sm);
+}
+
+.understanding-view.is-single-col {
+  grid-template-columns: 1fr;
+}
+
+.understanding-cta-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
 
 
