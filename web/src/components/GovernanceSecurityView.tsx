@@ -26,16 +26,19 @@ import type {
   SecurityGovernanceConfig,
   UserRole,
 } from '@cloner/shared';
-import { api } from '../api/client';
+import { api, ApiError } from '../api/client';
 
 export interface GovernanceSecurityViewProps {
   securityConfig: SecurityGovernanceConfig | null;
   policies: GovernancePolicy[];
   loading: boolean;
   activeOperator: ActiveOperator;
+  /** True only when the server confirmed demo_hybrid mode. */
+  isDemoMode?: boolean;
   onSecurityConfigUpdated: (config: SecurityGovernanceConfig) => void;
   onPoliciesChanged: () => Promise<void> | void;
   onAuthenticatedOperator?: (user: AuthUser) => void;
+  onSignedOut?: () => void;
   onToast: (message: string, isError?: boolean) => void;
 }
 
@@ -154,9 +157,11 @@ export function GovernanceSecurityView({
   policies,
   loading,
   activeOperator,
+  isDemoMode = false,
   onSecurityConfigUpdated,
   onPoliciesChanged,
   onAuthenticatedOperator,
+  onSignedOut,
   onToast,
 }: GovernanceSecurityViewProps) {
   const [secDraft, setSecDraft] = useState<Partial<SecurityGovernanceConfig>>(
@@ -164,6 +169,9 @@ export function GovernanceSecurityView({
   );
   const [newBlocklistApp, setNewBlocklistApp] = useState('');
   const [savingSecurity, setSavingSecurity] = useState(false);
+  const [pendingDowngradeReasons, setPendingDowngradeReasons] = useState<
+    string[] | null
+  >(null);
 
   // Per-policy local draft map
   const [policyDrafts, setPolicyDrafts] = useState<
@@ -176,11 +184,14 @@ export function GovernanceSecurityView({
     null
   );
   const [loadingReadiness, setLoadingReadiness] = useState(true);
+  const [readinessError, setReadinessError] = useState<string | null>(null);
 
   // Enterprise Users & Auth Session state
   const [authSession, setAuthSession] = useState<AuthSessionState | null>(null);
   const [users, setUsers] = useState<AuthUser[]>([]);
   const [loadingUsers, setLoadingUsers] = useState(true);
+  const [usersError, setUsersError] = useState<string | null>(null);
+  const [usersRestricted, setUsersRestricted] = useState(false);
   const [showAddUserForm, setShowAddUserForm] = useState(false);
   const [creatingUser, setCreatingUser] = useState(false);
   const [newUserName, setNewUserName] = useState('');
@@ -190,26 +201,48 @@ export function GovernanceSecurityView({
   const [newUserTitle, setNewUserTitle] = useState('');
   const [newUserDept, setNewUserDept] = useState('');
 
-  // Real Email & Password Sign-In Modal state
+  // Real Email & Password Sign-In Modal state (never prefilled with credentials)
   const [showSignInModal, setShowSignInModal] = useState(false);
-  const [loginEmail, setLoginEmail] = useState(
-    'nadia.khoury@meridianbank.internal'
-  );
-  const [loginPassword, setLoginPassword] = useState('EchoformDemo2026!');
+  const [loginEmail, setLoginEmail] = useState('');
+  const [loginPassword, setLoginPassword] = useState('');
   const [signingIn, setSigningIn] = useState(false);
   const [signingOut, setSigningOut] = useState(false);
 
   const refreshReadinessAndAuth = useCallback(async () => {
     setLoadingReadiness(true);
     setLoadingUsers(true);
+    setReadinessError(null);
+    setUsersError(null);
+    setUsersRestricted(false);
     const [readinessRes, authRes, usersRes] = await Promise.allSettled([
       api.getReadinessReport(),
       api.getAuthMe(),
       api.listUsers(),
     ]);
-    if (readinessRes.status === 'fulfilled') setReadiness(readinessRes.value);
+    if (readinessRes.status === 'fulfilled') {
+      setReadiness(readinessRes.value);
+    } else {
+      setReadinessError(
+        readinessRes.reason instanceof Error
+          ? readinessRes.reason.message
+          : 'Failed to load production readiness checks.'
+      );
+    }
     if (authRes.status === 'fulfilled') setAuthSession(authRes.value);
-    if (usersRes.status === 'fulfilled') setUsers(usersRes.value);
+    if (usersRes.status === 'fulfilled') {
+      setUsers(usersRes.value);
+    } else if (
+      usersRes.reason instanceof ApiError &&
+      usersRes.reason.status === 403
+    ) {
+      setUsersRestricted(true);
+    } else {
+      setUsersError(
+        usersRes.reason instanceof Error
+          ? usersRes.reason.message
+          : 'Failed to load enterprise user directory.'
+      );
+    }
     setLoadingReadiness(false);
     setLoadingUsers(false);
   }, []);
@@ -217,15 +250,39 @@ export function GovernanceSecurityView({
   useEffect(() => {
     let cancelled = false;
     async function loadInitial() {
+      setReadinessError(null);
+      setUsersError(null);
+      setUsersRestricted(false);
       const [readinessRes, authRes, usersRes] = await Promise.allSettled([
         api.getReadinessReport(),
         api.getAuthMe(),
         api.listUsers(),
       ]);
       if (cancelled) return;
-      if (readinessRes.status === 'fulfilled') setReadiness(readinessRes.value);
+      if (readinessRes.status === 'fulfilled') {
+        setReadiness(readinessRes.value);
+      } else {
+        setReadinessError(
+          readinessRes.reason instanceof Error
+            ? readinessRes.reason.message
+            : 'Failed to load production readiness checks.'
+        );
+      }
       if (authRes.status === 'fulfilled') setAuthSession(authRes.value);
-      if (usersRes.status === 'fulfilled') setUsers(usersRes.value);
+      if (usersRes.status === 'fulfilled') {
+        setUsers(usersRes.value);
+      } else if (
+        usersRes.reason instanceof ApiError &&
+        usersRes.reason.status === 403
+      ) {
+        setUsersRestricted(true);
+      } else {
+        setUsersError(
+          usersRes.reason instanceof Error
+            ? usersRes.reason.message
+            : 'Failed to load enterprise user directory.'
+        );
+      }
       setLoadingReadiness(false);
       setLoadingUsers(false);
     }
@@ -280,6 +337,7 @@ export function GovernanceSecurityView({
         password: loginPassword,
       });
       setAuthSession(session);
+      setLoginPassword('');
       onAuthenticatedOperator?.(session.user);
       setShowSignInModal(false);
       void refreshReadinessAndAuth();
@@ -300,6 +358,7 @@ export function GovernanceSecurityView({
     setSigningOut(true);
     try {
       await api.logout();
+      onSignedOut?.();
       await refreshReadinessAndAuth();
       onToast('Signed out of cryptographically signed session.');
     } catch (err) {
@@ -312,42 +371,14 @@ export function GovernanceSecurityView({
     }
   }
 
-  const effectiveConfig: SecurityGovernanceConfig = {
-    ssoProvider: secDraft.ssoProvider ?? securityConfig?.ssoProvider ?? 'entra_id',
-    ssoTenantDomain:
-      secDraft.ssoTenantDomain ??
-      securityConfig?.ssoTenantDomain ??
-      'meridianbank.internal',
-    ssoEnforced: secDraft.ssoEnforced ?? securityConfig?.ssoEnforced ?? true,
-    vaultProvider:
-      secDraft.vaultProvider ??
-      securityConfig?.vaultProvider ??
-      'hashicorp_vault',
-    vaultAddress:
-      secDraft.vaultAddress ??
-      securityConfig?.vaultAddress ??
-      'https://vault.meridianbank.internal:8200',
-    fourEyesEnforced:
-      secDraft.fourEyesEnforced ?? securityConfig?.fourEyesEnforced ?? true,
-    piiRedactionEnabled:
-      secDraft.piiRedactionEnabled ??
-      securityConfig?.piiRedactionEnabled ??
-      true,
-    sensitiveWindowBlocklist:
-      secDraft.sensitiveWindowBlocklist ??
-      securityConfig?.sensitiveWindowBlocklist ??
-      [],
-    rawMediaRetentionDays:
-      secDraft.rawMediaRetentionDays ??
-      securityConfig?.rawMediaRetentionDays ??
-      7,
-    auditRetentionYears:
-      secDraft.auditRetentionYears ?? securityConfig?.auditRetentionYears ?? 7,
-    siemExportTarget:
-      secDraft.siemExportTarget ?? securityConfig?.siemExportTarget ?? 'splunk',
-    siemEndpoint: secDraft.siemEndpoint ?? securityConfig?.siemEndpoint ?? '',
-    updatedAt: securityConfig?.updatedAt ?? '',
-  };
+  const effectiveConfig: SecurityGovernanceConfig | null = securityConfig
+    ? {
+        ...securityConfig,
+        ...secDraft,
+      }
+    : null;
+
+  const hasSecDraftChanges = Object.keys(secDraft).length > 0;
 
   function setSecField<K extends keyof SecurityGovernanceConfig>(
     key: K,
@@ -357,6 +388,7 @@ export function GovernanceSecurityView({
   }
 
   function handleAddBlocklistItem() {
+    if (!effectiveConfig) return;
     const trimmed = newBlocklistApp.trim();
     if (!trimmed) return;
     const current = effectiveConfig.sensitiveWindowBlocklist;
@@ -369,37 +401,82 @@ export function GovernanceSecurityView({
   }
 
   function handleRemoveBlocklistItem(target: string) {
+    if (!effectiveConfig) return;
     setSecField(
       'sensitiveWindowBlocklist',
       effectiveConfig.sensitiveWindowBlocklist.filter((item) => item !== target)
     );
   }
 
-  async function handleSaveSecurityConfig() {
+  function detectSecurityDowngrades(): string[] {
+    if (!securityConfig) return [];
+    const reasons: string[] = [];
+    if (securityConfig.fourEyesEnforced && secDraft.fourEyesEnforced === false) {
+      reasons.push('Disable Four-Eyes Separation of Duties');
+    }
+    if (securityConfig.piiRedactionEnabled && secDraft.piiRedactionEnabled === false) {
+      reasons.push('Disable On-Device PII Redaction');
+    }
+    if (securityConfig.ssoEnforced && secDraft.ssoEnforced === false) {
+      reasons.push('Disable Enterprise SSO Enforcement');
+    }
+    if (
+      securityConfig.sensitiveWindowBlocklist.length > 0 &&
+      secDraft.sensitiveWindowBlocklist !== undefined &&
+      secDraft.sensitiveWindowBlocklist.length === 0
+    ) {
+      reasons.push('Clear all Sensitive-Window Blocklist patterns');
+    }
+    return reasons;
+  }
+
+  async function commitSaveSecurityConfig() {
+    if (!securityConfig || !hasSecDraftChanges) return;
     setSavingSecurity(true);
     try {
-      const updated = await api.updateSecurityConfig({
-        ssoProvider: effectiveConfig.ssoProvider,
-        ssoTenantDomain: effectiveConfig.ssoTenantDomain.trim(),
-        ssoEnforced: effectiveConfig.ssoEnforced,
-        vaultProvider: effectiveConfig.vaultProvider,
-        vaultAddress: effectiveConfig.vaultAddress.trim(),
-        fourEyesEnforced: effectiveConfig.fourEyesEnforced,
-        piiRedactionEnabled: effectiveConfig.piiRedactionEnabled,
-        sensitiveWindowBlocklist: effectiveConfig.sensitiveWindowBlocklist,
-        rawMediaRetentionDays: Math.max(
+      // Send only changed fields so unloaded or untouched server settings are never overwritten.
+      const patch: Partial<SecurityGovernanceConfig> = {};
+      if (secDraft.ssoProvider !== undefined) patch.ssoProvider = secDraft.ssoProvider;
+      if (secDraft.ssoTenantDomain !== undefined) {
+        patch.ssoTenantDomain = secDraft.ssoTenantDomain.trim();
+      }
+      if (secDraft.ssoEnforced !== undefined) patch.ssoEnforced = secDraft.ssoEnforced;
+      if (secDraft.vaultProvider !== undefined) patch.vaultProvider = secDraft.vaultProvider;
+      if (secDraft.vaultAddress !== undefined) {
+        patch.vaultAddress = secDraft.vaultAddress.trim();
+      }
+      if (secDraft.fourEyesEnforced !== undefined) {
+        patch.fourEyesEnforced = secDraft.fourEyesEnforced;
+      }
+      if (secDraft.piiRedactionEnabled !== undefined) {
+        patch.piiRedactionEnabled = secDraft.piiRedactionEnabled;
+      }
+      if (secDraft.sensitiveWindowBlocklist !== undefined) {
+        patch.sensitiveWindowBlocklist = secDraft.sensitiveWindowBlocklist;
+      }
+      if (secDraft.rawMediaRetentionDays !== undefined) {
+        patch.rawMediaRetentionDays = Math.max(
           1,
-          Number(effectiveConfig.rawMediaRetentionDays) || 7
-        ),
-        auditRetentionYears: Math.max(
+          Number(secDraft.rawMediaRetentionDays) || 7
+        );
+      }
+      if (secDraft.auditRetentionYears !== undefined) {
+        patch.auditRetentionYears = Math.max(
           1,
-          Number(effectiveConfig.auditRetentionYears) || 7
-        ),
-        siemExportTarget: effectiveConfig.siemExportTarget,
-        siemEndpoint: effectiveConfig.siemEndpoint.trim(),
-      });
+          Number(secDraft.auditRetentionYears) || 7
+        );
+      }
+      if (secDraft.siemExportTarget !== undefined) {
+        patch.siemExportTarget = secDraft.siemExportTarget;
+      }
+      if (secDraft.siemEndpoint !== undefined) {
+        patch.siemEndpoint = secDraft.siemEndpoint.trim();
+      }
+
+      const updated = await api.updateSecurityConfig(patch);
       onSecurityConfigUpdated(updated);
       setSecDraft({});
+      setPendingDowngradeReasons(null);
       onToast('Enterprise security, SSO & Vault configuration saved.');
     } catch (err) {
       onToast(
@@ -411,6 +488,16 @@ export function GovernanceSecurityView({
     } finally {
       setSavingSecurity(false);
     }
+  }
+
+  function handleSaveSecurityConfig() {
+    if (!securityConfig || !hasSecDraftChanges) return;
+    const downgrades = detectSecurityDowngrades();
+    if (downgrades.length > 0) {
+      setPendingDowngradeReasons(downgrades);
+      return;
+    }
+    void commitSaveSecurityConfig();
   }
 
   function getPolicyDraft(policy: GovernancePolicy): PolicyDraft {
@@ -519,8 +606,8 @@ export function GovernanceSecurityView({
             id="btn-save-security-config"
             type="button"
             className="btn btn-primary"
-            disabled={savingSecurity}
-            onClick={() => void handleSaveSecurityConfig()}
+            disabled={savingSecurity || loading || !securityConfig || !hasSecDraftChanges}
+            onClick={handleSaveSecurityConfig}
           >
             {savingSecurity ? <span className="spinner" /> : <Save size={15} />}
             Save Security Config
@@ -649,6 +736,23 @@ export function GovernanceSecurityView({
           <div className="empty-state" style={{ padding: '20px 12px' }}>
             <span className="spinner" />
             <p>Running live security, runtime, and governance checks…</p>
+          </div>
+        ) : readinessError && !readiness ? (
+          <div className="ent-banner is-signal" role="alert" style={{ marginTop: 12 }}>
+            <div className="ent-banner-copy">
+              <ShieldAlert size={15} style={{ marginTop: 2, flexShrink: 0 }} />
+              <div>
+                <div className="ent-banner-title">Readiness check failed</div>
+                <p className="ent-banner-desc">{readinessError}</p>
+              </div>
+            </div>
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={() => void refreshReadinessAndAuth()}
+            >
+              Retry
+            </button>
           </div>
         ) : readiness ? (
           <div className="readiness-check-grid">
@@ -784,7 +888,7 @@ export function GovernanceSecurityView({
                         id="new-user-email"
                         type="email"
                         className="input mono"
-                        placeholder="elena.rostova@meridianbank.internal"
+                        placeholder="jane.doe@company.internal"
                         value={newUserEmail}
                         onChange={(e) => setNewUserEmail(e.target.value)}
                         disabled={creatingUser}
@@ -877,6 +981,30 @@ export function GovernanceSecurityView({
                   <span className="spinner" />
                   <p>Loading enterprise directory…</p>
                 </div>
+              ) : usersRestricted ? (
+                <div className="admin-role-notice" role="note">
+                  <Lock size={14} />
+                  <span>
+                    User directory visibility is restricted to Admin and Auditor roles.
+                  </span>
+                </div>
+              ) : usersError && users.length === 0 ? (
+                <div className="ent-banner is-signal" role="alert">
+                  <div className="ent-banner-copy">
+                    <ShieldAlert size={15} style={{ marginTop: 2, flexShrink: 0 }} />
+                    <div>
+                      <div className="ent-banner-title">Could not load user directory</div>
+                      <p className="ent-banner-desc">{usersError}</p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => void refreshReadinessAndAuth()}
+                  >
+                    Retry
+                  </button>
+                </div>
               ) : users.length === 0 ? (
                 <p className="panel-subtitle">
                   No users returned from enterprise directory.
@@ -956,18 +1084,44 @@ export function GovernanceSecurityView({
                   Capture and Echoform Workforce.
                 </p>
               </div>
-              <span
-                className={`tag ${
-                  effectiveConfig.fourEyesEnforced ? 'tag-ready' : 'tag-amber'
-                }`}
-              >
-                <ShieldCheck size={12} />
-                {effectiveConfig.fourEyesEnforced
-                  ? 'Four-Eyes Active'
-                  : 'Four-Eyes Relaxed'}
-              </span>
+              {effectiveConfig && (
+                <span
+                  className={`tag ${
+                    effectiveConfig.fourEyesEnforced ? 'tag-ready' : 'tag-amber'
+                  }`}
+                >
+                  <ShieldCheck size={12} />
+                  {effectiveConfig.fourEyesEnforced
+                    ? 'Four-Eyes Active'
+                    : 'Four-Eyes Relaxed'}
+                </span>
+              )}
             </div>
 
+            {!effectiveConfig ? (
+              <div className="panel-body">
+                <div className="ent-banner is-signal" role="alert">
+                  <div className="ent-banner-copy">
+                    <ShieldAlert size={16} style={{ marginTop: 2, flexShrink: 0 }} />
+                    <div>
+                      <div className="ent-banner-title">
+                        Security configuration unavailable
+                      </div>
+                      <p className="ent-banner-desc">
+                        The live security configuration could not be loaded from the server. Editing is disabled to prevent overwriting active controls with defaults.
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => void onPoliciesChanged()}
+                  >
+                    Retry
+                  </button>
+                </div>
+              </div>
+            ) : (
             <div className="panel-body">
               <div className="gov-form-grid">
                 <label className="field">
@@ -1110,7 +1264,7 @@ export function GovernanceSecurityView({
                     id="gov-siem-endpoint"
                     type="text"
                     className="input mono"
-                    placeholder="https://splunk-hec.meridianbank.internal:8088/services/collector"
+                    placeholder="https://splunk-hec.company.internal:8088/services/collector"
                     value={effectiveConfig.siemEndpoint}
                     onChange={(e) =>
                       setSecField('siemEndpoint', e.target.value)
@@ -1271,6 +1425,7 @@ export function GovernanceSecurityView({
                 </div>
               </div>
             </div>
+            )}
           </section>
 
           {/* SECTION 2: Policy-as-Code Deterministic Guardrails */}
@@ -1518,18 +1673,17 @@ export function GovernanceSecurityView({
             </div>
 
             <div className="modal-body">
-              {(!authSession || authSession.authMode === 'demo_hybrid') && (
+              {isDemoMode && authSession?.authMode === 'demo_hybrid' && (
                 <div className="ent-banner is-slate" style={{ padding: '12px 14px' }}>
                   <div className="ent-banner-copy">
                     <KeyRound size={15} style={{ marginTop: 2, flexShrink: 0 }} />
                     <div>
                       <div className="ent-banner-title">
-                        Demo Hybrid Mode Credentials Hint
+                        Demo Hybrid Mode Accounts
                       </div>
                       <p className="ent-banner-desc">
-                        Seeded Meridian Bank password:{' '}
-                        <code className="mono">EchoformDemo2026!</code> — click
-                        any operator below to prefill:
+                        Click a seeded local demo operator to fill their email,
+                        then enter the local demo password configured on the server:
                       </p>
                       <div className="quick-chips" style={{ marginTop: 8 }}>
                         {DEMO_LOGIN_ACCOUNTS.map((acct) => (
@@ -1541,7 +1695,6 @@ export function GovernanceSecurityView({
                             }`}
                             onClick={() => {
                               setLoginEmail(acct.email);
-                              setLoginPassword('EchoformDemo2026!');
                             }}
                           >
                             {acct.label} ({acct.role})
@@ -1558,8 +1711,9 @@ export function GovernanceSecurityView({
                 <input
                   id="signin-email-input"
                   type="email"
+                  autoComplete="username"
                   className="input mono"
-                  placeholder="nadia.khoury@meridianbank.internal"
+                  placeholder="operator@company.internal"
                   value={loginEmail}
                   disabled={signingIn}
                   onChange={(e) => setLoginEmail(e.target.value)}
@@ -1571,6 +1725,7 @@ export function GovernanceSecurityView({
                 <input
                   id="signin-password-input"
                   type="password"
+                  autoComplete="current-password"
                   className="input mono"
                   placeholder="Enter password"
                   value={loginPassword}
@@ -1612,6 +1767,81 @@ export function GovernanceSecurityView({
                       Sign In
                     </>
                   )}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Security Control Downgrade Confirmation Modal */}
+      {pendingDowngradeReasons && pendingDowngradeReasons.length > 0 && (
+        <div
+          id="security-downgrade-modal"
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Confirm Security Control Downgrade"
+          onClick={() => {
+            if (!savingSecurity) setPendingDowngradeReasons(null);
+          }}
+        >
+          <div
+            className="modal-dialog"
+            style={{ maxWidth: 480 }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="modal-header">
+              <div>
+                <span className="stage-eyebrow" style={{ color: 'var(--accent-signal)' }}>
+                  Security Control Warning
+                </span>
+                <h2 className="panel-title" style={{ marginTop: 2 }}>
+                  Confirm Security Downgrade
+                </h2>
+              </div>
+              <button
+                type="button"
+                className="btn btn-sm btn-ghost"
+                aria-label="Cancel security downgrade"
+                disabled={savingSecurity}
+                onClick={() => setPendingDowngradeReasons(null)}
+              >
+                <X size={16} />
+              </button>
+            </div>
+            <div className="modal-body">
+              <p className="panel-subtitle">
+                You are about to weaken or disable the following enterprise security controls:
+              </p>
+              <ul style={{ margin: '8px 0 12px 18px', display: 'grid', gap: 6, fontSize: 'var(--text-sm)' }}>
+                {pendingDowngradeReasons.map((reason) => (
+                  <li key={reason}>
+                    <strong>{reason}</strong>
+                  </li>
+                ))}
+              </ul>
+              <p className="panel-subtitle">
+                This change will be recorded in the immutable audit ledger. Proceed only if authorized.
+              </p>
+              <div className="identity-editor-actions" style={{ marginTop: 8 }}>
+                <button
+                  type="button"
+                  className="btn btn-ghost"
+                  disabled={savingSecurity}
+                  onClick={() => setPendingDowngradeReasons(null)}
+                >
+                  Cancel
+                </button>
+                <button
+                  id="btn-confirm-security-downgrade"
+                  type="button"
+                  className="btn btn-signal"
+                  disabled={savingSecurity}
+                  onClick={() => void commitSaveSecurityConfig()}
+                >
+                  {savingSecurity ? <span className="spinner" /> : <AlertTriangle size={14} />}
+                  Confirm &amp; Save Downgrade
                 </button>
               </div>
             </div>

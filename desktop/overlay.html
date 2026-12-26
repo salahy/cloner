@@ -2,6 +2,10 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline';"
+    />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Echoform Twin-Cursor Overlay</title>
     <style>
@@ -174,7 +178,7 @@
       <span>Echoform Twin-Cursor</span>
       <span id="hud-mode-badge" class="hud-mode">ACT</span>
       <span style="opacity: 0.8">Your Mouse Is Free</span>
-      <span class="hud-stop">Ctrl+Shift+X Stop</span>
+      <span id="hud-stop-label" class="hud-stop">Ctrl+Shift+X Stop</span>
     </div>
 
     <div id="boxes-layer"></div>
@@ -185,6 +189,7 @@
       (function () {
         const hud = document.getElementById('overlay-hud');
         const hudModeBadge = document.getElementById('hud-mode-badge');
+        const hudStopLabel = document.getElementById('hud-stop-label');
         const boxesLayer = document.getElementById('boxes-layer');
         const cursorsLayer = document.getElementById('cursors-layer');
         const ripplesLayer = document.getElementById('ripples-layer');
@@ -192,11 +197,21 @@
         const boxMap = new Map();
         let hudHideTimer = null;
 
-        function showHud(mode) {
+        function sanitizeHexColor(raw) {
+          if (typeof raw === 'string' && /^#[0-9a-fA-F]{6}$/.test(raw.trim())) {
+            return raw.trim();
+          }
+          return '#D9381E';
+        }
+
+        function showHud(mode, stopHotkey) {
           if (!hud || !hudModeBadge) return;
           const isGuide = mode === 'guide';
           hudModeBadge.textContent = isGuide ? 'GUIDE' : 'ACT';
           hudModeBadge.classList.toggle('is-guide', isGuide);
+          if (hudStopLabel && typeof stopHotkey === 'string' && stopHotkey.trim()) {
+            hudStopLabel.textContent = stopHotkey.trim() + ' Stop';
+          }
           hud.classList.add('is-visible');
           if (hudHideTimer) clearTimeout(hudHideTimer);
           hudHideTimer = setTimeout(() => {
@@ -210,52 +225,70 @@
           return 190;
         }
 
-        function getOrCreateCursor(cursorId, label, color) {
+        function getOrCreateCursor(cursorId, label, rawColor) {
+          const color = sanitizeHexColor(rawColor);
           let entry = cursorMap.get(cursorId);
           if (!entry) {
+            const svgNs = 'http://www.w3.org/2000/svg';
             const el = document.createElement('div');
             el.className = 'ai-cursor';
-            el.innerHTML =
-              '<svg class="cursor-arrow" viewBox="0 0 24 24" fill="none">' +
-              '<path d="M4 3L19 11L12.5 13L10 20L4 3Z" fill="' +
-              (color || '#D9381E') +
-              '" stroke="#FFFFFF" stroke-width="1.8" stroke-linejoin="round"/></svg>' +
-              '<div class="cursor-badge"></div>' +
-              '<div class="cursor-callout"></div>';
+
+            const svg = document.createElementNS(svgNs, 'svg');
+            svg.setAttribute('class', 'cursor-arrow');
+            svg.setAttribute('viewBox', '0 0 24 24');
+            svg.setAttribute('fill', 'none');
+
+            const pathEl = document.createElementNS(svgNs, 'path');
+            pathEl.setAttribute('d', 'M4 3L19 11L12.5 13L10 20L4 3Z');
+            pathEl.setAttribute('fill', color);
+            pathEl.setAttribute('stroke', '#FFFFFF');
+            pathEl.setAttribute('stroke-width', '1.8');
+            pathEl.setAttribute('stroke-linejoin', 'round');
+            svg.appendChild(pathEl);
+
+            const badge = document.createElement('div');
+            badge.className = 'cursor-badge';
+
+            const callout = document.createElement('div');
+            callout.className = 'cursor-callout';
+
+            el.appendChild(svg);
+            el.appendChild(badge);
+            el.appendChild(callout);
             cursorsLayer.appendChild(el);
             entry = {
               el,
-              badge: el.querySelector('.cursor-badge'),
-              callout: el.querySelector('.cursor-callout'),
-              pathEl: el.querySelector('path'),
+              badge,
+              callout,
+              pathEl,
               idleTimer: null,
             };
             cursorMap.set(cursorId, entry);
           }
-          if (color) {
-            entry.pathEl.setAttribute('fill', color);
-            entry.badge.style.background = color;
-          }
+          entry.pathEl.setAttribute('fill', color);
+          entry.badge.style.background = color;
           if (label) {
-            entry.badge.textContent = label;
+            entry.badge.textContent = String(label);
           }
           return entry;
         }
 
-        function spawnRipple(x, y, color) {
+        function spawnRipple(x, y, rawColor) {
+          const color = sanitizeHexColor(rawColor);
           const ring = document.createElement('div');
           ring.className = 'click-ripple';
           ring.style.left = Math.round(x) + 'px';
           ring.style.top = Math.round(y) + 'px';
-          ring.style.borderColor = color || '#D9381E';
-          ring.style.background = (color || '#D9381E') + '26';
+          ring.style.borderColor = color;
+          ring.style.background = color + '26';
           ripplesLayer.appendChild(ring);
           setTimeout(() => {
             ring.remove();
           }, 560);
         }
 
-        function updateBox(cursorId, box, color) {
+        function updateBox(cursorId, box, rawColor) {
+          const color = sanitizeHexColor(rawColor);
           const prev = boxMap.get(cursorId);
           if (prev) {
             prev.el.remove();
@@ -269,8 +302,8 @@
           el.style.top = Math.round(box.top) + 'px';
           el.style.width = Math.round(box.width) + 'px';
           el.style.height = Math.round(box.height) + 'px';
-          el.style.borderColor = color || '#D9381E';
-          el.style.background = (color || '#D9381E') + '14';
+          el.style.borderColor = color;
+          el.style.background = color + '14';
           boxesLayer.appendChild(el);
           const timer = setTimeout(() => {
             el.style.opacity = '0';
@@ -291,7 +324,7 @@
             entry.el.remove();
           }
           boxMap.clear();
-          ripplesLayer.innerHTML = '';
+          ripplesLayer.replaceChildren();
           if (hud) hud.classList.remove('is-visible');
           if (hudHideTimer) clearTimeout(hudHideTimer);
         }
@@ -303,9 +336,9 @@
             return;
           }
 
-          showHud(data.mode || 'act');
+          showHud(data.mode || 'act', data.stopHotkey);
           const id = data.cursorId || 'default-ai';
-          const color = data.color || '#D9381E';
+          const color = sanitizeHexColor(data.color);
           const entry = getOrCreateCursor(id, data.label || '[AI] Echoform', color);
           const dur = speedDurationMs(data.speed);
           entry.el.style.transition =
@@ -322,7 +355,7 @@
           }
 
           if (data.callout) {
-            entry.callout.textContent = data.callout;
+            entry.callout.textContent = String(data.callout);
             entry.callout.classList.add('is-visible');
           } else {
             entry.callout.classList.remove('is-visible');
@@ -342,11 +375,6 @@
         if (window.echoformOverlay && typeof window.echoformOverlay.onEvent === 'function') {
           window.echoformOverlay.onEvent(handleOverlayEvent);
         }
-        window.addEventListener('message', (ev) => {
-          if (ev && ev.data && ev.data.__echoformOverlay) {
-            handleOverlayEvent(ev.data.payload);
-          }
-        });
       })();
     </script>
   </body>

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { lazy, Suspense, useEffect, useMemo, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -38,6 +38,7 @@ import {
   UserCheck,
   Webhook,
   Wrench,
+  X,
   XCircle,
 } from 'lucide-react';
 import type {
@@ -55,13 +56,19 @@ import type {
   RunArtifact,
   RunStepLog,
 } from '@cloner/shared';
-import { api } from '../api/client';
+import { api, isDemoAuthMode } from '../api/client';
 import { VisualBlueprintGraph } from './VisualBlueprintGraph';
-import { VisualRunReplayStage } from './VisualRunReplayStage';
 import { AgentChatPanel } from './AgentChatPanel';
 import { AgentKnowledgeMemoryPanel } from './AgentKnowledgeMemoryPanel';
 import { AgentTriggersPanel } from './AgentTriggersPanel';
+import { ErrorBoundary } from './ErrorBoundary';
 import { formatArchetypeLabel } from '../utils/archetypeLabels';
+
+const VisualRunReplayStage = lazy(() =>
+  import('./VisualRunReplayStage').then((m) => ({
+    default: m.VisualRunReplayStage,
+  }))
+);
 
 export type DossierTab =
   | 'overview'
@@ -77,6 +84,7 @@ export interface AgentForgeViewProps {
   session?: RecordingSession | null;
   connectors: EnterpriseConnector[];
   activeOperator: ActiveOperator;
+  isDemoMode?: boolean;
   initialTab?: DossierTab;
   onAgentUpdated: (agent: AgentSpec) => void;
   onAgentPromoted?: (agent: AgentSpec) => void;
@@ -360,17 +368,31 @@ function parseTableArtifact(
   return null;
 }
 
-function normalizeScreenshotSrc(content: string): string {
+const SAFE_DATA_IMAGE_RE = /^data:image\/(?:png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=\s]+$/i;
+const SAFE_UPLOADS_PATH_RE = /^\/uploads\/[A-Za-z0-9._/-]+$/;
+const RAW_BASE64_RE = /^[A-Za-z0-9+/=\s]{16,}$/;
+
+/**
+ * Only allow raster data URLs or same-origin /uploads/ paths (no external http(s)://,
+ * protocol-relative //host, or SVG data URIs) so agent output cannot leak data via image beacons.
+ */
+function normalizeScreenshotSrc(content: string): string | null {
   const trimmed = content.trim();
+  if (!trimmed) return null;
+  if (SAFE_DATA_IMAGE_RE.test(trimmed)) {
+    return trimmed;
+  }
   if (
-    trimmed.startsWith('data:image/') ||
-    trimmed.startsWith('http://') ||
-    trimmed.startsWith('https://') ||
-    trimmed.startsWith('/')
+    SAFE_UPLOADS_PATH_RE.test(trimmed) &&
+    !trimmed.startsWith('//') &&
+    !trimmed.includes('..')
   ) {
     return trimmed;
   }
-  return `data:image/png;base64,${trimmed}`;
+  if (RAW_BASE64_RE.test(trimmed)) {
+    return `data:image/png;base64,${trimmed.replace(/\s+/g, '')}`;
+  }
+  return null;
 }
 
 function ArtifactViewer({
@@ -382,6 +404,13 @@ function ArtifactViewer({
 }) {
   const parsedTable = useMemo(
     () => (artifact.type === 'table' ? parseTableArtifact(artifact.content) : null),
+    [artifact.type, artifact.content]
+  );
+  const safeScreenshotSrc = useMemo(
+    () =>
+      artifact.type === 'screenshot'
+        ? normalizeScreenshotSrc(artifact.content)
+        : null,
     [artifact.type, artifact.content]
   );
 
@@ -404,13 +433,23 @@ function ArtifactViewer({
         </button>
       </div>
       {artifact.type === 'screenshot' ? (
-        <div className="artifact-screenshot-wrap">
-          <img
-            src={normalizeScreenshotSrc(artifact.content)}
-            alt={artifact.label}
-            className="artifact-screenshot-img"
-          />
-        </div>
+        safeScreenshotSrc ? (
+          <div className="artifact-screenshot-wrap">
+            <img
+              src={safeScreenshotSrc}
+              alt={artifact.label}
+              className="artifact-screenshot-img"
+            />
+          </div>
+        ) : (
+          <div className="artifact-screenshot-wrap" role="note">
+            <p className="spec-row-desc" style={{ padding: '12px' }}>
+              Blocked external or unsupported image source for security. Only
+              embedded raster screenshots and local <code>/uploads/</code>{' '}
+              captures are displayed.
+            </p>
+          </div>
+        )
       ) : parsedTable ? (
         <div className="artifact-table-wrap">
           <table className="live-table">
@@ -446,6 +485,7 @@ export function AgentForgeView({
   session,
   connectors,
   activeOperator,
+  isDemoMode = false,
   initialTab = 'overview',
   onAgentUpdated,
   onAgentPromoted,
@@ -487,8 +527,9 @@ export function AgentForgeView({
   const promptDraft = promptEdit ?? agent.systemPrompt;
   const [savingPrompt, setSavingPrompt] = useState(false);
 
-  // Live Console State
-  const [runMode, setRunMode] = useState<'dry_run' | 'live'>('live');
+  // Live Console State (defaults safely to dry_run; live requires confirmation)
+  const [runMode, setRunMode] = useState<'dry_run' | 'live'>('dry_run');
+  const [confirmLiveRunOpen, setConfirmLiveRunOpen] = useState(false);
   const defaultInputs = useMemo(
     () => buildDefaultInputs(agent.inputs),
     [agent.inputs]
@@ -502,6 +543,8 @@ export function AgentForgeView({
   );
   const [runs, setRuns] = useState<AgentRun[]>([]);
   const [runsLoading, setRunsLoading] = useState(false);
+  const [runsError, setRunsError] = useState<string | null>(null);
+  const [runsReloadTick, setRunsReloadTick] = useState(0);
   const [runningNow, setRunningNow] = useState(false);
   const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
   const [approvalNote, setApprovalNote] = useState('');
@@ -533,11 +576,12 @@ export function AgentForgeView({
     setIsEditingIdentity(true);
   }
 
-  // Fetch past runs whenever agent.id changes
+  // Fetch past runs whenever agent.id changes or retry is triggered
   useEffect(() => {
     let cancelled = false;
     async function loadRuns() {
       setRunsLoading(true);
+      setRunsError(null);
       try {
         const list = await api.listAgentRuns(agent.id);
         if (!cancelled) {
@@ -548,8 +592,14 @@ export function AgentForgeView({
               : (list[0]?.id ?? null)
           );
         }
-      } catch {
-        // Non-blocking
+      } catch (err) {
+        if (!cancelled) {
+          setRunsError(
+            err instanceof Error
+              ? err.message
+              : 'Failed to load agent execution history.'
+          );
+        }
       } finally {
         if (!cancelled) setRunsLoading(false);
       }
@@ -558,7 +608,7 @@ export function AgentForgeView({
     return () => {
       cancelled = true;
     };
-  }, [agent.id]);
+  }, [agent.id, runsReloadTick]);
 
   // Fetch export bundle when switching to Export tab or changing format
   useEffect(() => {
@@ -725,13 +775,14 @@ export function AgentForgeView({
     }
   }
 
-  async function handleRunAgent() {
+  async function executeAgentRun(modeToRun: 'dry_run' | 'live') {
     setRunningNow(true);
+    setConfirmLiveRunOpen(false);
     setApprovalNote('');
     try {
       const parsedInputs = parseInputValuesForRun(agent.inputs, inputValues);
       const run = await api.runAgent(agent.id, {
-        mode: runMode,
+        mode: modeToRun,
         inputs: parsedInputs,
       });
       setRuns((prev) => [run, ...prev.filter((r) => r.id !== run.id)]);
@@ -743,8 +794,8 @@ export function AgentForgeView({
         );
       } else if (run.status === 'completed') {
         onToast(
-          runMode === 'live'
-            ? 'Live execution completed — inspect real mutations in Live Bank Systems Monitor!'
+          modeToRun === 'live'
+            ? 'Live execution completed — inspect real mutations in Live Systems Monitor.'
             : 'Agent dry-run completed.'
         );
       } else {
@@ -760,16 +811,32 @@ export function AgentForgeView({
     }
   }
 
+  function handleRunAgentClick() {
+    if (runningNow) return;
+    if (runMode === 'live') {
+      setConfirmLiveRunOpen(true);
+      return;
+    }
+    void executeAgentRun('dry_run');
+  }
+
   async function handleApprovalDecision(approved: boolean) {
     if (!activeRun) return;
     setDecidingApproval(true);
     try {
-      const updatedRun = await api.decideApproval(agent.id, activeRun.id, {
-        approved,
-        note: approvalNote.trim() || undefined,
-        approverRole: activeOperator.role,
-        approverName: activeOperator.name,
-      });
+      const note = approvalNote.trim() || undefined;
+      const updatedRun = await api.decideApproval(
+        agent.id,
+        activeRun.id,
+        isDemoAuthMode()
+          ? {
+              approved,
+              note,
+              approverRole: activeOperator.role,
+              approverName: activeOperator.name,
+            }
+          : { approved, note }
+      );
       setRuns((prev) =>
         prev.map((r) => (r.id === updatedRun.id ? updatedRun : r))
       );
@@ -780,7 +847,7 @@ export function AgentForgeView({
           updatedRun.status === 'awaiting_approval'
             ? 'Countersigned! Execution advanced to the next Maker-Checker gate.'
             : activeRun.mode === 'live'
-              ? 'Approved & Released! Live connected bank systems updated.'
+              ? 'Approved & Released! Live connected systems updated.'
               : 'Approved! Agent resumed and completed execution.'
         );
       } else {
@@ -805,7 +872,8 @@ export function AgentForgeView({
     document.body.appendChild(link);
     link.click();
     link.remove();
-    URL.revokeObjectURL(url);
+    // Delay revocation so browsers have time to initiate the download stream.
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
     onToast(`Downloaded ${bundle.filename}`);
   }
 
@@ -1948,7 +2016,7 @@ export function AgentForgeView({
                     }`}
                     style={{ width: '100%' }}
                     disabled={runningNow}
-                    onClick={() => void handleRunAgent()}
+                    onClick={handleRunAgentClick}
                   >
                     {runningNow ? (
                       <>
@@ -1973,7 +2041,7 @@ export function AgentForgeView({
                       onClick={onOpenLiveSystems}
                     >
                       <Activity size={13} />
-                      Open Live Bank Systems Monitor
+                      Open Live Systems Monitor
                     </button>
                   )}
                 </div>
@@ -1991,10 +2059,27 @@ export function AgentForgeView({
                   <div className="empty-state" style={{ padding: '24px 12px' }}>
                     <span className="spinner" />
                   </div>
+                ) : runsError && runs.length === 0 ? (
+                  <div className="ent-banner is-signal" role="alert">
+                    <div className="ent-banner-copy">
+                      <ShieldAlert size={15} style={{ marginTop: 2, flexShrink: 0 }} />
+                      <div>
+                        <div className="ent-banner-title">Could not load runs</div>
+                        <p className="ent-banner-desc">{runsError}</p>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() => setRunsReloadTick((n) => n + 1)}
+                    >
+                      Retry
+                    </button>
+                  </div>
                 ) : runs.length === 0 ? (
                   <p className="spec-row-desc">
-                    No executions recorded yet. Click Run Live above to execute
-                    against connected Meridian Bank systems.
+                    No executions recorded yet. Run a Safe Dry-Run above to
+                    preview every step before executing live.
                   </p>
                 ) : (
                   <div className="run-history-list">
@@ -2192,12 +2277,26 @@ export function AgentForgeView({
                 )}
 
                 {/* Visual Fast-Cursor & UIA Execution Replay Stage */}
-                <VisualRunReplayStage
-                  agent={agent}
-                  run={activeRun}
-                  session={session}
-                  onToast={onToast}
-                />
+                <ErrorBoundary scope="visual replay" resetKey={activeRun.id}>
+                  <Suspense
+                    fallback={
+                      <div className="panel">
+                        <div className="empty-state" style={{ padding: '24px 12px' }}>
+                          <span className="spinner" />
+                          <p>Loading visual execution replay…</p>
+                        </div>
+                      </div>
+                    }
+                  >
+                    <VisualRunReplayStage
+                      agent={agent}
+                      run={activeRun}
+                      session={session}
+                      isDemoMode={isDemoMode}
+                      onToast={onToast}
+                    />
+                  </Suspense>
+                </ErrorBoundary>
 
                 {/* Execution Trace Panel */}
                 <section className="panel">
@@ -2472,6 +2571,72 @@ export function AgentForgeView({
               </pre>
             </div>
           ) : null}
+        </div>
+      )}
+      {confirmLiveRunOpen && (
+        <div
+          id="confirm-live-run-modal"
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Confirm Live Agent Execution"
+          onClick={() => {
+            if (!runningNow) setConfirmLiveRunOpen(false);
+          }}
+        >
+          <div
+            className="modal-dialog"
+            style={{ maxWidth: 480 }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="modal-header">
+              <div>
+                <span className="stage-eyebrow" style={{ color: 'var(--accent-signal)' }}>
+                  Live Execution Confirmation
+                </span>
+                <h2 className="panel-title" style={{ marginTop: 2 }}>
+                  Run &ldquo;{agent.name}&rdquo; in LIVE Mode?
+                </h2>
+              </div>
+              <button
+                type="button"
+                className="btn btn-sm btn-ghost"
+                aria-label="Cancel live run"
+                disabled={runningNow}
+                onClick={() => setConfirmLiveRunOpen(false)}
+              >
+                <X size={16} />
+              </button>
+            </div>
+            <div className="modal-body">
+              <p className="panel-subtitle">
+                Live mode executes against connected enterprise systems and
+                desktop workers (environment:{' '}
+                <strong className="mono">{currentEnv.toUpperCase()}</strong>).
+                High-risk steps still pause at Maker-Checker approval gates.
+              </p>
+              <div className="identity-editor-actions" style={{ marginTop: 12 }}>
+                <button
+                  type="button"
+                  className="btn btn-ghost"
+                  disabled={runningNow}
+                  onClick={() => setConfirmLiveRunOpen(false)}
+                >
+                  Cancel
+                </button>
+                <button
+                  id="btn-confirm-live-run"
+                  type="button"
+                  className="btn btn-signal"
+                  disabled={runningNow}
+                  onClick={() => void executeAgentRun('live')}
+                >
+                  {runningNow ? <span className="spinner" /> : <Play size={14} />}
+                  Confirm Live Execution
+                </button>
+              </div>
+            </div>
+          </div>
         </div>
       )}
     </div>

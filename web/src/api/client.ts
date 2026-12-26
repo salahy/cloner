@@ -45,14 +45,86 @@ import type {
 
 const API_BASE = '/api';
 
-// Active operator context (sent on governance/approval/audit headers so Four-Eyes RBAC works end-to-end)
+/** Default request timeout; uploads and long-running LLM calls get a longer budget. */
+const DEFAULT_TIMEOUT_MS = 30_000;
+const LONG_TIMEOUT_MS = 5 * 60_000;
+
+export type ClientAuthMode = 'demo_hybrid' | 'enforced' | 'unknown';
+
+/**
+ * Auth mode as confirmed by the server (/api/auth/me). Until the server confirms
+ * `demo_hybrid`, the client behaves as if auth is enforced: no actor headers,
+ * no demo operator switcher, no approver fields.
+ */
+let confirmedAuthMode: ClientAuthMode = 'unknown';
+
+export function setClientAuthMode(mode: ClientAuthMode): void {
+  confirmedAuthMode = mode;
+}
+
+export function getClientAuthMode(): ClientAuthMode {
+  return confirmedAuthMode;
+}
+
+export function isDemoAuthMode(): boolean {
+  return confirmedAuthMode === 'demo_hybrid';
+}
+
+/** Error carrying the HTTP status and optional server error code (e.g. PASSWORD_CHANGE_REQUIRED). */
+export class ApiError extends Error {
+  readonly status: number;
+  readonly code?: string;
+  constructor(message: string, status: number, code?: string) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.code = code;
+  }
+}
+
+type UnauthorizedListener = (path: string) => void;
+const unauthorizedListeners = new Set<UnauthorizedListener>();
+
+/** Subscribe to 401 responses (session expired / revoked). Returns an unsubscribe fn. */
+export function onUnauthorized(listener: UnauthorizedListener): () => void {
+  unauthorizedListeners.add(listener);
+  return () => {
+    unauthorizedListeners.delete(listener);
+  };
+}
+
+type PasswordChangeRequiredListener = (path: string) => void;
+const passwordChangeRequiredListeners = new Set<PasswordChangeRequiredListener>();
+
+/** Subscribe to 403 PASSWORD_CHANGE_REQUIRED responses. Returns an unsubscribe fn. */
+export function onPasswordChangeRequired(
+  listener: PasswordChangeRequiredListener
+): () => void {
+  passwordChangeRequiredListeners.add(listener);
+  return () => {
+    passwordChangeRequiredListeners.delete(listener);
+  };
+}
+
+/** Tagged template that URI-encodes every interpolated path segment. */
+function p(strings: TemplateStringsArray, ...values: Array<string | number>): string {
+  let out = strings[0] ?? '';
+  values.forEach((value, idx) => {
+    out += encodeURIComponent(String(value)) + (strings[idx + 1] ?? '');
+  });
+  return out;
+}
+
+// Active operator context. In demo_hybrid mode it is sent on governance/approval/audit
+// headers so the Four-Eyes demo works end-to-end; in enforced mode identity comes only
+// from the signed session cookie and these headers are never sent.
 let activeOperatorContext: ActiveOperator = {
-  id: 'usr_maya_chen',
-  name: 'Maya Chen',
-  email: 'maya.chen@meridianbank.internal',
-  role: 'maker',
-  title: 'Senior Wire Operations Analyst',
-  department: 'Global Treasury & Settlements',
+  id: 'usr_unauthenticated',
+  name: 'Not signed in',
+  email: '',
+  role: 'auditor',
+  title: 'Sign-in required',
+  department: '',
 };
 
 export const DEMO_OPERATORS: ActiveOperator[] = [
@@ -98,34 +170,117 @@ export function getActiveOperator(): ActiveOperator {
   return activeOperatorContext;
 }
 
+interface ApiRequestOptions extends RequestInit {
+  /** Abort the request after this many ms (default 30s). */
+  timeoutMs?: number;
+}
+
+/** Auth probe/login/password-change endpoints legitimately return 401 (e.g. bad current password) and must not trigger the global session-expired handler. */
+const UNAUTHORIZED_EXEMPT_PATHS = [
+  '/auth/me',
+  '/auth/login',
+  '/auth/logout',
+  '/auth/change-password',
+];
+
 async function apiRequest<T>(
   path: string,
-  options?: RequestInit
+  options?: ApiRequestOptions
 ): Promise<T> {
-  const response = await fetch(`${API_BASE}${path}`, {
-    credentials: 'same-origin',
-    ...options,
-    headers: {
-      ...(options?.body instanceof FormData
-        ? {}
-        : { 'Content-Type': 'application/json' }),
-      'X-Echoform-Actor-Id': activeOperatorContext.id,
-      'X-Echoform-Actor-Name': activeOperatorContext.name,
-      'X-Echoform-Actor-Role': activeOperatorContext.role,
-      ...(options?.headers ?? {}),
-    },
-  });
+  const { timeoutMs = DEFAULT_TIMEOUT_MS, signal: callerSignal, ...init } =
+    options ?? {};
+
+  const controller = new AbortController();
+  let timedOut = false;
+  const timer = window.setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+  const onCallerAbort = () => controller.abort();
+  if (callerSignal) {
+    if (callerSignal.aborted) controller.abort();
+    else callerSignal.addEventListener('abort', onCallerAbort, { once: true });
+  }
+
+  // Actor headers are a demo-only convenience. Never send them unless the server
+  // has explicitly confirmed demo_hybrid mode.
+  const actorHeaders: Record<string, string> = isDemoAuthMode()
+    ? {
+        'X-Echoform-Actor-Id': activeOperatorContext.id,
+        'X-Echoform-Actor-Name': activeOperatorContext.name,
+        'X-Echoform-Actor-Role': activeOperatorContext.role,
+      }
+    : {};
+
+  let response: Response;
+  try {
+    response = await fetch(`${API_BASE}${path}`, {
+      credentials: 'same-origin',
+      ...init,
+      signal: controller.signal,
+      headers: {
+        ...(init.body instanceof FormData
+          ? {}
+          : { 'Content-Type': 'application/json' }),
+        ...actorHeaders,
+        ...((init.headers as Record<string, string> | undefined) ?? {}),
+      },
+    });
+  } catch (err) {
+    if (timedOut) {
+      throw new ApiError(
+        `Request timed out after ${Math.round(timeoutMs / 1000)}s. Check your connection and try again.`,
+        0
+      );
+    }
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      throw err;
+    }
+    throw new ApiError(
+      'Network error: the Echoform server could not be reached.',
+      0
+    );
+  } finally {
+    window.clearTimeout(timer);
+    callerSignal?.removeEventListener('abort', onCallerAbort);
+  }
 
   if (!response.ok) {
     const text = await response.text().catch(() => '');
     let message = `Request failed (${response.status})`;
+    let code: string | undefined;
     try {
       const parsed = JSON.parse(text);
-      if (parsed?.error) message = parsed.error;
+      if (parsed?.error) message = String(parsed.error);
+      if (typeof parsed?.code === 'string') code = parsed.code;
     } catch {
-      if (text) message = text;
+      // Non-JSON body (e.g. proxy HTML error page): keep it short and readable.
+      if (text && !/^\s*</.test(text)) message = text.slice(0, 300);
     }
-    throw new Error(message);
+
+    if (
+      response.status === 401 &&
+      !UNAUTHORIZED_EXEMPT_PATHS.some((exempt) => path.startsWith(exempt))
+    ) {
+      unauthorizedListeners.forEach((listener) => {
+        try {
+          listener(path);
+        } catch {
+          // A faulty listener must not mask the original error.
+        }
+      });
+      message = 'Your session has expired. Please sign in again.';
+    } else if (response.status === 403 && code === 'PASSWORD_CHANGE_REQUIRED') {
+      passwordChangeRequiredListeners.forEach((listener) => {
+        try {
+          listener(path);
+        } catch {
+          // A faulty listener must not mask the original error.
+        }
+      });
+    }
+
+    throw new ApiError(message, response.status, code);
   }
 
   if (response.status === 204) {
@@ -154,12 +309,13 @@ export const api = {
     apiRequest<RecordingSession>('/sessions/demos', {
       method: 'POST',
       body: JSON.stringify({ presetId }),
+      timeoutMs: LONG_TIMEOUT_MS,
     }),
 
   // Sessions (App 1: Echoform Capture)
   listSessions: () => apiRequest<RecordingSessionSummary[]>('/sessions'),
 
-  getSession: (id: string) => apiRequest<RecordingSession>(`/sessions/${id}`),
+  getSession: (id: string) => apiRequest<RecordingSession>(p`/sessions/${id}`),
 
   createSession: (payload: {
     title: string;
@@ -177,20 +333,20 @@ export const api = {
       Pick<RecordingSession, 'title' | 'description' | 'platform' | 'stage' | 'status' | 'durationMs'>
     >
   ) =>
-    apiRequest<RecordingSession>(`/sessions/${id}`, {
+    apiRequest<RecordingSession>(p`/sessions/${id}`, {
       method: 'PATCH',
       body: JSON.stringify(payload),
     }),
 
   deleteSession: (id: string) =>
-    apiRequest<void>(`/sessions/${id}`, { method: 'DELETE' }),
+    apiRequest<void>(p`/sessions/${id}`, { method: 'DELETE' }),
 
   // Handoff from Echoform Capture (App 1) -> Echoform Workforce (App 2)
   handoffSession: (
     sessionId: string,
     payload?: { redactionApplied?: boolean; notes?: string }
   ) =>
-    apiRequest<RecordingSession>(`/sessions/${sessionId}/handoff`, {
+    apiRequest<RecordingSession>(p`/sessions/${sessionId}/handoff`, {
       method: 'POST',
       body: JSON.stringify(payload ?? {}),
     }),
@@ -219,9 +375,10 @@ export const api = {
     if (meta.label) {
       formData.append('label', meta.label);
     }
-    return apiRequest<MediaAsset>(`/sessions/${sessionId}/media`, {
+    return apiRequest<MediaAsset>(p`/sessions/${sessionId}/media`, {
       method: 'POST',
       body: formData,
+      timeoutMs: LONG_TIMEOUT_MS,
     });
   },
 
@@ -235,7 +392,7 @@ export const api = {
       source?: TranscriptSegment['source'];
     }>
   ) =>
-    apiRequest<TranscriptSegment[]>(`/sessions/${sessionId}/transcript`, {
+    apiRequest<TranscriptSegment[]>(p`/sessions/${sessionId}/transcript`, {
       method: 'POST',
       body: JSON.stringify({ segments }),
     }),
@@ -249,7 +406,7 @@ export const api = {
       source?: TranscriptSegment['source'];
     }>
   ) =>
-    apiRequest<TranscriptSegment[]>(`/sessions/${sessionId}/transcript`, {
+    apiRequest<TranscriptSegment[]>(p`/sessions/${sessionId}/transcript`, {
       method: 'PUT',
       body: JSON.stringify({ segments }),
     }),
@@ -268,7 +425,7 @@ export const api = {
       keyframeUrl?: string;
     }
   ) =>
-    apiRequest<StepMarker>(`/sessions/${sessionId}/markers`, {
+    apiRequest<StepMarker>(p`/sessions/${sessionId}/markers`, {
       method: 'POST',
       body: JSON.stringify(marker),
     }),
@@ -276,8 +433,8 @@ export const api = {
   // Stage 2: Multimodal Analysis
   analyzeSession: (sessionId: string) =>
     apiRequest<{ session: RecordingSession; analysis: WorkflowAnalysis }>(
-      `/sessions/${sessionId}/analyze`,
-      { method: 'POST' }
+      p`/sessions/${sessionId}/analyze`,
+      { method: 'POST', timeoutMs: LONG_TIMEOUT_MS }
     ),
 
   updateAnalysisSteps: (
@@ -288,7 +445,7 @@ export const api = {
       steps?: ObservedStep[];
     }
   ) =>
-    apiRequest<WorkflowAnalysis>(`/sessions/${sessionId}/analysis`, {
+    apiRequest<WorkflowAnalysis>(p`/sessions/${sessionId}/analysis`, {
       method: 'PATCH',
       body: JSON.stringify(payload),
     }),
@@ -298,9 +455,10 @@ export const api = {
     apiRequest<{
       questions: ClarificationQuestion[];
       readinessPercent: number;
-    }>(`/sessions/${sessionId}/interview/generate`, {
+    }>(p`/sessions/${sessionId}/interview/generate`, {
       method: 'POST',
       body: JSON.stringify(options ?? {}),
+      timeoutMs: LONG_TIMEOUT_MS,
     }),
 
   answerQuestion: (
@@ -312,7 +470,7 @@ export const api = {
       question: ClarificationQuestion;
       readinessPercent: number;
       session: RecordingSession;
-    }>(`/sessions/${sessionId}/interview/${questionId}/answer`, {
+    }>(p`/sessions/${sessionId}/interview/${questionId}/answer`, {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
@@ -323,8 +481,20 @@ export const api = {
     audioBlob: Blob,
     transcriptFallback?: string
   ) => {
+    const mime = (audioBlob.type || '').toLowerCase();
+    const ext = mime.includes('mp4') || mime.includes('m4a')
+      ? 'm4a'
+      : mime.includes('ogg')
+        ? 'ogg'
+        : mime.includes('wav')
+          ? 'wav'
+          : mime.includes('mpeg') || mime.includes('mp3')
+            ? 'mp3'
+            : mime.includes('aac')
+              ? 'aac'
+              : 'webm';
     const formData = new FormData();
-    formData.append('audio', audioBlob, `answer-${questionId}.webm`);
+    formData.append('audio', audioBlob, `answer-${questionId}.${ext}`);
     if (transcriptFallback) {
       formData.append('transcriptFallback', transcriptFallback);
     }
@@ -332,9 +502,10 @@ export const api = {
       question: ClarificationQuestion;
       transcribedText: string;
       readinessPercent: number;
-    }>(`/sessions/${sessionId}/interview/${questionId}/voice`, {
+    }>(p`/sessions/${sessionId}/interview/${questionId}/voice`, {
       method: 'POST',
       body: formData,
+      timeoutMs: LONG_TIMEOUT_MS,
     });
   },
 
@@ -344,42 +515,44 @@ export const api = {
     overrides?: { customName?: string; customNotes?: string }
   ) =>
     apiRequest<{ agent: AgentSpec; session: RecordingSession }>(
-      `/agents/synthesize/${sessionId}`,
+      p`/agents/synthesize/${sessionId}`,
       {
         method: 'POST',
         body: JSON.stringify(overrides ?? {}),
+        timeoutMs: LONG_TIMEOUT_MS,
       }
     ),
 
   listAgents: () => apiRequest<AgentSpec[]>('/agents'),
 
-  getAgent: (agentId: string) => apiRequest<AgentSpec>(`/agents/${agentId}`),
+  getAgent: (agentId: string) => apiRequest<AgentSpec>(p`/agents/${agentId}`),
 
   updateAgent: (agentId: string, payload: Partial<AgentSpec>) =>
-    apiRequest<AgentSpec>(`/agents/${agentId}`, {
+    apiRequest<AgentSpec>(p`/agents/${agentId}`, {
       method: 'PATCH',
       body: JSON.stringify(payload),
     }),
 
   promoteAgent: (agentId: string, targetEnvironment: AgentLifecycleStage) =>
-    apiRequest<AgentSpec>(`/agents/${agentId}/promote`, {
+    apiRequest<AgentSpec>(p`/agents/${agentId}/promote`, {
       method: 'POST',
       body: JSON.stringify({ targetEnvironment }),
     }),
 
   deleteAgent: (agentId: string) =>
-    apiRequest<void>(`/agents/${agentId}`, { method: 'DELETE' }),
+    apiRequest<void>(p`/agents/${agentId}`, { method: 'DELETE' }),
 
   runAgent: (
     agentId: string,
     payload: { mode: 'dry_run' | 'live'; inputs: Record<string, unknown> }
   ) =>
-    apiRequest<AgentRun>(`/agents/${agentId}/runs`, {
+    apiRequest<AgentRun>(p`/agents/${agentId}/runs`, {
       method: 'POST',
       body: JSON.stringify(payload),
+      timeoutMs: LONG_TIMEOUT_MS,
     }),
 
-  listAgentRuns: (agentId: string) => apiRequest<AgentRun[]>(`/agents/${agentId}/runs`),
+  listAgentRuns: (agentId: string) => apiRequest<AgentRun[]>(p`/agents/${agentId}/runs`),
 
   listPendingApprovals: () =>
     apiRequest<PendingApprovalItem[]>('/agents/approvals/pending'),
@@ -394,13 +567,20 @@ export const api = {
       approverName?: string;
     }
   ) =>
-    apiRequest<AgentRun>(`/agents/${agentId}/runs/${runId}/approve`, {
+    apiRequest<AgentRun>(p`/agents/${agentId}/runs/${runId}/approve`, {
       method: 'POST',
-      body: JSON.stringify(payload),
+      // The approver identity comes from the signed session. approverRole/approverName are
+      // only forwarded in server-confirmed demo_hybrid mode (operator switcher demo).
+      body: JSON.stringify(
+        isDemoAuthMode()
+          ? payload
+          : { approved: payload.approved, note: payload.note }
+      ),
+      timeoutMs: LONG_TIMEOUT_MS,
     }),
 
   exportAgent: (agentId: string, format: ExportBundle['format']) =>
-    apiRequest<ExportBundle>(`/agents/${agentId}/export?format=${format}`),
+    apiRequest<ExportBundle>(p`/agents/${agentId}/export?format=${format}`),
 
   // =========================================================================
   // Enterprise Admin Portal: Connectors, Policies, Security & Immutable Audit
@@ -414,13 +594,13 @@ export const api = {
     }),
 
   updateConnector: (id: string, payload: UpdateConnectorPayload) =>
-    apiRequest<EnterpriseConnector>(`/admin/connectors/${id}`, {
+    apiRequest<EnterpriseConnector>(p`/admin/connectors/${id}`, {
       method: 'PATCH',
       body: JSON.stringify(payload),
     }),
 
   deleteConnector: (id: string) =>
-    apiRequest<void>(`/admin/connectors/${id}`, { method: 'DELETE' }),
+    apiRequest<void>(p`/admin/connectors/${id}`, { method: 'DELETE' }),
 
   testConnector: (id: string) =>
     apiRequest<{
@@ -429,7 +609,7 @@ export const api = {
       status: EnterpriseConnector['status'];
       message: string;
       connector: EnterpriseConnector;
-    }>(`/admin/connectors/${id}/test`, { method: 'POST' }),
+    }>(p`/admin/connectors/${id}/test`, { method: 'POST' }),
 
   listPolicies: () => apiRequest<GovernancePolicy[]>('/admin/policies'),
 
@@ -442,7 +622,7 @@ export const api = {
       >
     >
   ) =>
-    apiRequest<GovernancePolicy>(`/admin/policies/${id}`, {
+    apiRequest<GovernancePolicy>(p`/admin/policies/${id}`, {
       method: 'PATCH',
       body: JSON.stringify(payload),
     }),
@@ -457,7 +637,7 @@ export const api = {
     }),
 
   listAuditLogs: (limit = 100) =>
-    apiRequest<AuditLogEntry[]>(`/admin/audit?limit=${limit}`),
+    apiRequest<AuditLogEntry[]>(p`/admin/audit?limit=${limit}`),
 
   verifyAuditChain: () =>
     apiRequest<AuditVerificationResult>('/admin/audit/verify'),
@@ -501,6 +681,12 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
+  changePassword: (currentPassword: string, newPassword: string) =>
+    apiRequest<AuthSessionState>('/auth/change-password', {
+      method: 'POST',
+      body: JSON.stringify({ currentPassword, newPassword }),
+    }),
+
   demoSwitchUser: (role: UserRole) =>
     apiRequest<AuthSessionState>('/auth/demo-switch', {
       method: 'POST',
@@ -538,7 +724,7 @@ export const api = {
 
   // Agent Knowledge Base (RAG)
   listKnowledgeDocs: (agentId: string) =>
-    apiRequest<AgentKnowledgeDoc[]>(`/agents/${agentId}/knowledge`),
+    apiRequest<AgentKnowledgeDoc[]>(p`/agents/${agentId}/knowledge`),
 
   addKnowledgeDoc: (
     agentId: string,
@@ -548,19 +734,19 @@ export const api = {
       content: string;
     }
   ) =>
-    apiRequest<AgentKnowledgeDoc>(`/agents/${agentId}/knowledge`, {
+    apiRequest<AgentKnowledgeDoc>(p`/agents/${agentId}/knowledge`, {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
 
   deleteKnowledgeDoc: (agentId: string, docId: string) =>
-    apiRequest<void>(`/agents/${agentId}/knowledge/${docId}`, {
+    apiRequest<void>(p`/agents/${agentId}/knowledge/${docId}`, {
       method: 'DELETE',
     }),
 
   // Agent Long-Term Memory
   listAgentMemories: (agentId: string) =>
-    apiRequest<AgentMemoryItem[]>(`/agents/${agentId}/memory`),
+    apiRequest<AgentMemoryItem[]>(p`/agents/${agentId}/memory`),
 
   upsertAgentMemory: (
     agentId: string,
@@ -570,19 +756,19 @@ export const api = {
       kind: AgentMemoryItem['kind'];
     }
   ) =>
-    apiRequest<AgentMemoryItem>(`/agents/${agentId}/memory`, {
+    apiRequest<AgentMemoryItem>(p`/agents/${agentId}/memory`, {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
 
   deleteAgentMemory: (agentId: string, memoryId: string) =>
-    apiRequest<void>(`/agents/${agentId}/memory/${memoryId}`, {
+    apiRequest<void>(p`/agents/${agentId}/memory/${memoryId}`, {
       method: 'DELETE',
     }),
 
   // Interactive Conversational Agent Chat (RAG + Memory + Tool Triggering)
   listChatMessages: (agentId: string) =>
-    apiRequest<AgentChatMessage[]>(`/agents/${agentId}/chat`),
+    apiRequest<AgentChatMessage[]>(p`/agents/${agentId}/chat`),
 
   sendChatMessage: (
     agentId: string,
@@ -592,17 +778,18 @@ export const api = {
       userMessage: AgentChatMessage;
       assistantMessage: AgentChatMessage;
       triggeredRun?: AgentRun;
-    }>(`/agents/${agentId}/chat`, {
+    }>(p`/agents/${agentId}/chat`, {
       method: 'POST',
       body: JSON.stringify(payload),
+      timeoutMs: LONG_TIMEOUT_MS,
     }),
 
   clearChatHistory: (agentId: string) =>
-    apiRequest<void>(`/agents/${agentId}/chat`, { method: 'DELETE' }),
+    apiRequest<void>(p`/agents/${agentId}/chat`, { method: 'DELETE' }),
 
   // Real MCP JSON-RPC Discovery & Live Tool Test
   discoverMcpTools: (connectorId: string) =>
-    apiRequest<McpDiscoveryResult>(`/admin/connectors/${connectorId}/mcp-discover`, {
+    apiRequest<McpDiscoveryResult>(p`/admin/connectors/${connectorId}/mcp-discover`, {
       method: 'POST',
     }),
 
@@ -610,21 +797,21 @@ export const api = {
     connectorId: string,
     payload: { toolName: string; args: Record<string, unknown> }
   ) =>
-    apiRequest<McpToolCallResult>(`/admin/connectors/${connectorId}/mcp-call`, {
+    apiRequest<McpToolCallResult>(p`/admin/connectors/${connectorId}/mcp-call`, {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
 
   // Real Webhooks & Cron Scheduler
   getWebhookConfig: (agentId: string) =>
-    apiRequest<WebhookConfigInfo>(`/agents/${agentId}/webhook`),
+    apiRequest<WebhookConfigInfo>(p`/agents/${agentId}/webhook`),
 
   configureWebhook: (
     agentId: string,
     payload: { enabled?: boolean; rotateSecret?: boolean }
   ) =>
     apiRequest<WebhookConfigInfo & { plainSecret?: string }>(
-      `/agents/${agentId}/webhook`,
+      p`/agents/${agentId}/webhook`,
       {
         method: 'POST',
         body: JSON.stringify(payload),
@@ -636,7 +823,7 @@ export const api = {
     payload: { mode?: 'dry_run' | 'live'; body: Record<string, unknown> }
   ) =>
     apiRequest<{ run: AgentRun; verifiedSignature: string }>(
-      `/agents/${agentId}/webhook/test`,
+      p`/agents/${agentId}/webhook/test`,
       {
         method: 'POST',
         body: JSON.stringify(payload),
@@ -647,10 +834,13 @@ export const api = {
     apiRequest<SchedulerStatus>('/admin/scheduler'),
 
   fireScheduledAgentNow: (agentId: string) =>
-    apiRequest<AgentRun>(`/agents/${agentId}/trigger-now`, {
+    apiRequest<AgentRun>(p`/agents/${agentId}/trigger-now`, {
       method: 'POST',
     }),
 
   // Desktop / VDI Worker Queue
-  listWorkerJobs: () => apiRequest<DesktopWorkerJob[]>('/worker/jobs'),
+  listWorkerJobs: (runId?: string) =>
+    apiRequest<DesktopWorkerJob[]>(
+      runId ? `/worker/jobs?runId=${encodeURIComponent(runId)}` : '/worker/jobs'
+    ),
 };

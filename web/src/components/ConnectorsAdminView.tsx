@@ -32,6 +32,7 @@ import { api } from '../api/client';
 export interface ConnectorsAdminViewProps {
   connectors: EnterpriseConnector[];
   loading: boolean;
+  isDemoMode?: boolean;
   onConnectorsChanged: () => Promise<void> | void;
   onToast: (message: string, isError?: boolean) => void;
 }
@@ -234,35 +235,51 @@ interface NewConnectorForm {
   enabled: boolean;
 }
 
+const EMPTY_CONNECTOR_FORM: NewConnectorForm = {
+  name: '',
+  vendor: '',
+  category: 'mcp_custom',
+  description: '',
+  capabilities: ['mcp.call', 'http.request'],
+  riskTier: 'READ_ONLY',
+  authType: 'mcp_bearer',
+  endpointUrl: '',
+  vaultSecretPath: '',
+  allowedDomainsText: '',
+  rateLimitPerHour: '120',
+  secretValue: '',
+  enabled: true,
+};
+
 const MCP_TEMPLATE: NewConnectorForm = {
-  name: 'SWIFT Sanctions Screening MCP',
-  vendor: 'Meridian RegTech · Custom MCP Server',
+  name: 'Custom MCP Tool Server',
+  vendor: 'Internal MCP Server',
   category: 'mcp_custom',
   description:
-    'Model Context Protocol tool server exposing real-time OFAC/EU sanctions screening, BIC verification, and counterparty risk scoring for wire operations agents.',
+    'Model Context Protocol tool server exposing read-only lookup and risk scoring tools for enterprise workflow agents.',
   capabilities: ['mcp.call', 'http.request', 'llm.reason'],
   riskTier: 'READ_ONLY',
   authType: 'mcp_bearer',
-  endpointUrl: 'https://mcp-sanctions.meridianbank.internal/v1/mcp',
-  vaultSecretPath: 'vault://secret/echoform/mcp/sanctions-bearer',
-  allowedDomainsText: 'meridianbank.internal, swift.meridianbank.internal',
+  endpointUrl: 'https://mcp-server.example.internal/v1/mcp',
+  vaultSecretPath: 'vault://secret/echoform/mcp/server-bearer',
+  allowedDomainsText: 'example.internal',
   rateLimitPerHour: '240',
   secretValue: '',
   enabled: true,
 };
 
 const REST_API_TEMPLATE: NewConnectorForm = {
-  name: 'Treasury FX Hedging Gateway API',
+  name: 'Enterprise REST Gateway API',
   vendor: 'Internal REST Service',
   category: 'core_banking',
   description:
-    'Enterprise REST gateway for querying intraday Nostro FX rates and proposing cross-currency liquidity hedges under dual-control approval.',
+    'Enterprise REST gateway for querying account state and submitting approved actions under dual-control governance.',
   capabilities: ['http.request'],
   riskTier: 'HIGH_RISK_APPROVAL',
   authType: 'vault_mtls',
-  endpointUrl: 'https://fx-gateway.meridianbank.internal/api/v2/hedges',
-  vaultSecretPath: 'vault://pki/echoform/fx-gateway-mtls',
-  allowedDomainsText: 'meridianbank.internal',
+  endpointUrl: 'https://api-gateway.example.internal/api/v2/records',
+  vaultSecretPath: 'vault://pki/echoform/api-gateway-mtls',
+  allowedDomainsText: 'example.internal',
   rateLimitPerHour: '60',
   secretValue: '',
   enabled: true,
@@ -271,6 +288,7 @@ const REST_API_TEMPLATE: NewConnectorForm = {
 export function ConnectorsAdminView({
   connectors,
   loading,
+  isDemoMode = false,
   onConnectorsChanged,
   onToast,
 }: ConnectorsAdminViewProps) {
@@ -305,7 +323,9 @@ export function ConnectorsAdminView({
 
   // Register Custom Connector / MCP Modal state
   const [showRegisterModal, setShowRegisterModal] = useState(false);
-  const [newForm, setNewForm] = useState<NewConnectorForm>(MCP_TEMPLATE);
+  const [newForm, setNewForm] = useState<NewConnectorForm>(() =>
+    isDemoMode ? MCP_TEMPLATE : EMPTY_CONNECTOR_FORM
+  );
   const [creatingConnector, setCreatingConnector] = useState(false);
 
   const filteredConnectors = useMemo(() => {
@@ -596,7 +616,7 @@ export function ConnectorsAdminView({
       const created = await api.createConnector(payload);
       await onConnectorsChanged();
       setShowRegisterModal(false);
-      setNewForm(MCP_TEMPLATE);
+      setNewForm(isDemoMode ? MCP_TEMPLATE : EMPTY_CONNECTOR_FORM);
       onToast(`Registered enterprise connector "${created.name}".`);
     } catch (err) {
       onToast(
@@ -628,7 +648,7 @@ export function ConnectorsAdminView({
             type="button"
             className="btn btn-primary"
             onClick={() => {
-              setNewForm(MCP_TEMPLATE);
+              setNewForm(isDemoMode ? MCP_TEMPLATE : EMPTY_CONNECTOR_FORM);
               setShowRegisterModal(true);
             }}
           >

@@ -660,7 +660,7 @@ export function SettingsView({
                 <input
                   type="email"
                   className="input"
-                  placeholder="Echoform Ops Agent <ops-agent@meridianbank.internal>"
+                  placeholder="Echoform Ops Agent <ops-agent@company.internal>"
                   value={smtpFrom}
                   onChange={(e) => setField('smtpFrom', e.target.value)}
                 />

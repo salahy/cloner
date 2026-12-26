@@ -236,7 +236,6 @@ async function extractKeyframesFromVideoFile(
         prevGrid = grid;
       }
 
-      const dataUrl = canvas.toDataURL('image/jpeg', 0.78);
       const blob = await new Promise<Blob | null>((resolve) => {
         canvas.toBlob((res) => resolve(res), 'image/jpeg', 0.8);
       });
@@ -256,7 +255,7 @@ async function extractKeyframesFromVideoFile(
                 : `Uploaded Frame ${i + 1}`,
             appContext: file.name,
             blob,
-            dataUrl,
+            previewUrl: URL.createObjectURL(blob),
           },
         });
       }
@@ -272,6 +271,13 @@ async function extractKeyframesFromVideoFile(
               .sort((a, b) => b.diffScore - a.diffScore)
               .slice(0, maxCount - 1),
           ].sort((a, b) => a.seekSec - b.seekSec);
+
+    const selectedSet = new Set(selected);
+    candidates.forEach((c) => {
+      if (!selectedSet.has(c)) {
+        URL.revokeObjectURL(c.frame.previewUrl);
+      }
+    });
 
     return {
       keyframes: selected.map((c, idx) => ({
@@ -293,6 +299,60 @@ async function extractKeyframesFromVideoFile(
   }
 }
 
+/**
+ * Evenly samples up to `maxCount` keyframes across the full capture timeline
+ * (always keeping first and last frame) so long recordings never drop everything past 60s.
+ */
+function sampleKeyframesEvenly(
+  frames: CapturedKeyframe[],
+  maxCount: number
+): CapturedKeyframe[] {
+  if (frames.length <= maxCount) return frames;
+  const sorted = [...frames].sort((a, b) => a.timestampMs - b.timestampMs);
+  if (maxCount <= 1) return sorted.slice(0, maxCount);
+
+  const sampled: CapturedKeyframe[] = [];
+  const used = new Set<number>();
+  for (let i = 0; i < maxCount; i += 1) {
+    const idx = Math.round((i * (sorted.length - 1)) / (maxCount - 1));
+    if (!used.has(idx)) {
+      used.add(idx);
+      sampled.push(sorted[idx]);
+    }
+  }
+  return sampled;
+}
+
+interface UploadProgressState {
+  sessionId: string | null;
+  uploadedVideoFile: File | null;
+  uploadedAudioFile: File | null;
+  screenBlobUploaded: boolean;
+  voiceBlobUploaded: boolean;
+  uploadedKeyframeIds: Set<string>;
+  uploadedKeyframeUrls: Map<string, string>;
+  uploadedMarkerIds: Set<string>;
+  uploadedAutoMarkerSigs: Set<string>;
+  transcriptUploaded: boolean;
+  durationUpdated: boolean;
+}
+
+function createUploadProgressState(): UploadProgressState {
+  return {
+    sessionId: null,
+    uploadedVideoFile: null,
+    uploadedAudioFile: null,
+    screenBlobUploaded: false,
+    voiceBlobUploaded: false,
+    uploadedKeyframeIds: new Set(),
+    uploadedKeyframeUrls: new Map(),
+    uploadedMarkerIds: new Set(),
+    uploadedAutoMarkerSigs: new Set(),
+    transcriptUploaded: false,
+    durationUpdated: false,
+  };
+}
+
 export function CaptureStudio({
   session,
   settings,
@@ -303,8 +363,6 @@ export function CaptureStudio({
   onProceedToUnderstand,
   onToast,
 }: CaptureStudioProps) {
-  const recorder = useScreenVoiceRecorder();
-
   const [mode, setMode] = useState<CaptureMode>('live');
   const [platform, setPlatform] = useState<PlatformType>(
     session?.platform ?? 'cross-platform'
@@ -317,6 +375,9 @@ export function CaptureStudio({
   const [customAppDraft, setCustomAppDraft] = useState('');
   const [manualNote, setManualNote] = useState('');
   const [autoLogSandboxNarration, setAutoLogSandboxNarration] = useState(true);
+  // Explicit opt-in for browser SpeechRecognition (sends mic audio to browser speech servers).
+  // Defaults OFF so mic audio never leaves the device silently in strict privacy environments.
+  const [browserSttEnabled, setBrowserSttEnabled] = useState(false);
 
   // Electron native desktop source picker
   const [desktopSources, setDesktopSources] = useState<DesktopCaptureSource[]>(
@@ -340,6 +401,14 @@ export function CaptureStudio({
 
   // Upload mode state
   const [uploadedVideoFile, setUploadedVideoFile] = useState<File | null>(null);
+  const [uploadedVideoPreview, setUploadedVideoPreview] = useState<{
+    file: File;
+    url: string;
+  } | null>(null);
+  const uploadedVideoUrl =
+    uploadedVideoFile && uploadedVideoPreview?.file === uploadedVideoFile
+      ? uploadedVideoPreview.url
+      : null;
   const [uploadedAudioFile, setUploadedAudioFile] = useState<File | null>(null);
   const [extractedFrames, setExtractedFrames] = useState<CapturedKeyframe[]>([]);
   const [isExtractingFrames, setIsExtractingFrames] = useState(false);
@@ -356,6 +425,36 @@ export function CaptureStudio({
   const [isAnalyzing, setIsAnalyzing] = useState(false);
   const [analyzeStatusText, setAnalyzeStatusText] = useState('');
   const [loadingDemoId, setLoadingDemoId] = useState<string | null>(null);
+
+  // Synchronous lock & idempotency tracker for save/upload queue
+  const analyzingLockRef = useRef(false);
+  const uploadProgressRef = useRef<UploadProgressState>(createUploadProgressState());
+
+  const handleScreenShareEnded = useCallback(
+    (result: StopCaptureResult) => {
+      if (result.screenVideoBlob) {
+        setPendingScreenBlob({
+          blob: result.screenVideoBlob,
+          mimeType: result.screenMimeType,
+        });
+      }
+      if (result.voiceAudioBlob) {
+        setPendingVoiceBlob({
+          blob: result.voiceAudioBlob,
+          mimeType: result.voiceMimeType,
+        });
+      }
+      setPendingDurationMs((prev) => Math.max(prev, result.durationMs));
+      onToast(
+        'Screen sharing ended — recording stopped automatically and preserved locally.'
+      );
+    },
+    [onToast]
+  );
+
+  const recorder = useScreenVoiceRecorder({
+    onScreenShareEnded: handleScreenShareEnded,
+  });
 
   // Track external session transitions without setState inside useEffect
   const currentSessionId = session?.id ?? null;
@@ -386,25 +485,53 @@ export function CaptureStudio({
     }
   }
 
+  // Reset idempotent upload tracker when switching external sessions
+  useEffect(() => {
+    if (uploadProgressRef.current.sessionId !== currentSessionId) {
+      uploadProgressRef.current = createUploadProgressState();
+    }
+  }, [currentSessionId]);
+
+  // Revoke extractedFrames object URLs whenever replaced or unmounted
+  useEffect(() => {
+    const framesToClean = extractedFrames;
+    return () => {
+      framesToClean.forEach((f) => {
+        if (f.previewUrl.startsWith('blob:')) {
+          URL.revokeObjectURL(f.previewUrl);
+        }
+      });
+    };
+  }, [extractedFrames]);
+
   // Refs
   const liveVideoRef = useRef<HTMLVideoElement | null>(null);
   const waveformCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const videoInputRef = useRef<HTMLInputElement | null>(null);
   const audioInputRef = useRef<HTMLInputElement | null>(null);
-
-  // Derive preview object URL for uploaded video and revoke on change/unmount
-  const uploadedVideoUrl = useMemo(
-    () => (uploadedVideoFile ? URL.createObjectURL(uploadedVideoFile) : null),
-    [uploadedVideoFile]
-  );
+  const recorderStateRef = useRef(recorder.state);
+  const recorderMicEnabledRef = useRef(recorder.micEnabled);
 
   useEffect(() => {
-    return () => {
-      if (uploadedVideoUrl) {
-        URL.revokeObjectURL(uploadedVideoUrl);
+    recorderStateRef.current = recorder.state;
+    recorderMicEnabledRef.current = recorder.micEnabled;
+  }, [recorder.micEnabled, recorder.state]);
+
+  // Create preview object URL in useEffect (StrictMode-safe) and revoke on change/unmount
+  useEffect(() => {
+    if (!uploadedVideoFile) return;
+    let cancelled = false;
+    const url = URL.createObjectURL(uploadedVideoFile);
+    queueMicrotask(() => {
+      if (!cancelled) {
+        setUploadedVideoPreview({ file: uploadedVideoFile, url });
       }
+    });
+    return () => {
+      cancelled = true;
+      URL.revokeObjectURL(url);
     };
-  }, [uploadedVideoUrl]);
+  }, [uploadedVideoFile]);
 
   // Attach live screen MediaStream to preview <video>
   useEffect(() => {
@@ -418,8 +545,8 @@ export function CaptureStudio({
     }
   }, [recorder.screenStream, mode]);
 
-  // Draw live Braun studio audio waveform meter onto <canvas>
-  useEffect(() => {
+  // Draw live Braun studio audio waveform meter onto <canvas> via subscription (zero 60fps React re-renders)
+  const drawWaveform = useCallback((levels: number[]) => {
     const canvas = waveformCanvasRef.current;
     if (!canvas) return;
     const ctx = canvas.getContext('2d');
@@ -432,13 +559,13 @@ export function CaptureStudio({
     ctx.fillStyle = '#10100E';
     ctx.fillRect(0, 0, width, height);
 
-    const levels = recorder.audioLevels;
     const count = levels.length;
     const gap = 2;
     const barW = Math.max(2, Math.floor((width - gap * (count + 1)) / count));
     const offsetX = Math.floor((width - count * (barW + gap)) / 2);
 
-    const isLive = recorder.state === 'recording';
+    const isLive = recorderStateRef.current === 'recording';
+    const isMicOn = recorderMicEnabledRef.current;
 
     for (let i = 0; i < count; i += 1) {
       const level = levels[i] ?? 0.08;
@@ -448,14 +575,46 @@ export function CaptureStudio({
 
       if (isLive && level > 0.65) {
         ctx.fillStyle = '#D9381E';
-      } else if (isLive && recorder.micEnabled) {
+      } else if (isLive && isMicOn) {
         ctx.fillStyle = '#F6F5F1';
       } else {
-        ctx.fillStyle = '#4C4B46';
+        // Accessible contrast (>4.9:1) against #10100E dark meter tray
+        ctx.fillStyle = '#86847B';
       }
       ctx.fillRect(x, y, barW, barH);
     }
-  }, [recorder.audioLevels, recorder.micEnabled, recorder.state]);
+  }, []);
+
+  const { subscribeWaveform } = recorder;
+  useEffect(() => {
+    return subscribeWaveform(drawWaveform);
+  }, [drawWaveform, subscribeWaveform, recorder.state, recorder.micEnabled]);
+
+  // Warn before closing/navigating away while recording or holding unsaved capture media
+  const hasUnsavedCapture =
+    recorder.state === 'starting' ||
+    recorder.state === 'recording' ||
+    recorder.state === 'paused' ||
+    Boolean(pendingScreenBlob) ||
+    Boolean(pendingVoiceBlob) ||
+    Boolean(uploadedVideoFile) ||
+    Boolean(uploadedAudioFile) ||
+    recorder.capturedKeyframes.length > 0 ||
+    recorder.liveTranscript.length > 0 ||
+    pendingMarkers.length > 0 ||
+    extractedFrames.length > 0;
+
+  useEffect(() => {
+    if (!hasUnsavedCapture) return;
+    const handleBeforeUnload = (ev: BeforeUnloadEvent) => {
+      ev.preventDefault();
+      ev.returnValue = '';
+    };
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    return () => {
+      window.removeEventListener('beforeunload', handleBeforeUnload);
+    };
+  }, [hasUnsavedCapture]);
 
   // Load Electron desktop sources if running inside Echoform Capture Desktop App
   const refreshElectronSources = useCallback(async () => {
@@ -500,26 +659,59 @@ export function CaptureStudio({
     };
   }, []);
 
+  const resetPriorTakeBuffers = useCallback(() => {
+    recorder.clearCapturedBuffers();
+    setPendingScreenBlob(null);
+    setPendingVoiceBlob(null);
+    setPendingDurationMs(0);
+    setPendingMarkers([]);
+    setSelectedPreviewFrame(null);
+    uploadProgressRef.current = createUploadProgressState();
+  }, [recorder]);
+
   // Start / Stop Recording handler across modes
-  const handleToggleRecording = async () => {
+  const handleToggleRecording = useCallback(async () => {
+    if (recorder.state === 'starting' || recorder.state === 'stopping' || isAnalyzing) {
+      return;
+    }
+
     if (recorder.state === 'recording' || recorder.state === 'paused') {
       const result: StopCaptureResult = await recorder.stop();
-      if (result.screenVideoBlob) {
-        setPendingScreenBlob({
-          blob: result.screenVideoBlob,
-          mimeType: result.screenMimeType,
-        });
-      }
-      if (result.voiceAudioBlob) {
-        setPendingVoiceBlob({
-          blob: result.voiceAudioBlob,
-          mimeType: result.voiceMimeType,
-        });
-      }
-      setPendingDurationMs((prev) => Math.max(prev, result.durationMs));
+      setPendingScreenBlob(
+        result.screenVideoBlob
+          ? {
+              blob: result.screenVideoBlob,
+              mimeType: result.screenMimeType,
+            }
+          : null
+      );
+      setPendingVoiceBlob(
+        result.voiceAudioBlob
+          ? {
+              blob: result.voiceAudioBlob,
+              mimeType: result.voiceMimeType,
+            }
+          : null
+      );
+      setPendingDurationMs(result.durationMs);
       onToast('Recording stopped. Review frames & narration or click Understand.');
       return;
     }
+
+    // Clear buffers cleanly before starting a new take so timelines and blobs never mix.
+    const hadPreviousTake =
+      Boolean(pendingScreenBlob) ||
+      Boolean(pendingVoiceBlob) ||
+      recorder.capturedKeyframes.length > 0 ||
+      recorder.liveTranscript.length > 0 ||
+      pendingMarkers.length > 0;
+
+    if (hadPreviousTake) {
+      resetPriorTakeBuffers();
+    }
+
+    const allowBrowserStt =
+      browserSttEnabled && settings?.privacyMode !== 'local_only';
 
     if (mode === 'live') {
       const started = await recorder.startDesktopCapture({
@@ -528,14 +720,20 @@ export function CaptureStudio({
         keyframeIntervalSec: settings?.captureKeyframeIntervalSec ?? 5,
         language: settings?.speechLanguage ?? 'en-US',
         initialAppContext: activeAppContext,
+        enableBrowserStt: allowBrowserStt,
       });
       if (started) {
-        onToast('Live desktop & voice recording started.');
+        onToast(
+          hadPreviousTake
+            ? 'Previous unsaved take cleared — live desktop & voice recording started.'
+            : 'Live desktop & voice recording started.'
+        );
       }
     } else if (mode === 'sandbox') {
       const started = await recorder.startVoiceOnlyCapture({
         language: settings?.speechLanguage ?? 'en-US',
         allowSilentFallback: true,
+        enableBrowserStt: allowBrowserStt,
       });
       if (started) {
         onToast(
@@ -546,12 +744,28 @@ export function CaptureStudio({
       const started = await recorder.startVoiceOnlyCapture({
         language: settings?.speechLanguage ?? 'en-US',
         allowSilentFallback: false,
+        enableBrowserStt: allowBrowserStt,
       });
       if (started) {
         onToast('Voiceover microphone active — narrate your uploaded recording.');
       }
     }
-  };
+  }, [
+    activeAppContext,
+    browserSttEnabled,
+    isAnalyzing,
+    mode,
+    onToast,
+    pendingMarkers.length,
+    pendingScreenBlob,
+    pendingVoiceBlob,
+    recorder,
+    resetPriorTakeBuffers,
+    selectedSourceId,
+    settings?.captureKeyframeIntervalSec,
+    settings?.privacyMode,
+    settings?.speechLanguage,
+  ]);
 
   // Register custom desktop app context inline
   const handleAddCustomApp = useCallback(() => {
@@ -564,42 +778,100 @@ export function CaptureStudio({
     onToast(`Added custom desktop app context: ${trimmed}`);
   }, [customAppDraft, onToast]);
 
-  // Mark Step / App Switch button on Tape Deck
-  const handleMarkStep = async () => {
-    const ts = recorder.elapsedMs;
-    const osWin =
-      recorder.activeOsWindow && !recorder.activeOsWindow.isSensitiveWindow
-        ? recorder.activeOsWindow
-        : null;
-    const ctxApp = osWin?.appName || activeAppContext;
-    const label = `${ctxApp} · Key Step`;
-    setPendingMarkers((prev) => [
-      ...prev,
-      {
-        id: `mk-${Date.now()}`,
-        timestampMs: ts,
-        label,
-        appContext: ctxApp,
-        windowTitle: osWin?.windowTitle,
-        processName: osWin?.processName,
-        uiControl: osWin?.uiControl,
-      },
-    ]);
-    if (recorder.screenEnabled) {
-      await recorder.captureKeyframeNow(
-        label,
-        ctxApp,
-        osWin
-          ? {
-              windowTitle: osWin.windowTitle,
-              processName: osWin.processName,
-              uiControl: osWin.uiControl,
-            }
-          : undefined
-      );
-    }
-    onToast(`Marked step at ${formatShortTs(ts)} (${ctxApp})`);
-  };
+  // Mark Step / App Switch button on Tape Deck (or OS global hotkey)
+  const handleMarkStep = useCallback(
+    async (shortcutWindow?: {
+      appName?: string;
+      windowTitle?: string;
+      processName?: string;
+      uiControl?: string;
+      isSensitiveWindow?: boolean;
+      matchedBlocklistRule?: string | null;
+    } | null) => {
+      if (
+        recorder.state === 'paused' ||
+        Boolean(recorder.privacyAutoPausedRule) ||
+        recorder.activeOsWindow?.isSensitiveWindow ||
+        shortcutWindow?.isSensitiveWindow
+      ) {
+        onToast(
+          'Capture is paused or focused on a sensitive window — step marking is disabled.',
+          true
+        );
+        return;
+      }
+
+      const ts = recorder.elapsedMs;
+      const osWin =
+        shortcutWindow && !shortcutWindow.isSensitiveWindow
+          ? shortcutWindow
+          : recorder.activeOsWindow && !recorder.activeOsWindow.isSensitiveWindow
+            ? recorder.activeOsWindow
+            : null;
+      const ctxApp = osWin?.appName || activeAppContext;
+      const label = `${ctxApp} · Key Step`;
+      setPendingMarkers((prev) => [
+        ...prev,
+        {
+          id: `mk-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+          timestampMs: ts,
+          label,
+          appContext: ctxApp,
+          windowTitle: osWin?.windowTitle,
+          processName: osWin?.processName,
+          uiControl: osWin?.uiControl,
+        },
+      ]);
+      if (recorder.screenEnabled && recorder.state === 'recording') {
+        await recorder.captureKeyframeNow(
+          label,
+          ctxApp,
+          osWin
+            ? {
+                windowTitle: osWin.windowTitle,
+                processName: osWin.processName,
+                uiControl: osWin.uiControl,
+              }
+            : undefined
+        );
+      }
+      onToast(`Marked step at ${formatShortTs(ts)} (${ctxApp})`);
+    },
+    [activeAppContext, onToast, recorder]
+  );
+
+  // Wire global Electron desktop hotkeys dispatched by App.tsx
+  useEffect(() => {
+    const onDesktopShortcut = (ev: Event) => {
+      const detail = (ev as CustomEvent<{
+        action: 'toggle-recording' | 'mark-step';
+        activeWindow?: {
+          appName?: string;
+          windowTitle?: string;
+          processName?: string;
+          uiControl?: string;
+          isSensitiveWindow?: boolean;
+          matchedBlocklistRule?: string | null;
+        } | null;
+      }>).detail;
+      if (!detail) return;
+      if (detail.action === 'toggle-recording') {
+        ev.preventDefault();
+        void handleToggleRecording();
+      } else if (detail.action === 'mark-step') {
+        ev.preventDefault();
+        if (recorder.state === 'recording' || mode === 'sandbox') {
+          void handleMarkStep(detail.activeWindow);
+        } else {
+          onToast('Start a live recording before marking steps with the hotkey.');
+        }
+      }
+    };
+    window.addEventListener('echoform:desktop-shortcut', onDesktopShortcut);
+    return () => {
+      window.removeEventListener('echoform:desktop-shortcut', onDesktopShortcut);
+    };
+  }, [handleMarkStep, handleToggleRecording, mode, onToast, recorder.state]);
 
   // Handle PracticeWorkspace sandbox action click
   const handleSandboxAction = useCallback(
@@ -610,7 +882,7 @@ export function CaptureStudio({
           ? recorder.elapsedMs
           : pendingMarkers.length * 4500 + 2000;
 
-      if (event.snapshotBlob && event.snapshotDataUrl) {
+      if (event.snapshotBlob) {
         recorder.addExternalKeyframe({
           timestampMs: ts,
           label: event.actionLabel,
@@ -620,7 +892,6 @@ export function CaptureStudio({
           uiControl: event.uiControl,
           hotkey: event.hotkey,
           blob: event.snapshotBlob,
-          dataUrl: event.snapshotDataUrl,
         });
       }
 
@@ -750,7 +1021,7 @@ export function CaptureStudio({
     const localCaptured = [...recorder.capturedKeyframes, ...extractedFrames].map(
       (k) => ({
         id: k.id,
-        url: k.dataUrl,
+        url: k.previewUrl,
         timestampMs: k.timestampMs,
         label: k.label,
         appContext: k.appContext || activeAppContext,
@@ -796,59 +1067,68 @@ export function CaptureStudio({
     recorder.state === 'recording' ||
     recorder.state === 'paused';
 
-  // Persist everything & run Stage 2 Multimodal Analysis
+  // Persist everything idempotently & run Stage 2 Multimodal Analysis
   const handleUnderstandRecording = async () => {
-    if (isAnalyzing) return;
-
-    let screenBlobToUpload = pendingScreenBlob;
-    let voiceBlobToUpload = pendingVoiceBlob;
-    let extraDuration = pendingDurationMs;
-    let localTranscriptToSave = recorder.liveTranscript;
-    let localFramesToUpload = [...recorder.capturedKeyframes, ...extractedFrames];
-
-    // If still recording, stop gracefully first
-    if (recorder.state === 'recording' || recorder.state === 'paused') {
-      const stopRes = await recorder.stop();
-      if (stopRes.screenVideoBlob) {
-        screenBlobToUpload = {
-          blob: stopRes.screenVideoBlob,
-          mimeType: stopRes.screenMimeType,
-        };
-      }
-      if (stopRes.voiceAudioBlob) {
-        voiceBlobToUpload = {
-          blob: stopRes.voiceAudioBlob,
-          mimeType: stopRes.voiceMimeType,
-        };
-      }
-      extraDuration = Math.max(extraDuration, stopRes.durationMs);
-      localTranscriptToSave = stopRes.transcript;
-      localFramesToUpload = [...stopRes.keyframes, ...extractedFrames];
-    }
-
-    const totalMediaEvidence =
-      (session?.media.length ?? 0) +
-      localFramesToUpload.length +
-      (screenBlobToUpload ? 1 : 0) +
-      (voiceBlobToUpload ? 1 : 0) +
-      (uploadedVideoFile ? 1 : 0) +
-      (uploadedAudioFile ? 1 : 0);
-
-    const totalTranscriptEvidence =
-      (session?.transcript.length ?? 0) + localTranscriptToSave.length;
-
-    if (totalMediaEvidence === 0 && totalTranscriptEvidence === 0) {
-      onToast(
-        'Record your screen/voice, interact with the Multi-App Sandbox, upload a video, or load a demo recording first.',
-        true
-      );
-      return;
-    }
-
+    // Synchronous guard prevents double-clicks while recorder.stop() is awaiting
+    if (analyzingLockRef.current || isAnalyzing) return;
+    analyzingLockRef.current = true;
     setIsAnalyzing(true);
+
     try {
-      let targetSession = session;
-      if (!targetSession) {
+      let screenBlobToUpload = pendingScreenBlob;
+      let voiceBlobToUpload = pendingVoiceBlob;
+      let extraDuration = pendingDurationMs;
+      let localTranscriptToSave = recorder.liveTranscript;
+      let localFramesToUpload = [...recorder.capturedKeyframes, ...extractedFrames];
+
+      // If still recording, stop gracefully first
+      if (recorder.state === 'recording' || recorder.state === 'paused') {
+        setAnalyzeStatusText('Finalizing active recording...');
+        const stopRes = await recorder.stop();
+        if (stopRes.screenVideoBlob) {
+          screenBlobToUpload = {
+            blob: stopRes.screenVideoBlob,
+            mimeType: stopRes.screenMimeType,
+          };
+          setPendingScreenBlob(screenBlobToUpload);
+        }
+        if (stopRes.voiceAudioBlob) {
+          voiceBlobToUpload = {
+            blob: stopRes.voiceAudioBlob,
+            mimeType: stopRes.voiceMimeType,
+          };
+          setPendingVoiceBlob(voiceBlobToUpload);
+        }
+        extraDuration = Math.max(extraDuration, stopRes.durationMs);
+        setPendingDurationMs(extraDuration);
+        localTranscriptToSave = stopRes.transcript;
+        localFramesToUpload = [...stopRes.keyframes, ...extractedFrames];
+      }
+
+      const totalMediaEvidence =
+        (session?.media.length ?? 0) +
+        localFramesToUpload.length +
+        (screenBlobToUpload ? 1 : 0) +
+        (voiceBlobToUpload ? 1 : 0) +
+        (uploadedVideoFile ? 1 : 0) +
+        (uploadedAudioFile ? 1 : 0);
+
+      const totalTranscriptEvidence =
+        (session?.transcript.length ?? 0) + localTranscriptToSave.length;
+
+      if (totalMediaEvidence === 0 && totalTranscriptEvidence === 0) {
+        onToast(
+          'Record your screen/voice, interact with the Multi-App Sandbox, upload a video, or load a demo recording first.',
+          true
+        );
+        return;
+      }
+
+      const progress = uploadProgressRef.current;
+      let targetSessionId = session?.id ?? progress.sessionId;
+      let targetSessionDurationMs = session?.durationMs ?? 0;
+
+      if (!targetSessionId) {
         setAnalyzeStatusText('Creating recording session...');
         const defaultTitle =
           mode === 'sandbox'
@@ -857,7 +1137,7 @@ export function CaptureStudio({
             ? uploadedVideoFile.name.replace(/\.[^.]+$/, '')
             : `${activeAppContext} Workflow Capture`;
 
-        targetSession = await api.createSession({
+        const created = await api.createSession({
           title: defaultTitle,
           description:
             mode === 'sandbox'
@@ -865,15 +1145,20 @@ export function CaptureStudio({
               : 'Captured screen and spoken workflow demonstration.',
           platform,
         });
-        setInternalCreatedSessionId(targetSession.id);
-        onSessionCreated(targetSession);
+        targetSessionId = created.id;
+        targetSessionDurationMs = created.durationMs;
+        progress.sessionId = created.id;
+        setInternalCreatedSessionId(created.id);
+        onSessionCreated(created);
+      } else if (!progress.sessionId) {
+        progress.sessionId = targetSessionId;
       }
 
-      // Upload video file or recorded screen video
-      if (uploadedVideoFile) {
+      // Upload video file or recorded screen video (idempotent across retries)
+      if (uploadedVideoFile && progress.uploadedVideoFile !== uploadedVideoFile) {
         setAnalyzeStatusText('Uploading screen recording video...');
         await api.uploadMedia(
-          targetSession.id,
+          targetSessionId,
           uploadedVideoFile,
           uploadedVideoFile.name,
           {
@@ -882,11 +1167,12 @@ export function CaptureStudio({
             label: uploadedVideoFile.name,
           }
         );
-      } else if (screenBlobToUpload) {
+        progress.uploadedVideoFile = uploadedVideoFile;
+      } else if (screenBlobToUpload && !progress.screenBlobUploaded) {
         setAnalyzeStatusText('Uploading captured screen stream...');
         const ext = screenBlobToUpload.mimeType.includes('mp4') ? 'mp4' : 'webm';
         await api.uploadMedia(
-          targetSession.id,
+          targetSessionId,
           screenBlobToUpload.blob,
           `screen-capture.${ext}`,
           {
@@ -895,13 +1181,14 @@ export function CaptureStudio({
             label: `${activeAppContext} Screen Capture`,
           }
         );
+        progress.screenBlobUploaded = true;
       }
 
       // Upload voice audio file or recorded microphone track
-      if (uploadedAudioFile) {
+      if (uploadedAudioFile && progress.uploadedAudioFile !== uploadedAudioFile) {
         setAnalyzeStatusText('Uploading voice narration track...');
         await api.uploadMedia(
-          targetSession.id,
+          targetSessionId,
           uploadedAudioFile,
           uploadedAudioFile.name,
           {
@@ -910,11 +1197,23 @@ export function CaptureStudio({
             label: uploadedAudioFile.name,
           }
         );
-      } else if (voiceBlobToUpload) {
+        progress.uploadedAudioFile = uploadedAudioFile;
+      } else if (voiceBlobToUpload && !progress.voiceBlobUploaded) {
         setAnalyzeStatusText('Uploading spoken narration track...');
-        const ext = voiceBlobToUpload.mimeType.includes('mp4') ? 'm4a' : 'webm';
+        const mime = (voiceBlobToUpload.mimeType || voiceBlobToUpload.blob.type || '').toLowerCase();
+        const ext = mime.includes('mp4') || mime.includes('m4a')
+          ? 'm4a'
+          : mime.includes('ogg')
+            ? 'ogg'
+            : mime.includes('wav')
+              ? 'wav'
+              : mime.includes('mpeg') || mime.includes('mp3')
+                ? 'mp3'
+                : mime.includes('aac')
+                  ? 'aac'
+                  : 'webm';
         await api.uploadMedia(
-          targetSession.id,
+          targetSessionId,
           voiceBlobToUpload.blob,
           `voice-narration.${ext}`,
           {
@@ -923,19 +1222,25 @@ export function CaptureStudio({
             label: 'Spoken Workflow Narration',
           }
         );
+        progress.voiceBlobUploaded = true;
       }
 
-      // Upload local keyframes (cap at 12 representative frames for snappy UX)
-      const framesSlice = localFramesToUpload.slice(0, 12);
-      const uploadedKeyframeUrls = new Map<string, string>();
+      // Evenly sample up to 12 keyframes across the full recording timeline
+      const totalCapturedFrames = localFramesToUpload.length;
+      const framesSlice = sampleKeyframesEvenly(localFramesToUpload, 12);
       if (framesSlice.length > 0) {
+        const sampledNote =
+          totalCapturedFrames > framesSlice.length
+            ? ` (evenly sampled from ${totalCapturedFrames} captured)`
+            : '';
         setAnalyzeStatusText(
-          `Uploading ${framesSlice.length} visual keyframes...`
+          `Uploading ${framesSlice.length} visual keyframes${sampledNote}...`
         );
         for (let i = 0; i < framesSlice.length; i += 1) {
           const kf = framesSlice[i];
+          if (progress.uploadedKeyframeIds.has(kf.id)) continue;
           const uploadedAsset = await api.uploadMedia(
-            targetSession.id,
+            targetSessionId,
             kf.blob,
             `keyframe-${i + 1}.jpg`,
             {
@@ -944,15 +1249,17 @@ export function CaptureStudio({
               label: kf.label,
             }
           );
+          progress.uploadedKeyframeIds.add(kf.id);
           if (uploadedAsset?.url) {
-            uploadedKeyframeUrls.set(kf.id, uploadedAsset.url);
+            progress.uploadedKeyframeUrls.set(kf.id, uploadedAsset.url);
           }
         }
       }
 
-      // Persist explicit step markers
+      // Persist explicit step markers (skip already persisted on retry)
       for (const mk of pendingMarkers) {
-        await api.addStepMarker(targetSession.id, {
+        if (progress.uploadedMarkerIds.has(mk.id)) continue;
+        await api.addStepMarker(targetSessionId, {
           timestampMs: mk.timestampMs,
           label: mk.label,
           appContext: mk.appContext,
@@ -962,6 +1269,7 @@ export function CaptureStudio({
           uiControl: mk.uiControl,
           hotkey: mk.hotkey,
         });
+        progress.uploadedMarkerIds.add(mk.id);
       }
 
       // Auto-persist distinct OS window/control transitions captured passively during recording
@@ -982,8 +1290,10 @@ export function CaptureStudio({
         const sig = `${kf.processName || ''}|${kf.windowTitle || ''}|${kf.uiControl || ''}`;
         if (sig === lastAutoSignature) continue;
         lastAutoSignature = sig;
+        const dedupKey = `${kf.id}|${sig}`;
+        if (progress.uploadedAutoMarkerSigs.has(dedupKey)) continue;
 
-        await api.addStepMarker(targetSession.id, {
+        await api.addStepMarker(targetSessionId, {
           timestampMs: kf.timestampMs,
           label: kf.label,
           appContext: kf.appContext,
@@ -991,15 +1301,16 @@ export function CaptureStudio({
           processName: kf.processName,
           uiControl: kf.uiControl,
           hotkey: kf.hotkey,
-          keyframeUrl: uploadedKeyframeUrls.get(kf.id),
+          keyframeUrl: progress.uploadedKeyframeUrls.get(kf.id),
         });
+        progress.uploadedAutoMarkerSigs.add(dedupKey);
       }
 
       // Persist transcript lines
-      if (localTranscriptToSave.length > 0) {
+      if (localTranscriptToSave.length > 0 && !progress.transcriptUploaded) {
         setAnalyzeStatusText('Syncing spoken explanation transcript...');
         await api.addTranscriptSegments(
-          targetSession.id,
+          targetSessionId,
           localTranscriptToSave.map((seg) => ({
             startMs: seg.startMs,
             endMs: seg.endMs,
@@ -1007,16 +1318,21 @@ export function CaptureStudio({
             source: seg.source,
           }))
         );
+        progress.transcriptUploaded = true;
       }
 
-      if (extraDuration > 0 && extraDuration > targetSession.durationMs) {
-        await api.updateSession(targetSession.id, {
+      if (
+        extraDuration > 0 &&
+        extraDuration > targetSessionDurationMs &&
+        !progress.durationUpdated
+      ) {
+        await api.updateSession(targetSessionId, {
           durationMs: extraDuration,
-          status: 'captured',
         });
+        progress.durationUpdated = true;
       }
 
-      // Clear local buffers now that they are persisted
+      // Clear local buffers & idempotency state now that everything is persisted
       recorder.clearCapturedBuffers();
       setPendingScreenBlob(null);
       setPendingVoiceBlob(null);
@@ -1024,15 +1340,22 @@ export function CaptureStudio({
       setUploadedVideoFile(null);
       setUploadedAudioFile(null);
       setExtractedFrames([]);
+      uploadProgressRef.current = createUploadProgressState();
 
       // Trigger Stage 2 Multimodal Analysis
       setAnalyzeStatusText('Understanding visual frames & spoken intent...');
       const { session: analyzedSession } = await api.analyzeSession(
-        targetSession.id
+        targetSessionId
       );
 
       onSessionUpdated(analyzedSession);
-      onToast('Workflow understood! Review observed steps and ambiguities.');
+      const sampledToast =
+        totalCapturedFrames > framesSlice.length
+          ? ` (kept ${framesSlice.length} of ${totalCapturedFrames} keyframes evenly across timeline)`
+          : '';
+      onToast(
+        `Workflow understood!${sampledToast} Review observed steps and ambiguities.`
+      );
       onProceedToUnderstand(analyzedSession);
     } catch (err) {
       onToast(
@@ -1042,6 +1365,7 @@ export function CaptureStudio({
         true
       );
     } finally {
+      analyzingLockRef.current = false;
       setIsAnalyzing(false);
       setAnalyzeStatusText('');
     }
@@ -1055,7 +1379,7 @@ export function CaptureStudio({
     if (loadingDemoId || isAnalyzing) return;
     setLoadingDemoId(preset.id);
     try {
-      recorder.clearCapturedBuffers();
+      resetPriorTakeBuffers();
       const created = await api.createDemoSession(preset.id);
       onSessionCreated(created);
 
@@ -1091,7 +1415,13 @@ export function CaptureStudio({
       ? recorder.elapsedMs
       : Math.max(pendingDurationMs, session?.durationMs ?? 0);
 
-  const piiRedactionActive = securityConfig?.piiRedactionEnabled ?? true;
+  const hasDesktopBridge = Boolean(getClonerDesktopBridge()?.getActiveWindow);
+  const piiRedactionStatus: 'active' | 'paused' | 'unknown' =
+    !securityConfig
+      ? 'unknown'
+      : securityConfig.piiRedactionEnabled
+        ? 'active'
+        : 'paused';
   const blocklistWindows =
     securityConfig?.sensitiveWindowBlocklist &&
     securityConfig.sensitiveWindowBlocklist.length > 0
@@ -1263,13 +1593,22 @@ export function CaptureStudio({
             id="btn-record-toggle"
             type="button"
             className={`deck-rec-btn ${isRecordingOrPaused ? 'is-recording' : ''}`}
-            disabled={recorder.state === 'stopping' || isAnalyzing}
+            disabled={
+              recorder.state === 'starting' ||
+              recorder.state === 'stopping' ||
+              isAnalyzing
+            }
             onClick={() => void handleToggleRecording()}
           >
             {isRecordingOrPaused ? (
               <>
                 <Square size={13} fill="currentColor" />
                 <span>Stop Recording</span>
+              </>
+            ) : recorder.state === 'starting' ? (
+              <>
+                <span className="spinner" aria-hidden="true" />
+                <span>Starting…</span>
               </>
             ) : (
               <>
@@ -1312,7 +1651,11 @@ export function CaptureStudio({
             id="btn-mark-step"
             type="button"
             className="deck-ctrl-btn is-accent"
-            disabled={!isRecordingOrPaused && mode !== 'sandbox'}
+            disabled={
+              recorder.state === 'paused' ||
+              Boolean(recorder.privacyAutoPausedRule) ||
+              (recorder.state !== 'recording' && mode !== 'sandbox')
+            }
             onClick={() => void handleMarkStep()}
             title="Stamp a keyframe & app transition marker in the timeline"
           >
@@ -1364,36 +1707,51 @@ export function CaptureStudio({
         <div className="privacy-guard-left">
           <span
             className={`privacy-guard-status ${
-              piiRedactionActive ? 'is-active' : 'is-paused'
+              piiRedactionStatus === 'active' ? 'is-active' : 'is-paused'
             }`}
             title="Masks account numbers, IBANs, SSNs, and auth tokens before handoff or LLM analysis"
           >
             <ShieldCheck size={14} strokeWidth={2} />
             <span>
-              PII Redaction: {piiRedactionActive ? 'Active' : 'Paused'}
+              PII Redaction:{' '}
+              {piiRedactionStatus === 'active'
+                ? 'Active'
+                : piiRedactionStatus === 'paused'
+                  ? 'Paused'
+                  : 'Unknown (config unavailable)'}
             </span>
           </span>
 
           <span className="privacy-guard-divider" aria-hidden="true" />
 
-          <div className="privacy-guard-blocklist">
-            <span className="privacy-guard-meta">
-              <EyeOff size={12} strokeWidth={2} />
-              <span>Auto-Pause Windows ({blocklistWindows.length}):</span>
-            </span>
-            <div className="privacy-guard-pills">
-              {blocklistWindows.slice(0, 4).map((win) => (
-                <span key={win} className="privacy-guard-pill">
-                  {win}
-                </span>
-              ))}
-              {blocklistWindows.length > 4 && (
-                <span className="privacy-guard-pill is-more">
-                  +{blocklistWindows.length - 4} more
-                </span>
-              )}
+          {hasDesktopBridge ? (
+            <div className="privacy-guard-blocklist">
+              <span className="privacy-guard-meta">
+                <EyeOff size={12} strokeWidth={2} />
+                <span>Auto-Pause Windows ({blocklistWindows.length}):</span>
+              </span>
+              <div className="privacy-guard-pills">
+                {blocklistWindows.slice(0, 4).map((win) => (
+                  <span key={win} className="privacy-guard-pill">
+                    {win}
+                  </span>
+                ))}
+                {blocklistWindows.length > 4 && (
+                  <span className="privacy-guard-pill is-more">
+                    +{blocklistWindows.length - 4} more
+                  </span>
+                )}
+              </div>
             </div>
-          </div>
+          ) : (
+            <span
+              className="privacy-guard-meta"
+              title="OS window auto-pause requires the Echoform Capture Desktop app; browser tabs cannot inspect other OS windows."
+            >
+              <EyeOff size={12} strokeWidth={2} />
+              <span>Auto-Pause Windows: Desktop App Only</span>
+            </span>
+          )}
         </div>
 
         <span
@@ -1964,6 +2322,32 @@ export function CaptureStudio({
           </div>
 
           <div className="narration-composer">
+            <label
+              className="checkbox-row"
+              style={{ marginBottom: 8, fontSize: 'var(--text-xs)', color: 'var(--ink-secondary)' }}
+            >
+              <input
+                id="toggle-browser-stt"
+                type="checkbox"
+                checked={
+                  browserSttEnabled && settings?.privacyMode !== 'local_only'
+                }
+                disabled={
+                  isRecordingOrPaused ||
+                  recorder.state === 'starting' ||
+                  settings?.privacyMode === 'local_only'
+                }
+                onChange={(e) => setBrowserSttEnabled(e.target.checked)}
+              />
+              <span>
+                Browser Live STT{' '}
+                <span style={{ color: 'var(--ink-muted)' }}>
+                  {settings?.privacyMode === 'local_only'
+                    ? '(disabled in Local-Only privacy mode)'
+                    : '(opt-in: streams mic audio to browser speech service)'}
+                </span>
+              </span>
+            </label>
             <label className="field-label" htmlFor="manual-narration-input">
               Add / Clarify Narration Note
             </label>

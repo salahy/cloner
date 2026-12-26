@@ -1,10 +1,12 @@
 import crypto from 'node:crypto';
 import nodemailer from 'nodemailer';
+import { z } from 'zod';
 import type {
   AgentBlueprintStep,
   AgentMemoryItem,
   AgentRun,
   AgentSpec,
+  DesktopWorkerJob,
   EnterpriseConnector,
   RunArtifact,
   RunStepLog,
@@ -13,7 +15,7 @@ import type {
 } from '@cloner/shared';
 import { ClonerDatabase, createId, type InternalSettings } from '../db/database.js';
 import { dispatchDemoMcpJsonRpc } from '../routes/mcpDemo.js';
-import { DEFAULT_ACTOR, getAuthMode, HttpError, type ActorContext } from './actorContext.js';
+import { DEFAULT_ACTOR, HttpError, type ActorContext } from './actorContext.js';
 import { findBestConnectorForCapability } from './agentSynthesizer.js';
 import { callStructuredAI, getEffectiveProvider } from './aiProviders.js';
 import { appendAudit } from './auditService.js';
@@ -24,15 +26,26 @@ import { runIsolatedTransform } from './sandboxWorker.js';
 import {
   assertSafeOutboundUrl,
   assertSafeOutboundUrlAsync,
-  isSafeOutboundUrl,
 } from './securityMiddleware.js';
 import { resolveConnectorSecret } from './vaultResolver.js';
 
 export { HttpError };
 
+export const DEFAULT_RUN_TIMEOUT_MS = (() => {
+  const raw = Number(process.env.ECHOFORM_RUN_TIMEOUT_MS);
+  return Number.isFinite(raw) && raw >= 5_000 ? Math.round(raw) : 5 * 60_000;
+})();
+
+const llmReasonDecisionSchema = z.object({
+  decision: z.string().trim().min(1).max(200),
+  rationale: z.string().max(2000).optional(),
+  confidence: z.number().min(0).max(1).optional(),
+});
+
 export interface RunExecutionOptions {
   delegationDepth?: number;
   parentRunId?: string;
+  timeoutMs?: number;
 }
 
 interface ExecutionContext {
@@ -99,7 +112,8 @@ function hydrateContextFromCompletedSteps(
 function buildEffectiveContext(
   agent: AgentSpec,
   rawInputs: Record<string, unknown>,
-  priorSteps: RunStepLog[]
+  priorSteps: RunStepLog[],
+  persistedStepOutputs?: Record<string, unknown>
 ): ExecutionContext {
   const inputs: Record<string, unknown> = {};
   for (const specInput of agent.inputs) {
@@ -118,10 +132,197 @@ function buildEffectiveContext(
     }
   }
 
+  // Restore full persisted stepOutputs first, then layer any legacy artifact hydration
   const stepOutputs: Record<string, unknown> = {};
   hydrateContextFromCompletedSteps(priorSteps, stepOutputs, inputs);
+  if (persistedStepOutputs && typeof persistedStepOutputs === 'object') {
+    Object.assign(stepOutputs, persistedStepOutputs);
+    if (typeof persistedStepOutputs.wire_ref === 'string' && !inputs.reference_id) {
+      inputs.reference_id = persistedStepOutputs.wire_ref;
+    }
+    if (typeof persistedStepOutputs.counterparty_name === 'string' && !inputs.counterparty_name) {
+      inputs.counterparty_name = persistedStepOutputs.counterparty_name;
+    }
+  }
 
   return { inputs, stepOutputs };
+}
+
+function resolveContextKey(key: string, ctx: ExecutionContext): unknown {
+  if (ctx.stepOutputs[key] !== undefined && ctx.stepOutputs[key] !== null) {
+    return ctx.stepOutputs[key];
+  }
+  if (ctx.inputs[key] !== undefined && ctx.inputs[key] !== null) {
+    return ctx.inputs[key];
+  }
+  return undefined;
+}
+
+function resolveOperand(raw: string, ctx: ExecutionContext): unknown {
+  const trimmed = raw.trim();
+  const absMatch = trimmed.match(/^abs\((.+)\)$/i);
+  if (absMatch) {
+    const inner = resolveOperand(absMatch[1], ctx);
+    const num = Number(inner);
+    return Number.isFinite(num) ? Math.abs(num) : Number.NaN;
+  }
+  const tplMatch = trimmed.match(/^\{\{\s*([a-zA-Z0-9_.-]+)\s*\}\}$/);
+  if (tplMatch) {
+    return resolveContextKey(tplMatch[1], ctx);
+  }
+  if (
+    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+    (trimmed.startsWith("'") && trimmed.endsWith("'"))
+  ) {
+    return trimmed.slice(1, -1);
+  }
+  if (trimmed === 'true') return true;
+  if (trimmed === 'false') return false;
+  if (trimmed === 'null') return null;
+  if (/^-?\d+(?:\.\d+)?$/.test(trimmed)) return Number(trimmed);
+  const direct = resolveContextKey(trimmed, ctx);
+  if (direct !== undefined) return direct;
+  return trimmed;
+}
+
+/**
+ * Evaluates a structured blueprint step `condition`.
+ * Supports: `true`, `false`, `never`, `skip`, `!{{var}}`, `{{var}}`, `exists(var)`,
+ * and binary comparisons (`==`, `===`, `!=`, `!==`, `>=`, `<=`, `>`, `<`) with `abs(...)`.
+ * Free-form advisory prose (e.g. `"Apply policy: ..."`) passes through as true.
+ */
+export function evaluateStepCondition(
+  condition: string | undefined,
+  ctx: ExecutionContext
+): { shouldRun: boolean; reason?: string } {
+  if (!condition || !condition.trim()) return { shouldRun: true };
+  const expr = condition.trim();
+  const lower = expr.toLowerCase();
+
+  if (lower === 'false' || lower === 'never' || lower === 'skip') {
+    return { shouldRun: false, reason: `literal "${expr}"` };
+  }
+  if (lower === 'true' || lower === 'always') {
+    return { shouldRun: true };
+  }
+
+  const existsMatch = expr.match(/^(!?)\s*exists\(\s*([a-zA-Z0-9_.-]+)\s*\)$/i);
+  if (existsMatch) {
+    const negate = existsMatch[1] === '!';
+    const val = resolveContextKey(existsMatch[2], ctx);
+    const present = val !== undefined && val !== null && String(val).trim() !== '';
+    const result = negate ? !present : present;
+    return {
+      shouldRun: result,
+      reason: result ? undefined : `exists(${existsMatch[2]}) is ${present}`,
+    };
+  }
+
+  const cmpMatch = expr.match(/^(.+?)\s*(===|!==|==|!=|>=|<=|>|<)\s*(.+)$/);
+  if (cmpMatch) {
+    const lhs = resolveOperand(cmpMatch[1], ctx);
+    const op = cmpMatch[2];
+    const rhs = resolveOperand(cmpMatch[3], ctx);
+
+    const lhsNum = typeof lhs === 'number' ? lhs : Number(lhs);
+    const rhsNum = typeof rhs === 'number' ? rhs : Number(rhs);
+    const bothNumeric =
+      lhs !== '' &&
+      rhs !== '' &&
+      lhs !== null &&
+      rhs !== null &&
+      lhs !== undefined &&
+      rhs !== undefined &&
+      typeof lhs !== 'boolean' &&
+      typeof rhs !== 'boolean' &&
+      Number.isFinite(lhsNum) &&
+      Number.isFinite(rhsNum);
+
+    let ok = false;
+    switch (op) {
+      case '==':
+      case '===':
+        ok = bothNumeric ? lhsNum === rhsNum : String(lhs ?? '') === String(rhs ?? '');
+        break;
+      case '!=':
+      case '!==':
+        ok = bothNumeric ? lhsNum !== rhsNum : String(lhs ?? '') !== String(rhs ?? '');
+        break;
+      case '>=':
+        ok = bothNumeric && lhsNum >= rhsNum;
+        break;
+      case '<=':
+        ok = bothNumeric && lhsNum <= rhsNum;
+        break;
+      case '>':
+        ok = bothNumeric && lhsNum > rhsNum;
+        break;
+      case '<':
+        ok = bothNumeric && lhsNum < rhsNum;
+        break;
+    }
+    return {
+      shouldRun: ok,
+      reason: ok ? undefined : `${String(lhs)} ${op} ${String(rhs)} is false`,
+    };
+  }
+
+  const singleVarMatch = expr.match(/^(!?)\s*\{\{\s*([a-zA-Z0-9_.-]+)\s*\}\}$/);
+  if (singleVarMatch) {
+    const negate = singleVarMatch[1] === '!';
+    const val = resolveContextKey(singleVarMatch[2], ctx);
+    const truthy =
+      val !== undefined &&
+      val !== null &&
+      val !== false &&
+      val !== 0 &&
+      String(val).trim() !== '' &&
+      String(val).trim().toLowerCase() !== 'false';
+    const result = negate ? !truthy : truthy;
+    return {
+      shouldRun: result,
+      reason: result ? undefined : `${singleVarMatch[2]}=${String(val)}`,
+    };
+  }
+
+  // Advisory prose (e.g. "Apply policy: ...") — do not block execution
+  return { shouldRun: true };
+}
+
+function isNonRetryableError(err: unknown): boolean {
+  if (err instanceof HttpError) return true;
+  const msg = err instanceof Error ? err.message : String(err);
+  return /SSRF Guard|Cycle protection|depth limit|Policy Blocked|Egress Policy|Four-Eyes|not configured|missing a target URL/i.test(
+    msg
+  );
+}
+
+async function runWithDeadline<T>(promise: Promise<T>, deadlineMs: number): Promise<T> {
+  const remaining = deadlineMs - Date.now();
+  if (remaining <= 0) {
+    throw new Error('Run execution deadline exceeded.');
+  }
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => {
+          reject(new Error('Run execution deadline exceeded.'));
+        }, remaining);
+        timer.unref();
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    const t = setTimeout(resolve, ms);
+    t.unref();
+  });
 }
 
 function interpolateString(template: string, ctx: ExecutionContext): string {
@@ -198,10 +399,6 @@ function extractEmailsFromField(raw: unknown): string[] {
   if (typeof raw !== 'string') return [];
   const matches = raw.match(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g);
   return matches ? matches.map((m) => m.trim().toLowerCase()) : [];
-}
-
-function isSafeExternalHttpUrl(rawUrl: string): boolean {
-  return isSafeOutboundUrl(rawUrl, { allowLocalhostForDemo: false });
 }
 
 function enrichEmailBody(
@@ -380,7 +577,7 @@ function runSpreadsheetReconciliation(
       const expected = parseNumeric(rowObj.LedgerAmount ?? rowObj.Expected ?? cols[1], 0);
       const actual = parseNumeric(rowObj.StatementAmount ?? rowObj.Actual ?? cols[2], 0);
       const variance = Number((actual - expected).toFixed(2));
-      const flagged = Math.abs(variance) >= threshold || Math.abs(variance) > 0.01;
+      const flagged = Math.abs(variance) >= threshold;
       return { row: idx + 1, ...rowObj, variance, flagged };
     });
     const flaggedRows = rows.filter((r) => r.flagged);
@@ -579,6 +776,13 @@ function evaluateObservedVariance(
   );
 }
 
+interface StepExecutionOutcome {
+  outputSummary: string;
+  artifacts: RunArtifact[];
+  contextPatch?: Record<string, unknown>;
+  awaitingWorkerJob?: DesktopWorkerJob;
+}
+
 async function executeStepCapability(
   db: ClonerDatabase,
   agent: AgentSpec,
@@ -591,7 +795,7 @@ async function executeStepCapability(
   actor: ActorContext,
   connector?: EnterpriseConnector,
   options: RunExecutionOptions = {}
-): Promise<{ outputSummary: string; artifacts: RunArtifact[]; contextPatch?: Record<string, unknown> }> {
+): Promise<StepExecutionOutcome> {
   const mcPolicy = db.getPolicy('pol_maker_checker_wire');
   const policyThreshold = mcPolicy?.thresholdAmount ?? 25_000;
 
@@ -776,7 +980,8 @@ async function executeStepCapability(
         };
       }
 
-      // Non-CoreBank thick-client desktop app -> enqueue a real DesktopWorkerJob in SQLite!
+      // Non-CoreBank thick-client desktop app -> enqueue a real DesktopWorkerJob in SQLite
+      // and pause this run waiting for the worker's /result callback!
       const script = buildDesktopAutomationScript(step, resolvedParams, null, mode);
       const workerJob = db.createWorkerJob({
         agentId: agent.id,
@@ -788,9 +993,9 @@ async function executeStepCapability(
       });
 
       return {
-        outputSummary: `Enqueued Desktop/VDI Worker Job ${workerJob.id} for ${appName} (${String(
+        outputSummary: `Dispatched to Desktop/VDI Worker (job ${workerJob.id}) for ${appName} (${String(
           resolvedParams.targetElement ?? step.title
-        )}) — status: ${workerJob.status}.`,
+        )}) — awaiting worker execution result.`,
         artifacts: [
           {
             label: `Desktop Worker Job (${workerJob.id})`,
@@ -806,6 +1011,7 @@ async function executeStepCapability(
         contextPatch: {
           worker_job_id: workerJob.id,
         },
+        awaitingWorkerJob: workerJob,
       };
     }
 
@@ -1009,6 +1215,16 @@ async function executeStepCapability(
             ? 'MEDIUM'
             : 'LOW';
 
+      const priorSanctions = ctx.stepOutputs.mcp_sanctions_screen_entity as
+        | { status?: unknown }
+        | undefined;
+      const sanctionsStatus: 'CLEAR' | 'REVIEW_REQUIRED' | 'PENDING_SCREENING' =
+        priorSanctions?.status === 'CLEAR'
+          ? 'CLEAR'
+          : priorSanctions?.status === 'REVIEW_REQUIRED'
+            ? 'REVIEW_REQUIRED'
+            : 'PENDING_SCREENING';
+
       if (mode === 'live') {
         const filedCase = db.insertComplianceCase({
           wireRef,
@@ -1016,13 +1232,17 @@ async function executeStepCapability(
           varianceAmount,
           severity,
           status: 'OPEN_PENDING_REVIEW',
-          sanctionsScreenResult: 'CLEAR',
+          sanctionsScreenResult: sanctionsStatus,
           filedBy: `${agent.name} (${agent.codename})`,
           summary: `Tier-2 Compliance Exception filed for wire ${wireRef} (${counterparty}): settlement variance $${varianceAmount.toLocaleString('en-US')}${
             ctx.stepOutputs.hold_reference
               ? `; CoreBank hold ${String(ctx.stepOutputs.hold_reference)} active`
               : ''
-          }. OFAC/EU/UN screening returned CLEAR.`,
+          }. Sanctions screening status: ${sanctionsStatus}${
+            sanctionsStatus === 'PENDING_SCREENING'
+              ? ' (awaiting external OFAC/EU/UN screening connector)'
+              : ''
+          }.`,
         });
 
         return {
@@ -1039,12 +1259,12 @@ async function executeStepCapability(
               content: script,
             },
           ],
-          contextPatch: { case_id: filedCase.caseId },
+          contextPatch: { case_id: filedCase.caseId, sanctions_status: sanctionsStatus },
         };
       }
 
       return {
-        outputSummary: `Dry-Run Compliance Portal Sequence for ${appName}: validated exception case payload for ${wireRef} (${counterparty}, severity ${severity}).`,
+        outputSummary: `Dry-Run Compliance Portal Sequence for ${appName}: validated exception case payload for ${wireRef} (${counterparty}, severity ${severity}, sanctions: ${sanctionsStatus}).`,
         artifacts: [
           {
             label: `Dry-Run Compliance Case Payload (${wireRef})`,
@@ -1056,7 +1276,7 @@ async function executeStepCapability(
                 counterparty,
                 varianceAmount,
                 severity,
-                sanctionsScreenResult: 'CLEAR',
+                sanctionsScreenResult: sanctionsStatus,
               },
               null,
               2
@@ -1086,6 +1306,32 @@ async function executeStepCapability(
       const preview = formatEmailPreview({ ...resolvedParams, subject }, fromAddr, body);
 
       if (mode === 'live') {
+        const hasSmtp = Boolean(settings.smtpHost && settings.smtpUser && settings.smtpPass);
+        let smtpNote = '';
+        if (hasSmtp) {
+          const transporter = nodemailer.createTransport({
+            host: settings.smtpHost,
+            port: settings.smtpPort ?? 587,
+            secure: (settings.smtpPort ?? 587) === 465,
+            auth: { user: settings.smtpUser, pass: settings.smtpPass },
+            connectionTimeout: 10_000,
+            greetingTimeout: 10_000,
+            socketTimeout: 15_000,
+          });
+          try {
+            const info = await transporter.sendMail({
+              from: fromAddr,
+              to,
+              cc,
+              subject,
+              text: body,
+            });
+            smtpNote = ` + SMTP relayed (${info.messageId})`;
+          } finally {
+            transporter.close();
+          }
+        }
+
         const sentMail = db.insertSentMail({
           from: fromAddr,
           to,
@@ -1096,36 +1342,21 @@ async function executeStepCapability(
           severity: 'urgent',
         });
 
-        let smtpNote = '';
-        if (settings.smtpHost && settings.smtpUser && settings.smtpPass) {
-          try {
-            const transporter = nodemailer.createTransport({
-              host: settings.smtpHost,
-              port: settings.smtpPort ?? 587,
-              secure: (settings.smtpPort ?? 587) === 465,
-              auth: { user: settings.smtpUser, pass: settings.smtpPass },
-            });
-            const info = await transporter.sendMail({
-              from: fromAddr,
-              to,
-              cc,
-              subject,
-              text: body,
-            });
-            smtpNote = ` + SMTP relayed (${info.messageId})`;
-          } catch (err) {
-            const msg = err instanceof Error ? err.message : String(err);
-            smtpNote = ` (SMTP relay skipped: ${msg})`;
-          }
-        }
+        const deliveryLabel = hasSmtp
+          ? `Live Enterprise Mail Dispatched (${sentMail.id}): Delivered escalation email to ${to} in Meridian Mail Sent folder${smtpNote}.`
+          : `[SANDBOX MAIL] Persisted escalation email (${sentMail.id}) to ${to} in Meridian Mail Sent folder (no external SMTP relay configured).`;
 
         return {
-          outputSummary: `Live Enterprise Mail Dispatched (${sentMail.id}): Delivered escalation email to ${to} in Meridian Mail Sent folder${smtpNote}.`,
+          outputSummary: deliveryLabel,
           artifacts: [
             {
-              label: `Dispatched Enterprise Email (${sentMail.id})`,
+              label: hasSmtp
+                ? `Dispatched Enterprise Email (${sentMail.id})`
+                : `Sandbox Email Record (${sentMail.id})`,
               type: 'email_preview',
-              content: `${preview}\n\n[Persisted in Meridian Enterprise Mail Sent Folder — ID: ${sentMail.id}${smtpNote}]`,
+              content: `${preview}\n\n[Persisted in Meridian Enterprise Mail Sent Folder — ID: ${sentMail.id}${
+                smtpNote || ' (local sandbox only — no SMTP configured)'
+              }]`,
             },
           ],
           contextPatch: { sent_mail_id: sentMail.id },
@@ -1133,7 +1364,7 @@ async function executeStepCapability(
       }
 
       return {
-        outputSummary: `Dry-run email preview rendered for ${to} ("${subject}") — egress domain policy verified.`,
+        outputSummary: `[DRY-RUN] Email preview rendered for ${to} ("${subject}") — egress domain policy verified.`,
         artifacts: [
           {
             label: 'Email Preview (Dry-Run)',
@@ -1148,12 +1379,12 @@ async function executeStepCapability(
       const script = buildMobileAutomationScript(step, resolvedParams);
       const appName = String(resolvedParams.appName ?? 'Mobile App');
       return {
-        outputSummary: `Executed mobile bridge protocol for ${appName} (${String(
+        outputSummary: `[SIMULATED] Generated mobile bridge automation plan for ${appName} (${String(
           resolvedParams.verificationMode ?? 'Assisted'
-        )}).`,
+        )}) — no live mobile device bridge connected.`,
         artifacts: [
           {
-            label: `Mobile Bridge Script — ${appName}`,
+            label: `Simulated Mobile Bridge Script — ${appName}`,
             type: 'script',
             content: script,
           },
@@ -1162,64 +1393,110 @@ async function executeStepCapability(
     }
 
     case 'http.request': {
-      const url = String(resolvedParams.url ?? '');
+      const url = String(resolvedParams.url ?? '').trim();
       const method = String(resolvedParams.method ?? 'POST').toUpperCase();
 
-      if (mode === 'live' && isSafeExternalHttpUrl(url)) {
-        try {
-          const safeUrl = await assertSafeOutboundUrlAsync(url, {
-            allowLocalhostForDemo: false,
-          });
-          const res = await fetch(safeUrl.toString(), {
-            method,
-            redirect: 'error',
-            headers: (resolvedParams.headers as Record<string, string>) ?? {
-              'Content-Type': 'application/json',
+      if (url.startsWith('sandbox://')) {
+        return {
+          outputSummary: `[SIMULATED SANDBOX] HTTP ${method} request to ${url} (local sandbox target; no external network call made).`,
+          artifacts: [
+            {
+              label: 'Simulated Sandbox HTTP Specification',
+              type: 'json',
+              content: JSON.stringify(
+                { simulated: true, mode, method, url, payload: resolvedParams.body },
+                null,
+                2
+              ),
             },
-            body:
-              method === 'GET' || method === 'HEAD'
-                ? undefined
-                : JSON.stringify(resolvedParams.body ?? {}),
-            signal: AbortSignal.timeout(10_000),
-          });
-          const responseText = await res.text().catch(() => '');
-          return {
-            outputSummary: `Live HTTP ${method} ${url} returned status ${res.status}.`,
-            artifacts: [
-              {
-                label: `HTTP ${res.status} Response`,
-                type: 'http_response',
-                content: `HTTP ${res.status} ${res.statusText}\nURL: ${url}\n\n${responseText.slice(
-                  0,
-                  2000
-                )}`,
-              },
-            ],
-          };
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
-          return {
-            outputSummary: `Live HTTP ${method} ${url} failed (${msg}).`,
-            artifacts: [
-              {
-                label: 'HTTP Request Failure Log',
-                type: 'http_response',
-                content: `Request: ${method} ${url}\nError: ${msg}`,
-              },
-            ],
-          };
+          ],
+        };
+      }
+
+      if (!url) {
+        if (mode === 'live') {
+          throw new Error(`Live HTTP ${method} step is missing a target URL.`);
         }
+        return {
+          outputSummary: `[DRY-RUN / SIMULATED] HTTP ${method} request has no URL configured.`,
+          artifacts: [
+            {
+              label: 'Dry-Run HTTP Request Specification',
+              type: 'json',
+              content: JSON.stringify(
+                { simulated: true, mode, method, url: '', payload: resolvedParams.body },
+                null,
+                2
+              ),
+            },
+          ],
+        };
+      }
+
+      // Always enforce SSRF Guard synchronously for both dry_run and live!
+      const validatedUrl = assertSafeOutboundUrl(url, { allowLocalhostForDemo: false });
+
+      if (mode === 'live') {
+        const safeUrl = await assertSafeOutboundUrlAsync(validatedUrl.toString(), {
+          allowLocalhostForDemo: false,
+        });
+        const res = await fetch(safeUrl.toString(), {
+          method,
+          redirect: 'error',
+          headers: (resolvedParams.headers as Record<string, string>) ?? {
+            'Content-Type': 'application/json',
+          },
+          body:
+            method === 'GET' || method === 'HEAD'
+              ? undefined
+              : JSON.stringify(resolvedParams.body ?? {}),
+          signal: AbortSignal.timeout(10_000),
+        });
+        const responseText = await res.text().catch(() => '');
+        if (!res.ok) {
+          throw new Error(
+            `Live HTTP ${method} ${url} failed with HTTP ${res.status} ${res.statusText}: ${responseText.slice(
+              0,
+              300
+            )}`
+          );
+        }
+        return {
+          outputSummary: `Live HTTP ${method} ${url} succeeded with status ${res.status}.`,
+          artifacts: [
+            {
+              label: `HTTP ${res.status} Response`,
+              type: 'http_response',
+              content: `HTTP ${res.status} ${res.statusText}\nURL: ${url}\n\n${responseText.slice(
+                0,
+                2000
+              )}`,
+            },
+          ],
+          contextPatch: {
+            http_status: res.status,
+            http_response_preview: responseText.slice(0, 500),
+          },
+        };
       }
 
       return {
-        outputSummary: `${
-          mode === 'live' ? 'Simulated internal/sandbox' : 'Dry-run verified'
-        } HTTP ${method} request to ${url || '(no URL configured)'}.`,
+        outputSummary: `[DRY-RUN / SIMULATED] Verified SSRF-safe HTTP ${method} target ${validatedUrl.toString()} (no outbound request sent).`,
         artifacts: [
           {
-            label: 'HTTP Request Specification',
+            label: 'Dry-Run HTTP Request Specification',
             type: 'json',
-            content: JSON.stringify({ mode, method, url, payload: resolvedParams.body }, null, 2),
+            content: JSON.stringify(
+              {
+                simulated: true,
+                mode,
+                method,
+                url: validatedUrl.toString(),
+                payload: resolvedParams.body,
+              },
+              null,
+              2
+            ),
           },
         ],
       };
@@ -1229,18 +1506,20 @@ async function executeStepCapability(
       const filePath = String(resolvedParams.filePath ?? 'document.pdf');
       const op = String(resolvedParams.operation ?? 'archive_evidence');
       const manifest = {
+        simulated: true,
         operation: op,
         filePath,
         referenceId: resolvedParams.referenceId ?? ctx.inputs.reference_id ?? 'REF-001',
-        checksumVerified: true,
+        checksumVerified: false,
+        note: 'Simulated manifest only — no local filesystem I/O was executed.',
         timestamp: new Date().toISOString(),
         mode,
       };
       return {
-        outputSummary: `Document operation "${op}" completed for ${filePath}.`,
+        outputSummary: `[SIMULATED] Prepared document operation "${op}" manifest for ${filePath} (no local filesystem I/O performed).`,
         artifacts: [
           {
-            label: `File Operation Manifest (${filePath})`,
+            label: `Simulated File Operation Manifest (${filePath})`,
             type: 'json',
             content: JSON.stringify(manifest, null, 2),
           },
@@ -1271,17 +1550,14 @@ async function executeStepCapability(
       };
 
       if (mode === 'live' && getEffectiveProvider(settings).provider !== 'local') {
-        const aiDecision = await callStructuredAI<{
-          decision?: string;
-          rationale?: string;
-          confidence?: number;
-        }>({
+        const aiDecision = await callStructuredAI({
           settings,
           systemPrompt: agent.systemPrompt,
           userPrompt: `Evaluate workflow decision step "${step.title}" with inputs: ${JSON.stringify(
             resolvedParams
           )}. Respond ONLY with JSON: { "decision": "string", "rationale": "string", "confidence": number }.`,
           maxTokens: 512,
+          schema: llmReasonDecisionSchema,
         });
         if (aiDecision?.data?.decision) {
           decisionPayload = {
@@ -1680,6 +1956,7 @@ async function executeStepCapability(
     case 'schedule.cron':
     default: {
       const payload = {
+        simulated: true,
         channel: String(resolvedParams.channel ?? '#treasury-dual-control'),
         message: String(resolvedParams.message ?? `Completed ${step.title}`),
         severity: String(resolvedParams.severity ?? 'info'),
@@ -1687,10 +1964,10 @@ async function executeStepCapability(
         mode,
       };
       return {
-        outputSummary: `Notification prepared for ${payload.channel}: ${payload.message}`,
+        outputSummary: `[SIMULATED] Notification payload prepared for ${payload.channel}: ${payload.message}`,
         artifacts: [
           {
-            label: `Notification Artifact (${payload.channel})`,
+            label: `Simulated Notification Artifact (${payload.channel})`,
             type: 'json',
             content: JSON.stringify(payload, null, 2),
           },
@@ -1700,27 +1977,90 @@ async function executeStepCapability(
   }
 }
 
-async function advanceRunExecution(
-  db: ClonerDatabase,
-  agent: AgentSpec,
-  run: AgentRun,
-  startIndex: number,
-  skipApprovalAtStartIndex: boolean,
-  settings: InternalSettings,
-  actor: ActorContext,
-  options: RunExecutionOptions = {}
-): Promise<AgentRun> {
-  const ctx = buildEffectiveContext(agent, run.inputs, run.steps);
+interface AdvanceRunParams {
+  db: ClonerDatabase;
+  agent: AgentSpec;
+  blueprint: AgentBlueprintStep[];
+  run: AgentRun;
+  startIndex: number;
+  skipApprovalAtStartIndex: boolean;
+  settings: InternalSettings;
+  actor: ActorContext;
+  persistedContext?: Record<string, unknown>;
+  deadlineAt: string;
+  options?: RunExecutionOptions;
+}
+
+async function advanceRunExecution(params: AdvanceRunParams): Promise<AgentRun> {
+  const {
+    db,
+    agent,
+    blueprint,
+    run,
+    startIndex,
+    skipApprovalAtStartIndex,
+    settings,
+    actor,
+    persistedContext,
+    deadlineAt,
+    options = {},
+  } = params;
+
+  const ctx = buildEffectiveContext(agent, run.inputs, run.steps, persistedContext);
   const connectors = db.listConnectors();
   const mcPolicy = db.getPolicy('pol_maker_checker_wire');
   const egressPolicy = db.getPolicy('pol_email_domains');
+  const deadlineMs = Date.parse(deadlineAt) || Date.now() + DEFAULT_RUN_TIMEOUT_MS;
 
-  for (let i = startIndex; i < agent.blueprint.length; i++) {
-    const bpStep = agent.blueprint[i];
-    const stepLog = run.steps[i];
+  for (let i = startIndex; i < blueprint.length; i++) {
+    const bpStep = blueprint[i];
+    // Match step log by immutable stepId (never rely solely on mutable array index)
+    const stepLog = run.steps.find((s) => s.stepId === bpStep.id) ?? run.steps[i];
     if (!stepLog) continue;
 
-    const resolvedParams = interpolateValue(bpStep.actionParams, ctx) as Record<string, unknown>;
+    // 0a. Enforce per-run deadline before starting next step
+    if (Date.now() >= deadlineMs) {
+      const finishedAt = new Date().toISOString();
+      const timeoutMsg = `Run timed out after exceeding execution deadline (${deadlineAt}).`;
+      stepLog.status = 'failed';
+      stepLog.finishedAt = finishedAt;
+      stepLog.outputSummary = timeoutMsg;
+      run.status = 'failed';
+      run.finishedAt = finishedAt;
+      run.summary = `Timed out at Step ${bpStep.order} ("${bpStep.title}"): ${timeoutMsg}`;
+      appendAudit(db, {
+        actorId: actor.id,
+        actorName: actor.name,
+        actorRole: actor.role,
+        appSource: 'runtime',
+        action: 'agent_run.timeout',
+        resourceType: 'run',
+        resourceId: run.id,
+        summary: `${agent.name}: ${timeoutMsg}`,
+        outcome: 'blocked',
+        metadata: { agentId: agent.id, stepId: bpStep.id, stepOrder: bpStep.order, deadlineAt },
+      });
+      return db.saveAgentRun(run, { executionContext: ctx.stepOutputs, waitingJobId: null });
+    }
+
+    // 0b. Evaluate structured step condition (if any) before running
+    const condEval = evaluateStepCondition(bpStep.condition, ctx);
+    if (!condEval.shouldRun) {
+      const skippedAt = new Date().toISOString();
+      stepLog.status = 'skipped';
+      stepLog.startedAt = stepLog.startedAt ?? skippedAt;
+      stepLog.finishedAt = skippedAt;
+      stepLog.durationMs = 0;
+      stepLog.outputSummary = `Skipped: condition "${bpStep.condition}" evaluated to false${
+        condEval.reason ? ` (${condEval.reason})` : ''
+      }.`;
+      db.saveAgentRun(run, { executionContext: ctx.stepOutputs });
+      continue;
+    }
+
+    const rawActionParams =
+      bpStep.actionParams && typeof bpStep.actionParams === 'object' ? bpStep.actionParams : {};
+    const resolvedParams = interpolateValue(rawActionParams, ctx) as Record<string, unknown>;
     const stepStartMs = Date.now();
     stepLog.startedAt = stepLog.startedAt ?? new Date(stepStartMs).toISOString();
     stepLog.inputSnapshot = resolvedParams;
@@ -1778,7 +2118,7 @@ async function advanceRunExecution(
         },
       });
 
-      return db.saveAgentRun(run);
+      return db.saveAgentRun(run, { executionContext: ctx.stepOutputs, waitingJobId: null });
     }
 
     // 2. Evaluate Email Egress Domain Policy (pol_email_domains) BEFORE sending or approving
@@ -1849,7 +2189,7 @@ async function advanceRunExecution(
           },
         });
 
-        return db.saveAgentRun(run);
+        return db.saveAgentRun(run, { executionContext: ctx.stepOutputs, waitingJobId: null });
       }
     }
 
@@ -1893,7 +2233,7 @@ async function advanceRunExecution(
       stepLog.outputSummary = `Paused at maker-checker approval gate for "${bpStep.title}" (${stepLog.policyTriggered}).`;
 
       run.status = 'awaiting_approval';
-      run.summary = `Paused at Step ${bpStep.order}/${agent.blueprint.length} ("${bpStep.title}") awaiting independent Checker countersignature.`;
+      run.summary = `Paused at Step ${bpStep.order}/${blueprint.length} ("${bpStep.title}") awaiting independent Checker countersignature.`;
 
       appendAudit(db, {
         actorId: actor.id,
@@ -1915,35 +2255,91 @@ async function advanceRunExecution(
         },
       });
 
-      return db.saveAgentRun(run);
+      // Persist full ctx.stepOutputs so {{vars}} survive the approval pause!
+      return db.saveAgentRun(run, {
+        executionContext: ctx.stepOutputs,
+        waitingJobId: null,
+      });
     }
 
-    // 4. Execute step capability (real stateful bank-ops execution in Live Mode!)
+    // 4. Execute step capability with deadline enforcement and onError/maxRetries handling
     stepLog.status = 'running';
-    db.saveAgentRun(run);
+    db.saveAgentRun(run, { executionContext: ctx.stepOutputs });
 
-    try {
-      const outcome = await executeStepCapability(
-        db,
-        agent,
-        run.id,
-        bpStep,
-        resolvedParams,
-        run.mode,
-        ctx,
-        settings,
-        actor,
-        connector,
-        options
-      );
+    const onError = bpStep.onError ?? 'abort';
+    const maxRetries =
+      onError === 'retry' ? Math.max(0, Math.min(5, Math.round(bpStep.maxRetries ?? 2))) : 0;
+    const baseBackoffMs = process.env.VITEST || process.env.NODE_ENV === 'test' ? 10 : 250;
+
+    let outcome: StepExecutionOutcome | undefined;
+    let lastError: unknown;
+    let attemptsMade = 0;
+
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      attemptsMade = attempt + 1;
+      try {
+        const remainingTimeout = Math.max(1_000, deadlineMs - Date.now());
+        outcome = await runWithDeadline(
+          executeStepCapability(
+            db,
+            agent,
+            run.id,
+            bpStep,
+            resolvedParams,
+            run.mode,
+            ctx,
+            settings,
+            actor,
+            connector,
+            { ...options, timeoutMs: remainingTimeout }
+          ),
+          deadlineMs
+        );
+        lastError = undefined;
+        break;
+      } catch (err) {
+        lastError = err;
+        if (attempt < maxRetries && !isNonRetryableError(err) && Date.now() < deadlineMs) {
+          const delay = Math.min(baseBackoffMs * 2 ** attempt, Math.max(0, deadlineMs - Date.now()));
+          if (delay > 0) {
+            await sleepMs(delay);
+          }
+          continue;
+        }
+        break;
+      }
+    }
+
+    if (outcome) {
+      // Desktop thick-client dispatch: pause run in `running` state awaiting worker /result!
+      if (outcome.awaitingWorkerJob) {
+        const job = outcome.awaitingWorkerJob;
+        stepLog.status = 'running';
+        stepLog.outputSummary = outcome.outputSummary;
+        stepLog.artifacts = outcome.artifacts;
+        if (outcome.contextPatch) {
+          Object.assign(ctx.stepOutputs, outcome.contextPatch);
+        }
+        run.status = 'running';
+        run.summary = `Dispatched Step ${bpStep.order}/${blueprint.length} ("${bpStep.title}") to Desktop/VDI Worker (job ${job.id}) — awaiting worker result.`;
+        return db.saveAgentRun(run, {
+          executionContext: ctx.stepOutputs,
+          waitingJobId: job.id,
+        });
+      }
+
       const finishedMs = Date.now();
       stepLog.status = 'completed';
       stepLog.finishedAt = new Date(finishedMs).toISOString();
       stepLog.durationMs = Math.max(12, finishedMs - stepStartMs);
-      stepLog.outputSummary = outcome.outputSummary;
+      stepLog.outputSummary =
+        attemptsMade > 1
+          ? `${outcome.outputSummary} (succeeded on attempt ${attemptsMade})`
+          : outcome.outputSummary;
       stepLog.artifacts = outcome.artifacts;
 
-      ctx.stepOutputs[`step_${bpStep.order}_summary`] = outcome.outputSummary;
+      ctx.stepOutputs[`step_${bpStep.order}_summary`] = stepLog.outputSummary;
+      ctx.stepOutputs[bpStep.id] = stepLog.outputSummary;
       if (outcome.contextPatch) {
         Object.assign(ctx.stepOutputs, outcome.contextPatch);
         if (typeof outcome.contextPatch.wire_ref === 'string') {
@@ -1957,43 +2353,100 @@ async function advanceRunExecution(
         }
       }
 
-      db.saveAgentRun(run);
-    } catch (err) {
-      const finishedMs = Date.now();
-      const errMsg = err instanceof Error ? err.message : String(err);
-      stepLog.status = 'failed';
-      stepLog.finishedAt = new Date(finishedMs).toISOString();
-      stepLog.durationMs = Math.max(12, finishedMs - stepStartMs);
-      stepLog.outputSummary = `Step failed: ${errMsg}`;
-      run.status = 'failed';
-      run.finishedAt = stepLog.finishedAt;
-      run.summary = `Run failed at Step ${bpStep.order} ("${bpStep.title}"): ${errMsg}`;
+      db.saveAgentRun(run, { executionContext: ctx.stepOutputs, waitingJobId: null });
+      continue;
+    }
 
+    // Step failed after exhausting retries — apply onError policy
+    const finishedMs = Date.now();
+    const finishedAt = new Date(finishedMs).toISOString();
+    const errMsg = lastError instanceof Error ? lastError.message : String(lastError);
+
+    if (onError === 'skip' && !isNonRetryableError(lastError)) {
+      stepLog.status = 'skipped';
+      stepLog.finishedAt = finishedAt;
+      stepLog.durationMs = Math.max(12, finishedMs - stepStartMs);
+      stepLog.outputSummary = `Skipped after error (onError=skip): ${errMsg}`;
       appendAudit(db, {
         actorId: actor.id,
         actorName: actor.name,
         actorRole: actor.role,
         appSource: 'runtime',
-        action: 'agent_run.failed',
+        action: 'agent_run.step_skipped',
         resourceType: 'run',
         resourceId: run.id,
-        summary: `${agent.name} failed at Step ${bpStep.order} ("${bpStep.title}"): ${errMsg}`,
-        outcome: 'blocked',
-        metadata: { agentId: agent.id, stepOrder: bpStep.order, error: errMsg },
+        summary: `${agent.name} skipped Step ${bpStep.order} ("${bpStep.title}") after error: ${errMsg}`,
+        outcome: 'warning',
+        metadata: { agentId: agent.id, stepId: bpStep.id, stepOrder: bpStep.order, error: errMsg },
       });
-
-      return db.saveAgentRun(run);
+      db.saveAgentRun(run, { executionContext: ctx.stepOutputs, waitingJobId: null });
+      continue;
     }
+
+    if (onError === 'ask_human' && !isNonRetryableError(lastError)) {
+      stepLog.status = 'awaiting_approval';
+      stepLog.policyTriggered = 'onError: ask_human';
+      stepLog.approvalPrompt = `Step ${bpStep.order} ("${bpStep.title}") failed with error: ${errMsg}. Approve to retry/continue or reject to cancel the run.`;
+      stepLog.outputSummary = `Paused for human intervention after error: ${errMsg}`;
+      run.status = 'awaiting_approval';
+      run.summary = `Paused at Step ${bpStep.order}/${blueprint.length} ("${bpStep.title}") for human intervention after error: ${errMsg}`;
+      appendAudit(db, {
+        actorId: actor.id,
+        actorName: actor.name,
+        actorRole: actor.role,
+        appSource: 'runtime',
+        action: 'approval.error_escalation',
+        resourceType: 'approval',
+        resourceId: run.id,
+        summary: `${agent.name} escalated Step ${bpStep.order} error to human review: ${errMsg}`,
+        outcome: 'warning',
+        metadata: { agentId: agent.id, stepId: bpStep.id, stepOrder: bpStep.order, error: errMsg },
+      });
+      return db.saveAgentRun(run, { executionContext: ctx.stepOutputs, waitingJobId: null });
+    }
+
+    stepLog.status = 'failed';
+    stepLog.finishedAt = finishedAt;
+    stepLog.durationMs = Math.max(12, finishedMs - stepStartMs);
+    stepLog.outputSummary =
+      attemptsMade > 1
+        ? `Step failed after ${attemptsMade} attempt(s): ${errMsg}`
+        : `Step failed: ${errMsg}`;
+    run.status = 'failed';
+    run.finishedAt = finishedAt;
+    run.summary = `Run failed at Step ${bpStep.order} ("${bpStep.title}"): ${errMsg}`;
+
+    appendAudit(db, {
+      actorId: actor.id,
+      actorName: actor.name,
+      actorRole: actor.role,
+      appSource: 'runtime',
+      action: 'agent_run.failed',
+      resourceType: 'run',
+      resourceId: run.id,
+      summary: `${agent.name} failed at Step ${bpStep.order} ("${bpStep.title}"): ${errMsg}`,
+      outcome: 'blocked',
+      metadata: {
+        agentId: agent.id,
+        stepId: bpStep.id,
+        stepOrder: bpStep.order,
+        attempts: attemptsMade,
+        error: errMsg,
+      },
+    });
+
+    return db.saveAgentRun(run, { executionContext: ctx.stepOutputs, waitingJobId: null });
   }
 
   run.status = 'completed';
   run.finishedAt = new Date().toISOString();
   const approvedCount = run.steps.filter((s) => s.approvalDecision?.approved).length;
+  const skippedCount = run.steps.filter((s) => s.status === 'skipped').length;
   run.summary = `Completed all ${run.steps.length} steps in ${
     run.mode === 'live' ? 'LIVE' : 'DRY-RUN'
   } mode${
     approvedCount > 0 ? ` with ${approvedCount} dual-control approval sign-off(s)` : ''
-  }.`;
+  }${skippedCount > 0 ? ` (${skippedCount} skipped)` : ''}.`;
 
   appendAudit(db, {
     actorId: actor.id,
@@ -2010,12 +2463,13 @@ async function advanceRunExecution(
       mode: run.mode,
       stepsCompleted: run.steps.length,
       approvedCount,
+      skippedCount,
       holdReference: ctx.stepOutputs.hold_reference,
       caseId: ctx.stepOutputs.case_id,
     },
   });
 
-  return db.saveAgentRun(run);
+  return db.saveAgentRun(run, { executionContext: ctx.stepOutputs, waitingJobId: null });
 }
 
 export async function startAgentRun(
@@ -2026,15 +2480,36 @@ export async function startAgentRun(
   actor: ActorContext = DEFAULT_ACTOR,
   options: RunExecutionOptions = {}
 ): Promise<AgentRun> {
-  const startedAt = new Date().toISOString();
+  // Enforce lifecycle & status gates before executing
+  if (agent.status === 'paused') {
+    throw new HttpError(
+      409,
+      `Agent "${agent.name}" is currently paused and cannot be executed until reactivated.`
+    );
+  }
+  if (payload.mode === 'live' && (agent.environment !== 'production' || agent.status !== 'active')) {
+    throw new HttpError(
+      403,
+      `Live execution requires agent "${agent.name}" to be active in PRODUCTION (current environment="${agent.environment}", status="${agent.status}"). Promote via Four-Eyes approval or run in dry_run mode.`
+    );
+  }
+
+  const blueprintSnapshot: AgentBlueprintStep[] = Array.isArray(agent.blueprint)
+    ? structuredClone(agent.blueprint)
+    : [];
+  const startedMs = Date.now();
+  const startedAt = new Date(startedMs).toISOString();
+  const timeoutMs = Math.max(500, options.timeoutMs ?? DEFAULT_RUN_TIMEOUT_MS);
+  const deadlineAt = new Date(startedMs + timeoutMs).toISOString();
   const connectors = db.listConnectors();
 
-  const initialSteps: RunStepLog[] = agent.blueprint.map((bp) => {
-    const conn = resolveStepConnector(bp, bp.actionParams, connectors);
+  const initialSteps: RunStepLog[] = blueprintSnapshot.map((bp, idx) => {
+    const safeParams = bp.actionParams && typeof bp.actionParams === 'object' ? bp.actionParams : {};
+    const conn = resolveStepConnector(bp, safeParams, connectors);
     return {
-      stepId: bp.id,
-      order: bp.order,
-      title: bp.title,
+      stepId: bp.id || createId('bps'),
+      order: typeof bp.order === 'number' ? bp.order : idx + 1,
+      title: bp.title || `Step ${idx + 1}`,
       capability: bp.capability,
       connectorName: conn?.name,
       status: 'pending',
@@ -2055,7 +2530,13 @@ export async function startAgentRun(
     startedAt,
   };
 
-  db.saveAgentRun(run);
+  db.saveAgentRun(run, {
+    initiatedById: actor.id,
+    blueprintSnapshot,
+    executionContext: {},
+    deadlineAt,
+    waitingJobId: null,
+  });
 
   appendAudit(db, {
     actorId: actor.id,
@@ -2073,10 +2554,23 @@ export async function startAgentRun(
       mode: payload.mode,
       delegationDepth: options.delegationDepth ?? 0,
       parentRunId: options.parentRunId,
+      deadlineAt,
     },
   });
 
-  return advanceRunExecution(db, agent, run, 0, false, settings, actor, options);
+  return advanceRunExecution({
+    db,
+    agent,
+    blueprint: blueprintSnapshot,
+    run,
+    startIndex: 0,
+    skipApprovalAtStartIndex: false,
+    settings,
+    actor,
+    persistedContext: {},
+    deadlineAt,
+    options,
+  });
 }
 
 export async function decideRunApproval(
@@ -2097,37 +2591,46 @@ export async function decideRunApproval(
     throw new HttpError(404, 'Agent run not found');
   }
 
-  const awaitingIndex = run.steps.findIndex((s) => s.status === 'awaiting_approval');
-  if (awaitingIndex === -1) {
+  const awaitingStepIndex = run.steps.findIndex((s) => s.status === 'awaiting_approval');
+  if (awaitingStepIndex === -1) {
     throw new HttpError(400, 'This run does not have a step awaiting human approval');
   }
 
-  const allowBodyOverride =
-    getAuthMode() !== 'enforced' && !actor.authenticated && actor.authSource !== 'cookie';
-  const approverName =
-    allowBodyOverride && decision.approverName?.trim()
-      ? decision.approverName.trim()
-      : actor.name;
-  const approverRole: UserRole =
-    allowBodyOverride && decision.approverRole ? decision.approverRole : actor.role;
+  // Always derive approver identity strictly from verified actor context (never from untrusted body fields).
+  const approverId = actor.id;
+  const approverName = actor.name;
+  const approverRole: UserRole = actor.role;
   const effectiveActor: ActorContext = {
-    id: actor.id,
+    id: approverId,
     name: approverName,
     role: approverRole,
+    email: actor.email,
+    authenticated: actor.authenticated,
+    authSource: actor.authSource,
   };
 
-  const targetStep = run.steps[awaitingIndex];
-  const securityConfig = db.getSecurityConfig();
+  const targetStep = run.steps[awaitingStepIndex];
+  const runtime = db.getRunRuntimeState(run.id);
+  const blueprint = runtime?.blueprintSnapshot ?? agent.blueprint;
+  const bpIndex = blueprint.findIndex((b) => b.id === targetStep.stepId);
+  const resumeIndex = bpIndex !== -1 ? bpIndex : awaitingStepIndex;
 
-  // Four-Eyes Separation of Duties Enforcement
-  if (decision.approved && securityConfig.fourEyesEnforced) {
+  const securityConfig = db.getSecurityConfig();
+  const mcPolicy = db.getPolicy('pol_maker_checker_wire');
+  const requireFourEyes =
+    securityConfig.fourEyesEnforced || Boolean(mcPolicy?.enabled && mcPolicy.requireFourEyes);
+
+  // Four-Eyes Separation of Duties Enforcement (ID-based, NO admin self-approval exemption)
+  if (decision.approved && requireFourEyes) {
     const isForbiddenRole = approverRole === 'maker' || approverRole === 'auditor';
-    const isSelfApproval =
-      Boolean(run.initiatedBy) && approverName === run.initiatedBy && approverRole !== 'admin';
+    const initiatedById = runtime?.initiatedById;
+    const isSelfApproval = initiatedById
+      ? approverId === initiatedById
+      : Boolean(run.initiatedBy) && approverName === run.initiatedBy;
 
     if (isForbiddenRole || isSelfApproval) {
       const initiator = run.initiatedBy ?? approverName;
-      const violationMsg = `Four-Eyes Separation of Duties violation: Maker '${initiator}' cannot self-approve a dual-control checkpoint. Switch to a Checker or Admin to countersign.`;
+      const violationMsg = `Four-Eyes Separation of Duties violation: '${initiator}' cannot self-approve a dual-control checkpoint (and Makers/Auditors cannot approve). Switch to an independent Checker or Admin to countersign.`;
 
       appendAudit(db, {
         actorId: effectiveActor.id,
@@ -2144,7 +2647,9 @@ export async function decideRunApproval(
           runId: run.id,
           stepId: targetStep.stepId,
           initiatedBy: run.initiatedBy,
+          initiatedById,
           attemptedBy: approverName,
+          attemptedById: approverId,
           attemptedRole: approverRole,
         },
       });
@@ -2162,6 +2667,7 @@ export async function decideRunApproval(
         agentId: agent.id,
         stepId: targetStep.stepId,
         approved: decision.approved,
+        decidedById: approverId,
         decidedBy: approverName,
         decidedRole: approverRole,
         decidedAt,
@@ -2186,7 +2692,7 @@ export async function decideRunApproval(
       decision.note?.trim() ? `: "${decision.note.trim()}"` : '.'
     }`;
 
-    for (let i = awaitingIndex + 1; i < run.steps.length; i++) {
+    for (let i = awaitingStepIndex + 1; i < run.steps.length; i++) {
       if (run.steps[i].status === 'pending') {
         run.steps[i].status = 'skipped';
         run.steps[i].outputSummary = 'Skipped because an earlier approval checkpoint was rejected.';
@@ -2218,7 +2724,7 @@ export async function decideRunApproval(
       },
     });
 
-    return db.saveAgentRun(run);
+    return db.saveAgentRun(run, { waitingJobId: null });
   }
 
   appendAudit(db, {
@@ -2240,7 +2746,189 @@ export async function decideRunApproval(
     },
   });
 
+  // Grant a fresh execution budget window from the moment of approval so slow human reviews don't falsely time out execution
+  const resumedDeadlineAt = new Date(Date.now() + DEFAULT_RUN_TIMEOUT_MS).toISOString();
   run.status = 'running';
-  db.saveAgentRun(run);
-  return advanceRunExecution(db, agent, run, awaitingIndex, true, settings, effectiveActor);
+  db.saveAgentRun(run, { deadlineAt: resumedDeadlineAt, waitingJobId: null });
+  return advanceRunExecution({
+    db,
+    agent,
+    blueprint,
+    run,
+    startIndex: resumeIndex,
+    skipApprovalAtStartIndex: true,
+    settings,
+    actor: effectiveActor,
+    persistedContext: runtime?.executionContext,
+    deadlineAt: resumedDeadlineAt,
+  });
 }
+
+function isSimulatedWorkerOutput(output: string | undefined): boolean {
+  if (!output) return false;
+  if (/simulated\/acknowledged|live_telemetry/i.test(output)) return true;
+  try {
+    const parsed = JSON.parse(output) as Record<string, unknown>;
+    return parsed.simulated === true || parsed.mode === 'simulated';
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Resumes an AgentRun that paused waiting for a DesktopWorkerJob when the worker posts `/result`.
+ */
+export async function resumeRunFromWorkerJob(
+  db: ClonerDatabase,
+  job: DesktopWorkerJob,
+  settings: InternalSettings,
+  actor: ActorContext = DEFAULT_ACTOR
+): Promise<AgentRun | null> {
+  const found = db.findRunByWaitingJobId(job.id);
+  if (!found) return null;
+
+  const { run, runtime } = found;
+  if (run.status !== 'running') return run;
+
+  const agent = db.getAgent(run.agentId);
+  if (!agent) return null;
+
+  const blueprint = runtime.blueprintSnapshot ?? agent.blueprint;
+  const bpIndex = blueprint.findIndex((b) => b.id === job.stepId);
+  const stepLog = run.steps.find((s) => s.stepId === job.stepId);
+  if (bpIndex === -1 || !stepLog) return null;
+
+  const bpStep = blueprint[bpIndex];
+  const finishedAt = job.completedAt ?? new Date().toISOString();
+  const startedMs = stepLog.startedAt ? Date.parse(stepLog.startedAt) : Date.now();
+  const durationMs = Math.max(12, Date.parse(finishedAt) - startedMs);
+  const nextContext: Record<string, unknown> = {
+    ...runtime.executionContext,
+    worker_job_id: job.id,
+    worker_job_status: job.status,
+    worker_job_output: job.output ?? '',
+  };
+
+  if (job.status === 'completed') {
+    const simulated = isSimulatedWorkerOutput(job.output);
+    stepLog.status = 'completed';
+    stepLog.finishedAt = finishedAt;
+    stepLog.durationMs = durationMs;
+    stepLog.outputSummary = simulated
+      ? `[SIMULATED] Desktop/VDI Worker (${job.workerId ?? 'worker'}) acknowledged job ${job.id} (${job.targetApp}) in simulated mode.`
+      : `Desktop/VDI Worker (${job.workerId ?? 'worker'}) completed job ${job.id} (${job.targetApp}).`;
+    stepLog.artifacts = [
+      ...(stepLog.artifacts ?? []),
+      {
+        label: simulated
+          ? `Simulated Desktop Worker Result (${job.id})`
+          : `Desktop Worker Execution Result (${job.id})`,
+        type: 'json',
+        content: JSON.stringify(
+          {
+            jobId: job.id,
+            workerId: job.workerId,
+            status: job.status,
+            simulated,
+            completedAt: finishedAt,
+            output: job.output,
+          },
+          null,
+          2
+        ),
+      },
+    ];
+    nextContext[`step_${bpStep.order}_summary`] = stepLog.outputSummary;
+    nextContext[bpStep.id] = stepLog.outputSummary;
+
+    const deadlineAt = runtime.deadlineAt ?? new Date(Date.now() + DEFAULT_RUN_TIMEOUT_MS).toISOString();
+    db.saveAgentRun(run, {
+      executionContext: nextContext,
+      waitingJobId: null,
+    });
+
+    return advanceRunExecution({
+      db,
+      agent,
+      blueprint,
+      run,
+      startIndex: bpIndex + 1,
+      skipApprovalAtStartIndex: false,
+      settings,
+      actor,
+      persistedContext: nextContext,
+      deadlineAt,
+    });
+  }
+
+  // Worker job failed
+  const errMsg = job.output?.trim() || `Desktop/VDI worker job ${job.id} failed.`;
+  const onError = bpStep.onError ?? 'abort';
+
+  if (onError === 'skip') {
+    stepLog.status = 'skipped';
+    stepLog.finishedAt = finishedAt;
+    stepLog.durationMs = durationMs;
+    stepLog.outputSummary = `Skipped after desktop worker failure (onError=skip): ${errMsg}`;
+    const deadlineAt = runtime.deadlineAt ?? new Date(Date.now() + DEFAULT_RUN_TIMEOUT_MS).toISOString();
+    db.saveAgentRun(run, { executionContext: nextContext, waitingJobId: null });
+    return advanceRunExecution({
+      db,
+      agent,
+      blueprint,
+      run,
+      startIndex: bpIndex + 1,
+      skipApprovalAtStartIndex: false,
+      settings,
+      actor,
+      persistedContext: nextContext,
+      deadlineAt,
+    });
+  }
+
+  if (onError === 'ask_human') {
+    stepLog.status = 'awaiting_approval';
+    stepLog.policyTriggered = 'onError: ask_human';
+    stepLog.approvalPrompt = `Desktop/VDI worker job ${job.id} failed (${errMsg}). Approve to re-dispatch or reject to cancel.`;
+    stepLog.outputSummary = `Paused for human review after desktop worker failure: ${errMsg}`;
+    run.status = 'awaiting_approval';
+    run.summary = `Paused at Step ${bpStep.order}/${blueprint.length} ("${bpStep.title}") after desktop worker failure.`;
+    return db.saveAgentRun(run, { executionContext: nextContext, waitingJobId: null });
+  }
+
+  stepLog.status = 'failed';
+  stepLog.finishedAt = finishedAt;
+  stepLog.durationMs = durationMs;
+  stepLog.outputSummary = `Desktop worker job ${job.id} failed: ${errMsg}`;
+  stepLog.artifacts = [
+    ...(stepLog.artifacts ?? []),
+    {
+      label: `Desktop Worker Failure (${job.id})`,
+      type: 'json',
+      content: JSON.stringify(
+        { jobId: job.id, workerId: job.workerId, status: job.status, output: job.output },
+        null,
+        2
+      ),
+    },
+  ];
+  run.status = 'failed';
+  run.finishedAt = finishedAt;
+  run.summary = `Run failed at Step ${bpStep.order} ("${bpStep.title}"): ${errMsg}`;
+
+  appendAudit(db, {
+    actorId: actor.id,
+    actorName: actor.name,
+    actorRole: actor.role,
+    appSource: 'runtime',
+    action: 'agent_run.failed',
+    resourceType: 'run',
+    resourceId: run.id,
+    summary: `${agent.name} failed at Step ${bpStep.order} ("${bpStep.title}") after worker job ${job.id} failed.`,
+    outcome: 'blocked',
+    metadata: { agentId: agent.id, stepId: bpStep.id, jobId: job.id, error: errMsg },
+  });
+
+  return db.saveAgentRun(run, { executionContext: nextContext, waitingJobId: null });
+}
+

@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { Router } from 'express';
@@ -15,6 +16,10 @@ import {
   generateInterviewQuestions,
   transcribeVoiceAnswer,
 } from '../services/interviewer.js';
+import {
+  SAFE_RESOURCE_ID_REGEX,
+  validateUploadedFileMagicBytes,
+} from '../services/securityMiddleware.js';
 
 function paramStr(val: string | string[] | undefined): string {
   return Array.isArray(val) ? (val[0] ?? '') : (val ?? '');
@@ -26,7 +31,14 @@ const generateSchema = z.object({
 
 const answerSchema = z.object({
   answer: z.string().trim().min(1, 'Answer text is required').max(8000),
-  answerAudioUrl: z.string().max(500).optional(),
+  answerAudioUrl: z
+    .string()
+    .max(500)
+    .refine(
+      (u) => u.startsWith('/uploads/') && !u.includes('..') && !u.includes('\\'),
+      'answerAudioUrl must be a safe /uploads/ path'
+    )
+    .optional(),
 });
 
 const ALLOWED_AUDIO_EXTENSIONS = new Set([
@@ -39,17 +51,22 @@ const ALLOWED_AUDIO_EXTENSIONS = new Set([
   '.mp4',
 ]);
 
+function unlinkQuietly(filePath: string | undefined): void {
+  if (!filePath) return;
+  void fs.promises.unlink(filePath).catch(() => undefined);
+}
+
 export function createInterviewRouter(db: ClonerDatabase): Router {
   const router = Router();
 
   const storage = multer.diskStorage({
     destination: (_req, _file, cb) => cb(null, db.uploadsDir),
-    filename: (req, file, cb) => {
-      const sessionId = paramStr(req.params.id) || 'ses';
-      const qId = paramStr(req.params.questionId) || 'q';
-      const safeExt = path.extname(file.originalname).replace(/[^a-zA-Z0-9.]/g, '').slice(0, 10);
-      const token = crypto.randomBytes(4).toString('hex');
-      cb(null, `${sessionId}_${qId}_${token}${safeExt || '.webm'}`);
+    filename: (_req, file, cb) => {
+      // Strictly random server-generated filename — never embed URL params or user filenames
+      const ext = path.extname(file.originalname).toLowerCase();
+      const safeExt = ALLOWED_AUDIO_EXTENSIONS.has(ext) ? ext : '.webm';
+      const token = crypto.randomBytes(12).toString('hex');
+      cb(null, `voice_${Date.now()}_${token}${safeExt}`);
     },
   });
 
@@ -184,20 +201,20 @@ export function createInterviewRouter(db: ClonerDatabase): Router {
   // POST /api/sessions/:id/interview/:questionId/voice
   router.post(
     '/:id/interview/:questionId/voice',
-    (req, _res, next) => {
+    (req, res, next) => {
       try {
         const actor = resolveVerifiedActor(req, db);
         forbidAuditorRole(actor, db, 'upload interview voice answers');
-        next();
-      } catch (err) {
-        next(err);
-      }
-    },
-    uploadAudio.single('audio'),
-    async (req, res, next) => {
-      try {
+
         const sessionId = paramStr(req.params.id);
         const questionId = paramStr(req.params.questionId);
+        if (
+          !SAFE_RESOURCE_ID_REGEX.test(sessionId) ||
+          !SAFE_RESOURCE_ID_REGEX.test(questionId)
+        ) {
+          res.status(400).json({ error: 'Invalid session or question identifier.' });
+          return;
+        }
         if (!db.getSession(sessionId)) {
           res.status(404).json({ error: 'Session not found' });
           return;
@@ -206,8 +223,45 @@ export function createInterviewRouter(db: ClonerDatabase): Router {
           res.status(404).json({ error: 'Clarification question not found' });
           return;
         }
-        if (!req.file) {
+        next();
+      } catch (err) {
+        next(err);
+      }
+    },
+    uploadAudio.single('audio'),
+    async (req, res, next) => {
+      const uploadedPath = req.file?.path;
+      try {
+        const sessionId = paramStr(req.params.id);
+        const questionId = paramStr(req.params.questionId);
+        if (!db.getSession(sessionId)) {
+          unlinkQuietly(uploadedPath);
+          res.status(404).json({ error: 'Session not found' });
+          return;
+        }
+        if (!db.getQuestion(sessionId, questionId)) {
+          unlinkQuietly(uploadedPath);
+          res.status(404).json({ error: 'Clarification question not found' });
+          return;
+        }
+        if (!req.file || !uploadedPath) {
           res.status(400).json({ error: 'No audio file uploaded (expected form field "audio")' });
+          return;
+        }
+
+        const resolvedUploads = path.resolve(db.uploadsDir);
+        const resolvedFile = path.resolve(uploadedPath);
+        if (!resolvedFile.startsWith(`${resolvedUploads}${path.sep}`)) {
+          unlinkQuietly(uploadedPath);
+          res.status(400).json({ error: 'Upload target path validation failed.' });
+          return;
+        }
+
+        const ext = path.extname(req.file.filename).toLowerCase();
+        const magicCheck = validateUploadedFileMagicBytes(resolvedFile, ext, 'audio');
+        if (!magicCheck.ok || !magicCheck.mimeType) {
+          unlinkQuietly(uploadedPath);
+          res.status(400).json({ error: magicCheck.error ?? 'Invalid audio file content.' });
           return;
         }
 
@@ -221,7 +275,7 @@ export function createInterviewRouter(db: ClonerDatabase): Router {
           settings,
           uploadsDir: db.uploadsDir,
           filename: req.file.filename,
-          mimeType: req.file.mimetype || 'audio/webm',
+          mimeType: magicCheck.mimeType,
           transcriptFallback,
         });
 
@@ -250,6 +304,7 @@ export function createInterviewRouter(db: ClonerDatabase): Router {
           readinessPercent,
         });
       } catch (err) {
+        unlinkQuietly(uploadedPath);
         next(err);
       }
     }

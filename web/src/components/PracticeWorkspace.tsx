@@ -27,7 +27,6 @@ export interface PracticeActionEvent {
   actionLabel: string;
   appName: string;
   narrationSuggestion: string;
-  snapshotDataUrl: string;
   snapshotBlob: Blob | null;
   windowTitle?: string;
   processName?: string;
@@ -119,14 +118,14 @@ const APP_DOCK: Array<{
 
 function renderAppSnapshotCanvas(
   snap: SnapshotState
-): Promise<{ dataUrl: string; blob: Blob | null }> {
+): Promise<Blob | null> {
   const canvas = document.createElement('canvas');
   canvas.width = 960;
   canvas.height = 540;
   const ctx = canvas.getContext('2d');
 
   if (!ctx) {
-    return Promise.resolve({ dataUrl: '', blob: null });
+    return Promise.resolve(null);
   }
 
   // Warm paper desktop frame
@@ -473,11 +472,10 @@ function renderAppSnapshotCanvas(
   ctx.font = '500 11px monospace';
   ctx.fillText('09:18 AM  12/25/2026', 804, 525);
 
-  const dataUrl = canvas.toDataURL('image/jpeg', 0.84);
   return new Promise((resolve) => {
     canvas.toBlob(
       (blob) => {
-        resolve({ dataUrl, blob });
+        resolve(blob);
       },
       'image/jpeg',
       0.84
@@ -558,12 +556,11 @@ export function PracticeWorkspace({
         escalationSent: overrides?.escalationSent ?? escalationSent,
       };
 
-      const { dataUrl, blob } = await renderAppSnapshotCanvas(snapState);
+      const blob = await renderAppSnapshotCanvas(snapState);
       onActionCaptured({
         actionLabel,
         appName,
         narrationSuggestion,
-        snapshotDataUrl: dataUrl,
         snapshotBlob: blob,
         windowTitle: meta?.windowTitle,
         processName: meta?.processName,

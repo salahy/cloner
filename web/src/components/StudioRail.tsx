@@ -7,6 +7,7 @@ import {
   Globe,
   Inbox,
   Lock,
+  LogOut,
   Monitor,
   Plug,
   Plus,
@@ -37,7 +38,10 @@ export interface StudioRailProps {
   onNewCapture: () => void;
   activeOperator: ActiveOperator;
   operators: ActiveOperator[];
+  /** Only true when the server explicitly confirms demo_hybrid mode. */
+  showOperatorSwitcher?: boolean;
   onSelectOperator: (operator: ActiveOperator) => void;
+  onSignOut?: () => void;
   sessionCount: number;
   handedOffCount: number;
   agentCount: number;
@@ -92,7 +96,9 @@ export function StudioRail({
   onNewCapture,
   activeOperator,
   operators,
+  showOperatorSwitcher = false,
   onSelectOperator,
+  onSignOut,
   sessionCount,
   handedOffCount,
   agentCount,
@@ -423,26 +429,41 @@ export function StudioRail({
               </div>
             </div>
 
-            <label className="rail-operator-select-wrap" htmlFor="operator-role-select">
-              <span className="sr-only">Switch active operator role</span>
-              <select
-                id="operator-role-select"
-                className="rail-operator-select"
-                value={activeOperator.id}
-                onChange={(e) => {
-                  const next = operators.find((op) => op.id === e.target.value);
-                  if (next) {
-                    onSelectOperator(next);
-                  }
-                }}
-              >
-                {operators.map((op) => (
-                  <option key={op.id} value={op.id}>
-                    {op.name} · {formatRoleLabel(op.role)}
-                  </option>
-                ))}
-              </select>
-            </label>
+            {showOperatorSwitcher && operators.length > 0 ? (
+              <label className="rail-operator-select-wrap" htmlFor="operator-role-select">
+                <span className="sr-only">Switch active operator role</span>
+                <select
+                  id="operator-role-select"
+                  className="rail-operator-select"
+                  value={activeOperator.id}
+                  onChange={(e) => {
+                    const next = operators.find((op) => op.id === e.target.value);
+                    if (next) {
+                      onSelectOperator(next);
+                    }
+                  }}
+                >
+                  {operators.map((op) => (
+                    <option key={op.id} value={op.id}>
+                      {op.name} · {formatRoleLabel(op.role)}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            ) : (
+              onSignOut && (
+                <button
+                  id="btn-rail-sign-out"
+                  type="button"
+                  className="btn btn-sm btn-ghost"
+                  style={{ width: '100%', justifyContent: 'center', marginTop: 6 }}
+                  onClick={onSignOut}
+                >
+                  <LogOut size={12} />
+                  Sign Out
+                </button>
+              )
+            )}
           </div>
 
           <div className="rail-status-card">

@@ -8,6 +8,7 @@ import {
   Link2,
   RefreshCw,
   Search,
+  ShieldAlert,
   ShieldCheck,
 } from 'lucide-react';
 import type { AuditLogEntry, AuditVerificationResult } from '@cloner/shared';
@@ -64,6 +65,7 @@ function escapeCsvCell(value: unknown): string {
 export function AuditTrailView({ onToast }: AuditTrailViewProps) {
   const [entries, setEntries] = useState<AuditLogEntry[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [verifying, setVerifying] = useState(false);
   const [verification, setVerification] =
     useState<AuditVerificationResult | null>(null);
@@ -76,14 +78,15 @@ export function AuditTrailView({ onToast }: AuditTrailViewProps) {
   const loadAuditLogs = useCallback(
     async (silent = false) => {
       if (!silent) setLoading(true);
+      setLoadError(null);
       try {
         const list = await api.listAuditLogs(250);
         setEntries(list);
       } catch (err) {
-        onToast(
-          err instanceof Error ? err.message : 'Failed to load audit ledger',
-          true
-        );
+        const msg =
+          err instanceof Error ? err.message : 'Failed to load audit ledger';
+        setLoadError(msg);
+        onToast(msg, true);
       } finally {
         setLoading(false);
       }
@@ -94,15 +97,16 @@ export function AuditTrailView({ onToast }: AuditTrailViewProps) {
   useEffect(() => {
     let cancelled = false;
     async function init() {
+      setLoadError(null);
       try {
         const list = await api.listAuditLogs(250);
         if (!cancelled) setEntries(list);
       } catch (err) {
         if (!cancelled) {
-          onToast(
-            err instanceof Error ? err.message : 'Failed to load audit ledger',
-            true
-          );
+          const msg =
+            err instanceof Error ? err.message : 'Failed to load audit ledger';
+          setLoadError(msg);
+          onToast(msg, true);
         }
       } finally {
         if (!cancelled) setLoading(false);
@@ -166,7 +170,7 @@ export function AuditTrailView({ onToast }: AuditTrailViewProps) {
     document.body.appendChild(link);
     link.click();
     link.remove();
-    URL.revokeObjectURL(url);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
     onToast(`Exported ${filename}`);
   }
 
@@ -385,6 +389,21 @@ export function AuditTrailView({ onToast }: AuditTrailViewProps) {
           <div className="empty-state">
             <span className="spinner" />
             <h3>Loading immutable audit ledger…</h3>
+          </div>
+        </div>
+      ) : loadError && entries.length === 0 ? (
+        <div className="panel" role="alert">
+          <div className="empty-state">
+            <ShieldAlert size={26} />
+            <h3>Unable to load audit ledger</h3>
+            <p>{loadError}</p>
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={() => void loadAuditLogs(false)}
+            >
+              Retry
+            </button>
           </div>
         </div>
       ) : filteredEntries.length === 0 ? (

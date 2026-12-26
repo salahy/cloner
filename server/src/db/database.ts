@@ -6,6 +6,7 @@ import { DatabaseSync } from 'node:sqlite';
 import type {
   AIProviderId,
   AgentArchetype,
+  AgentBlueprintStep,
   AgentCapability,
   AgentChatCitation,
   AgentChatMessage,
@@ -62,6 +63,8 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const SERVER_ROOT = path.resolve(__dirname, '..', '..');
 
+export const DEFAULT_WORKER_LEASE_MS = 60_000;
+
 export interface InternalSettings {
   activeProvider: AIProviderId;
   privacyMode: 'local_only' | 'redacted_cloud' | 'standard_cloud';
@@ -84,6 +87,39 @@ export interface InternalSettings {
 export interface DatabaseOptions {
   dbPath?: string;
   uploadsDir?: string;
+}
+
+/** AuthUser as stored (safe to return from list endpoints). */
+export type DbAuthUser = AuthUser & { mustChangePassword: boolean };
+
+/** Single-user lookup including credential/session-revocation material. Never serialize. */
+export type DbAuthUserWithSecrets = DbAuthUser & { passwordHash: string; tokenVersion: number };
+
+export interface RunRuntimeState {
+  initiatedById?: string;
+  blueprintSnapshot?: AgentBlueprintStep[];
+  executionContext?: Record<string, unknown>;
+  deadlineAt?: string;
+  waitingJobId?: string | null;
+}
+
+export type ClaimWorkerJobResult =
+  | { outcome: 'claimed'; job: DesktopWorkerJob }
+  | { outcome: 'not_found' }
+  | { outcome: 'conflict'; reason: string; job: DesktopWorkerJob };
+
+export type CompleteWorkerJobResult =
+  | { outcome: 'completed'; job: DesktopWorkerJob; idempotent?: boolean }
+  | { outcome: 'not_found' }
+  | { outcome: 'conflict'; reason: string; job: DesktopWorkerJob };
+
+export interface WorkerQueueStats {
+  queued: number;
+  claimed: number;
+  expiredLeases: number;
+  failed: number;
+  completed: number;
+  total: number;
 }
 
 function nowIso(): string {
@@ -127,6 +163,7 @@ export class ClonerDatabase {
   public readonly dbPath: string;
   public readonly uploadsDir: string;
   private readonly db: DatabaseSync;
+  private txDepth = 0;
 
   constructor(options: DatabaseOptions = {}) {
     this.dbPath =
@@ -155,6 +192,7 @@ export class ClonerDatabase {
 
     this.initializeSchema();
     this.ensureDefaultSettings();
+    this.reconcileStaleRuns('Server restarted while run was in progress');
     ensureEnterpriseSeeded(this);
   }
 
@@ -413,6 +451,18 @@ export class ClonerDatabase {
       CREATE INDEX IF NOT EXISTS idx_audit_logs_timestamp
         ON audit_logs(timestamp DESC);
 
+      CREATE TRIGGER IF NOT EXISTS trg_audit_logs_no_update
+      BEFORE UPDATE ON audit_logs
+      BEGIN
+        SELECT RAISE(ABORT, 'audit_logs is append-only: UPDATE forbidden');
+      END;
+
+      CREATE TRIGGER IF NOT EXISTS trg_audit_logs_no_delete
+      BEFORE DELETE ON audit_logs
+      BEGIN
+        SELECT RAISE(ABORT, 'audit_logs is append-only: DELETE forbidden');
+      END;
+
       CREATE TABLE IF NOT EXISTS sandbox_mails (
         id TEXT PRIMARY KEY,
         folder TEXT NOT NULL,
@@ -479,6 +529,10 @@ export class ClonerDatabase {
         title TEXT NOT NULL DEFAULT '',
         department TEXT NOT NULL DEFAULT '',
         active INTEGER NOT NULL DEFAULT 1,
+        token_version INTEGER NOT NULL DEFAULT 0,
+        must_change_password INTEGER NOT NULL DEFAULT 0,
+        oidc_issuer TEXT,
+        oidc_sub TEXT,
         created_at TEXT NOT NULL,
         last_login_at TEXT
       );
@@ -550,12 +604,17 @@ export class ClonerDatabase {
         status TEXT NOT NULL DEFAULT 'queued',
         worker_id TEXT,
         output TEXT,
+        claimed_at TEXT,
+        lease_expires_at TEXT,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        max_attempts INTEGER NOT NULL DEFAULT 3,
+        last_error TEXT,
         created_at TEXT NOT NULL,
         completed_at TEXT
       );
 
       CREATE INDEX IF NOT EXISTS idx_worker_jobs_status
-        ON desktop_worker_jobs(status, created_at DESC);
+        ON desktop_worker_jobs(status, created_at ASC);
     `);
 
     // Safe idempotent migrations for pre-existing SQLite databases
@@ -571,6 +630,93 @@ export class ClonerDatabase {
     this.ensureColumn('step_markers', 'process_name', 'TEXT');
     this.ensureColumn('step_markers', 'ui_control', 'TEXT');
     this.ensureColumn('step_markers', 'hotkey', 'TEXT');
+    this.ensureColumn('clarification_questions', 'ambiguity_id', 'TEXT');
+
+    // User lifecycle (session revocation, forced password rotation, OIDC linking)
+    this.ensureColumn('users', 'token_version', 'INTEGER NOT NULL DEFAULT 0');
+    this.ensureColumn('users', 'must_change_password', 'INTEGER NOT NULL DEFAULT 0');
+    this.ensureColumn('users', 'oidc_issuer', 'TEXT');
+    this.ensureColumn('users', 'oidc_sub', 'TEXT');
+
+    // Actor identity by id (Four-Eyes compares ids, never display names)
+    this.ensureColumn('agents', 'created_by_id', 'TEXT');
+    this.ensureColumn('agent_runs', 'initiated_by_id', 'TEXT');
+
+    // Run execution state: immutable blueprint snapshot, persisted context, deadline, worker wait
+    this.ensureColumn('agent_runs', 'blueprint_snapshot_json', 'TEXT');
+    this.ensureColumn('agent_runs', 'context_json', 'TEXT');
+    this.ensureColumn('agent_runs', 'deadline_at', 'TEXT');
+    this.ensureColumn('agent_runs', 'waiting_job_id', 'TEXT');
+
+    // Desktop worker job leases / retries
+    this.ensureColumn('desktop_worker_jobs', 'claimed_at', 'TEXT');
+    this.ensureColumn('desktop_worker_jobs', 'lease_expires_at', 'TEXT');
+    this.ensureColumn('desktop_worker_jobs', 'attempts', 'INTEGER NOT NULL DEFAULT 0');
+    this.ensureColumn('desktop_worker_jobs', 'max_attempts', 'INTEGER NOT NULL DEFAULT 3');
+    this.ensureColumn('desktop_worker_jobs', 'last_error', 'TEXT');
+
+    this.db.exec(`
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_users_oidc_identity
+        ON users(oidc_issuer, oidc_sub)
+        WHERE oidc_issuer IS NOT NULL AND oidc_sub IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_worker_jobs_run ON desktop_worker_jobs(run_id);
+      CREATE INDEX IF NOT EXISTS idx_worker_jobs_queue_fifo ON desktop_worker_jobs(status, created_at ASC);
+      CREATE INDEX IF NOT EXISTS idx_agent_runs_status ON agent_runs(status);
+
+      CREATE TABLE IF NOT EXISTS webhook_nonces (
+        agent_id TEXT NOT NULL,
+        nonce TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        PRIMARY KEY (agent_id, nonce)
+      );
+      CREATE INDEX IF NOT EXISTS idx_webhook_nonces_expiry ON webhook_nonces(expires_at);
+
+      CREATE TABLE IF NOT EXISTS scheduler_fires (
+        agent_id TEXT NOT NULL,
+        minute_key TEXT NOT NULL,
+        fired_at TEXT NOT NULL,
+        PRIMARY KEY (agent_id, minute_key)
+      );
+    `);
+  }
+
+  /**
+   * Runs `fn` inside a SQLite transaction (BEGIN IMMEDIATE). Nested calls reuse the
+   * outer transaction via SAVEPOINTs so helpers can compose safely. Rolls back on throw.
+   */
+  public transaction<T>(fn: () => T): T {
+    if (this.txDepth > 0) {
+      const sp = `sp_${this.txDepth}`;
+      this.db.exec(`SAVEPOINT ${sp}`);
+      this.txDepth += 1;
+      try {
+        const out = fn();
+        this.db.exec(`RELEASE SAVEPOINT ${sp}`);
+        return out;
+      } catch (err) {
+        this.db.exec(`ROLLBACK TO SAVEPOINT ${sp}`);
+        this.db.exec(`RELEASE SAVEPOINT ${sp}`);
+        throw err;
+      } finally {
+        this.txDepth -= 1;
+      }
+    }
+    this.db.exec('BEGIN IMMEDIATE');
+    this.txDepth = 1;
+    try {
+      const out = fn();
+      this.db.exec('COMMIT');
+      return out;
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK');
+      } catch {
+        // ignore rollback errors (e.g. transaction already aborted)
+      }
+      throw err;
+    } finally {
+      this.txDepth = 0;
+    }
   }
 
   private ensureDefaultSettings(): void {
@@ -847,49 +993,54 @@ export class ClonerDatabase {
   public listSessionSummaries(): RecordingSessionSummary[] {
     const rows = this.db
       .prepare(
-        `SELECT s.*, a.name AS agent_name
+        `SELECT
+           s.*,
+           a.name AS agent_name,
+           COALESCE(m.media_count, 0) AS media_count,
+           COALESCE(t.transcript_count, 0) AS transcript_count,
+           wa.steps_json AS analysis_steps_json,
+           COALESCE(q.total_questions, 0) AS total_questions,
+           COALESCE(q.answered_questions, 0) AS answered_questions,
+           (
+             SELECT ma2.url
+             FROM media_assets ma2
+             WHERE ma2.session_id = s.id AND ma2.kind = 'keyframe'
+             ORDER BY COALESCE(ma2.timestamp_ms, 0) ASC, ma2.created_at ASC
+             LIMIT 1
+           ) AS thumbnail_url
          FROM sessions s
          LEFT JOIN agents a ON s.agent_id = a.id
+         LEFT JOIN (
+           SELECT session_id, COUNT(*) AS media_count
+           FROM media_assets
+           GROUP BY session_id
+         ) m ON m.session_id = s.id
+         LEFT JOIN (
+           SELECT session_id, COUNT(*) AS transcript_count
+           FROM transcript_segments
+           GROUP BY session_id
+         ) t ON t.session_id = s.id
+         LEFT JOIN workflow_analyses wa ON wa.session_id = s.id
+         LEFT JOIN (
+           SELECT
+             session_id,
+             COUNT(*) AS total_questions,
+             SUM(CASE WHEN answer IS NOT NULL AND TRIM(answer) != '' THEN 1 ELSE 0 END) AS answered_questions
+           FROM clarification_questions
+           GROUP BY session_id
+         ) q ON q.session_id = s.id
          ORDER BY s.updated_at DESC, s.created_at DESC`
       )
       .all() as Array<Record<string, unknown>>;
 
     return rows.map((row) => {
-      const id = asString(row.id);
-      const mediaCountRow = this.db
-        .prepare('SELECT COUNT(*) AS count FROM media_assets WHERE session_id = ?')
-        .get(id) as Record<string, unknown> | undefined;
-      const transcriptCountRow = this.db
-        .prepare('SELECT COUNT(*) AS count FROM transcript_segments WHERE session_id = ?')
-        .get(id) as Record<string, unknown> | undefined;
-      const analysisRow = this.db
-        .prepare('SELECT steps_json FROM workflow_analyses WHERE session_id = ?')
-        .get(id) as Record<string, unknown> | undefined;
-      const qStats = this.db
-        .prepare(
-          `SELECT
-             COUNT(*) AS total,
-             SUM(CASE WHEN answer IS NOT NULL AND TRIM(answer) != '' THEN 1 ELSE 0 END) AS answered
-           FROM clarification_questions
-           WHERE session_id = ?`
-        )
-        .get(id) as Record<string, unknown> | undefined;
-      const thumbRow = this.db
-        .prepare(
-          `SELECT url FROM media_assets
-           WHERE session_id = ? AND kind = 'keyframe'
-           ORDER BY COALESCE(timestamp_ms, 0) ASC, created_at ASC
-           LIMIT 1`
-        )
-        .get(id) as Record<string, unknown> | undefined;
-
-      const parsedSteps = parseJson<unknown[]>(analysisRow?.steps_json, []);
+      const parsedSteps = parseJson<unknown[]>(row.analysis_steps_json, []);
       const handoff = row.handoff_json
         ? parseJson<HandoffPackage | undefined>(row.handoff_json, undefined)
         : undefined;
 
       return {
-        id,
+        id: asString(row.id),
         title: asString(row.title),
         description: asString(row.description),
         platform: asString(row.platform, 'cross-platform') as PlatformType,
@@ -898,14 +1049,14 @@ export class ClonerDatabase {
         durationMs: asNumber(row.duration_ms, 0),
         recordedBy: asOptionalString(row.recorded_by),
         handedOffAt: handoff?.handedOffAt,
-        mediaCount: asNumber(mediaCountRow?.count, 0),
-        transcriptCount: asNumber(transcriptCountRow?.count, 0),
+        mediaCount: asNumber(row.media_count, 0),
+        transcriptCount: asNumber(row.transcript_count, 0),
         stepCount: Array.isArray(parsedSteps) ? parsedSteps.length : 0,
-        answeredQuestions: asNumber(qStats?.answered, 0),
-        totalQuestions: asNumber(qStats?.total, 0),
+        answeredQuestions: asNumber(row.answered_questions, 0),
+        totalQuestions: asNumber(row.total_questions, 0),
         agentId: asOptionalString(row.agent_id),
         agentName: asOptionalString(row.agent_name),
-        thumbnailUrl: asOptionalString(thumbRow?.url),
+        thumbnailUrl: asOptionalString(row.thumbnail_url),
         createdAt: asString(row.created_at),
         updatedAt: asString(row.updated_at),
       };
@@ -984,31 +1135,36 @@ export class ClonerDatabase {
   }
 
   public deleteSession(id: string): boolean {
-    const existing = this.db.prepare('SELECT id FROM sessions WHERE id = ?').get(id);
-    if (!existing) return false;
+    const filesToRemove = this.transaction(() => {
+      const existing = this.db.prepare('SELECT id FROM sessions WHERE id = ?').get(id);
+      if (!existing) return null;
 
-    const mediaRows = this.db
-      .prepare('SELECT filename, url FROM media_assets WHERE session_id = ?')
-      .all(id) as Array<Record<string, unknown>>;
-    const questionAudioRows = this.db
-      .prepare(
-        'SELECT answer_audio_url FROM clarification_questions WHERE session_id = ? AND answer_audio_url IS NOT NULL'
-      )
-      .all(id) as Array<Record<string, unknown>>;
+      const mediaRows = this.db
+        .prepare('SELECT filename, url FROM media_assets WHERE session_id = ?')
+        .all(id) as Array<Record<string, unknown>>;
+      const questionAudioRows = this.db
+        .prepare(
+          'SELECT answer_audio_url FROM clarification_questions WHERE session_id = ? AND answer_audio_url IS NOT NULL'
+        )
+        .all(id) as Array<Record<string, unknown>>;
 
-    this.db.prepare('DELETE FROM sessions WHERE id = ?').run(id);
+      this.db.prepare('DELETE FROM sessions WHERE id = ?').run(id);
 
-    const filesToRemove = new Set<string>();
-    for (const r of mediaRows) {
-      const filename = asOptionalString(r.filename);
-      if (filename) filesToRemove.add(filename);
-    }
-    for (const r of questionAudioRows) {
-      const url = asOptionalString(r.answer_audio_url);
-      if (url && url.startsWith('/uploads/')) {
-        filesToRemove.add(path.basename(url));
+      const files = new Set<string>();
+      for (const r of mediaRows) {
+        const filename = asOptionalString(r.filename);
+        if (filename) files.add(filename);
       }
-    }
+      for (const r of questionAudioRows) {
+        const url = asOptionalString(r.answer_audio_url);
+        if (url && url.startsWith('/uploads/')) {
+          files.add(path.basename(url));
+        }
+      }
+      return files;
+    });
+
+    if (!filesToRemove) return false;
 
     const uploadsRoot = path.resolve(this.uploadsDir);
     for (const filename of filesToRemove) {
@@ -1042,62 +1198,64 @@ export class ClonerDatabase {
     timestampMs?: number;
     label?: string;
   }): MediaAsset {
-    const id = input.id ?? createId('med');
-    const createdAt = nowIso();
-    this.db
-      .prepare(
-        `INSERT INTO media_assets (
-          id, session_id, kind, filename, original_name, mime_type, size_bytes,
-          url, duration_ms, timestamp_ms, label, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      )
-      .run(
-        id,
-        input.sessionId,
-        input.kind,
-        input.filename,
-        input.originalName,
-        input.mimeType,
-        input.sizeBytes,
-        input.url,
-        input.durationMs !== undefined ? Math.round(input.durationMs) : null,
-        input.timestampMs !== undefined ? Math.round(input.timestampMs) : null,
-        input.label ?? null,
-        createdAt
-      );
-
-    // Update session duration & status cleanly if appropriate
-    const sessionRow = this.db
-      .prepare('SELECT duration_ms, status FROM sessions WHERE id = ?')
-      .get(input.sessionId) as Record<string, unknown> | undefined;
-    if (sessionRow) {
-      const currentDuration = asNumber(sessionRow.duration_ms, 0);
-      const candidateDuration = Math.max(
-        currentDuration,
-        Math.round(input.durationMs ?? 0),
-        Math.round(input.timestampMs ?? 0)
-      );
-      const currentStatus = asString(sessionRow.status);
-      const nextStatus = currentStatus === 'recording' ? 'captured' : currentStatus;
+    return this.transaction(() => {
+      const id = input.id ?? createId('med');
+      const createdAt = nowIso();
       this.db
-        .prepare('UPDATE sessions SET duration_ms = ?, status = ?, updated_at = ? WHERE id = ?')
-        .run(candidateDuration, nextStatus, nowIso(), input.sessionId);
-    }
+        .prepare(
+          `INSERT INTO media_assets (
+            id, session_id, kind, filename, original_name, mime_type, size_bytes,
+            url, duration_ms, timestamp_ms, label, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          id,
+          input.sessionId,
+          input.kind,
+          input.filename,
+          input.originalName,
+          input.mimeType,
+          input.sizeBytes,
+          input.url,
+          input.durationMs !== undefined ? Math.round(input.durationMs) : null,
+          input.timestampMs !== undefined ? Math.round(input.timestampMs) : null,
+          input.label ?? null,
+          createdAt
+        );
 
-    return {
-      id,
-      sessionId: input.sessionId,
-      kind: input.kind,
-      filename: input.filename,
-      originalName: input.originalName,
-      mimeType: input.mimeType,
-      sizeBytes: input.sizeBytes,
-      url: input.url,
-      durationMs: input.durationMs !== undefined ? Math.round(input.durationMs) : undefined,
-      timestampMs: input.timestampMs !== undefined ? Math.round(input.timestampMs) : undefined,
-      label: input.label,
-      createdAt,
-    };
+      // Update session duration & status cleanly if appropriate
+      const sessionRow = this.db
+        .prepare('SELECT duration_ms, status FROM sessions WHERE id = ?')
+        .get(input.sessionId) as Record<string, unknown> | undefined;
+      if (sessionRow) {
+        const currentDuration = asNumber(sessionRow.duration_ms, 0);
+        const candidateDuration = Math.max(
+          currentDuration,
+          Math.round(input.durationMs ?? 0),
+          Math.round(input.timestampMs ?? 0)
+        );
+        const currentStatus = asString(sessionRow.status);
+        const nextStatus = currentStatus === 'recording' ? 'captured' : currentStatus;
+        this.db
+          .prepare('UPDATE sessions SET duration_ms = ?, status = ?, updated_at = ? WHERE id = ?')
+          .run(candidateDuration, nextStatus, nowIso(), input.sessionId);
+      }
+
+      return {
+        id,
+        sessionId: input.sessionId,
+        kind: input.kind,
+        filename: input.filename,
+        originalName: input.originalName,
+        mimeType: input.mimeType,
+        sizeBytes: input.sizeBytes,
+        url: input.url,
+        durationMs: input.durationMs !== undefined ? Math.round(input.durationMs) : undefined,
+        timestampMs: input.timestampMs !== undefined ? Math.round(input.timestampMs) : undefined,
+        label: input.label,
+        createdAt,
+      };
+    });
   }
 
   public listMediaAssets(sessionId: string): MediaAsset[] {
@@ -1138,42 +1296,44 @@ export class ClonerDatabase {
       source?: TranscriptSegment['source'];
     }>
   ): TranscriptSegment[] {
-    const stmt = this.db.prepare(
-      `INSERT INTO transcript_segments (id, session_id, start_ms, end_ms, text, speaker, source)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`
-    );
-
-    let maxEndMs = 0;
-    for (const seg of segments) {
-      const text = seg.text.trim();
-      if (!text) continue;
-      const startMs = Math.max(0, Math.round(seg.startMs));
-      const endMs = Math.max(startMs, Math.round(seg.endMs));
-      maxEndMs = Math.max(maxEndMs, endMs);
-      stmt.run(
-        seg.id ?? createId('tr'),
-        sessionId,
-        startMs,
-        endMs,
-        text,
-        seg.speaker ?? 'user',
-        seg.source ?? 'manual'
+    return this.transaction(() => {
+      const stmt = this.db.prepare(
+        `INSERT INTO transcript_segments (id, session_id, start_ms, end_ms, text, speaker, source)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`
       );
-    }
 
-    const sessionRow = this.db
-      .prepare('SELECT duration_ms, status FROM sessions WHERE id = ?')
-      .get(sessionId) as Record<string, unknown> | undefined;
-    if (sessionRow) {
-      const nextDuration = Math.max(asNumber(sessionRow.duration_ms, 0), maxEndMs);
-      const currentStatus = asString(sessionRow.status);
-      const nextStatus = currentStatus === 'recording' ? 'captured' : currentStatus;
-      this.db
-        .prepare('UPDATE sessions SET duration_ms = ?, status = ?, updated_at = ? WHERE id = ?')
-        .run(nextDuration, nextStatus, nowIso(), sessionId);
-    }
+      let maxEndMs = 0;
+      for (const seg of segments) {
+        const text = seg.text.trim();
+        if (!text) continue;
+        const startMs = Math.max(0, Math.round(seg.startMs));
+        const endMs = Math.max(startMs, Math.round(seg.endMs));
+        maxEndMs = Math.max(maxEndMs, endMs);
+        stmt.run(
+          seg.id ?? createId('tr'),
+          sessionId,
+          startMs,
+          endMs,
+          text,
+          seg.speaker ?? 'user',
+          seg.source ?? 'manual'
+        );
+      }
 
-    return this.listTranscriptSegments(sessionId);
+      const sessionRow = this.db
+        .prepare('SELECT duration_ms, status FROM sessions WHERE id = ?')
+        .get(sessionId) as Record<string, unknown> | undefined;
+      if (sessionRow) {
+        const nextDuration = Math.max(asNumber(sessionRow.duration_ms, 0), maxEndMs);
+        const currentStatus = asString(sessionRow.status);
+        const nextStatus = currentStatus === 'recording' ? 'captured' : currentStatus;
+        this.db
+          .prepare('UPDATE sessions SET duration_ms = ?, status = ?, updated_at = ? WHERE id = ?')
+          .run(nextDuration, nextStatus, nowIso(), sessionId);
+      }
+
+      return this.listTranscriptSegments(sessionId);
+    });
   }
 
   public replaceTranscriptSegments(
@@ -1187,8 +1347,10 @@ export class ClonerDatabase {
       source?: TranscriptSegment['source'];
     }>
   ): TranscriptSegment[] {
-    this.db.prepare('DELETE FROM transcript_segments WHERE session_id = ?').run(sessionId);
-    return this.addTranscriptSegments(sessionId, segments);
+    return this.transaction(() => {
+      this.db.prepare('DELETE FROM transcript_segments WHERE session_id = ?').run(sessionId);
+      return this.addTranscriptSegments(sessionId, segments);
+    });
   }
 
   public listTranscriptSegments(sessionId: string): TranscriptSegment[] {
@@ -1226,49 +1388,51 @@ export class ClonerDatabase {
     hotkey?: string;
     keyframeUrl?: string;
   }): StepMarker {
-    const id = input.id ?? createId('mrk');
-    const timestampMs = Math.max(0, Math.round(input.timestampMs));
-    this.db
-      .prepare(
-        `INSERT INTO step_markers (
-           id, session_id, timestamp_ms, label, note,
-           app_context, window_title, process_name, ui_control, hotkey, keyframe_url
-         )
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      )
-      .run(
+    return this.transaction(() => {
+      const id = input.id ?? createId('mrk');
+      const timestampMs = Math.max(0, Math.round(input.timestampMs));
+      this.db
+        .prepare(
+          `INSERT INTO step_markers (
+             id, session_id, timestamp_ms, label, note,
+             app_context, window_title, process_name, ui_control, hotkey, keyframe_url
+           )
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          id,
+          input.sessionId,
+          timestampMs,
+          input.label.trim(),
+          input.note?.trim() || null,
+          input.appContext?.trim() || null,
+          input.windowTitle?.trim() || null,
+          input.processName?.trim() || null,
+          input.uiControl?.trim() || null,
+          input.hotkey?.trim() || null,
+          input.keyframeUrl?.trim() || null
+        );
+
+      this.db
+        .prepare(
+          'UPDATE sessions SET duration_ms = MAX(duration_ms, ?), updated_at = ? WHERE id = ?'
+        )
+        .run(timestampMs, nowIso(), input.sessionId);
+
+      return {
         id,
-        input.sessionId,
+        sessionId: input.sessionId,
         timestampMs,
-        input.label.trim(),
-        input.note?.trim() || null,
-        input.appContext?.trim() || null,
-        input.windowTitle?.trim() || null,
-        input.processName?.trim() || null,
-        input.uiControl?.trim() || null,
-        input.hotkey?.trim() || null,
-        input.keyframeUrl?.trim() || null
-      );
-
-    this.db
-      .prepare(
-        'UPDATE sessions SET duration_ms = MAX(duration_ms, ?), updated_at = ? WHERE id = ?'
-      )
-      .run(timestampMs, nowIso(), input.sessionId);
-
-    return {
-      id,
-      sessionId: input.sessionId,
-      timestampMs,
-      label: input.label.trim(),
-      note: input.note?.trim() || undefined,
-      appContext: input.appContext?.trim() || undefined,
-      windowTitle: input.windowTitle?.trim() || undefined,
-      processName: input.processName?.trim() || undefined,
-      uiControl: input.uiControl?.trim() || undefined,
-      hotkey: input.hotkey?.trim() || undefined,
-      keyframeUrl: input.keyframeUrl?.trim() || undefined,
-    };
+        label: input.label.trim(),
+        note: input.note?.trim() || undefined,
+        appContext: input.appContext?.trim() || undefined,
+        windowTitle: input.windowTitle?.trim() || undefined,
+        processName: input.processName?.trim() || undefined,
+        uiControl: input.uiControl?.trim() || undefined,
+        hotkey: input.hotkey?.trim() || undefined,
+        keyframeUrl: input.keyframeUrl?.trim() || undefined,
+      };
+    });
   }
 
   public listStepMarkers(sessionId: string): StepMarker[] {
@@ -1298,77 +1462,79 @@ export class ClonerDatabase {
   // ==================== WORKFLOW ANALYSIS ====================
 
   public saveAnalysis(analysis: WorkflowAnalysis): WorkflowAnalysis {
-    const existing = this.db
-      .prepare('SELECT id, created_at FROM workflow_analyses WHERE session_id = ?')
-      .get(analysis.sessionId) as Record<string, unknown> | undefined;
+    return this.transaction(() => {
+      const existing = this.db
+        .prepare('SELECT id, created_at FROM workflow_analyses WHERE session_id = ?')
+        .get(analysis.sessionId) as Record<string, unknown> | undefined;
 
-    const ts = nowIso();
-    const id = existing ? asString(existing.id) : analysis.id || createId('ana');
-    const createdAt = existing ? asString(existing.created_at) : analysis.createdAt || ts;
+      const ts = nowIso();
+      const id = existing ? asString(existing.id) : analysis.id || createId('ana');
+      const createdAt = existing ? asString(existing.created_at) : analysis.createdAt || ts;
 
-    if (existing) {
+      if (existing) {
+        this.db
+          .prepare(
+            `UPDATE workflow_analyses SET
+              summary = ?,
+              goal_statement = ?,
+              detected_platform = ?,
+              provider_used = ?,
+              steps_json = ?,
+              detected_apps_json = ?,
+              detected_variables_json = ?,
+              ambiguities_json = ?,
+              estimated_time_saved_minutes = ?,
+              automation_feasibility = ?,
+              updated_at = ?
+             WHERE session_id = ?`
+          )
+          .run(
+            analysis.summary,
+            analysis.goalStatement,
+            analysis.detectedPlatform,
+            analysis.providerUsed,
+            JSON.stringify(analysis.steps),
+            JSON.stringify(analysis.detectedApps),
+            JSON.stringify(analysis.detectedVariables),
+            JSON.stringify(analysis.ambiguities),
+            analysis.estimatedTimeSavedMinutes,
+            analysis.automationFeasibility,
+            ts,
+            analysis.sessionId
+          );
+      } else {
+        this.db
+          .prepare(
+            `INSERT INTO workflow_analyses (
+              id, session_id, summary, goal_statement, detected_platform, provider_used,
+              steps_json, detected_apps_json, detected_variables_json, ambiguities_json,
+              estimated_time_saved_minutes, automation_feasibility, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          )
+          .run(
+            id,
+            analysis.sessionId,
+            analysis.summary,
+            analysis.goalStatement,
+            analysis.detectedPlatform,
+            analysis.providerUsed,
+            JSON.stringify(analysis.steps),
+            JSON.stringify(analysis.detectedApps),
+            JSON.stringify(analysis.detectedVariables),
+            JSON.stringify(analysis.ambiguities),
+            analysis.estimatedTimeSavedMinutes,
+            analysis.automationFeasibility,
+            createdAt,
+            ts
+          );
+      }
+
       this.db
-        .prepare(
-          `UPDATE workflow_analyses SET
-            summary = ?,
-            goal_statement = ?,
-            detected_platform = ?,
-            provider_used = ?,
-            steps_json = ?,
-            detected_apps_json = ?,
-            detected_variables_json = ?,
-            ambiguities_json = ?,
-            estimated_time_saved_minutes = ?,
-            automation_feasibility = ?,
-            updated_at = ?
-           WHERE session_id = ?`
-        )
-        .run(
-          analysis.summary,
-          analysis.goalStatement,
-          analysis.detectedPlatform,
-          analysis.providerUsed,
-          JSON.stringify(analysis.steps),
-          JSON.stringify(analysis.detectedApps),
-          JSON.stringify(analysis.detectedVariables),
-          JSON.stringify(analysis.ambiguities),
-          analysis.estimatedTimeSavedMinutes,
-          analysis.automationFeasibility,
-          ts,
-          analysis.sessionId
-        );
-    } else {
-      this.db
-        .prepare(
-          `INSERT INTO workflow_analyses (
-            id, session_id, summary, goal_statement, detected_platform, provider_used,
-            steps_json, detected_apps_json, detected_variables_json, ambiguities_json,
-            estimated_time_saved_minutes, automation_feasibility, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-        )
-        .run(
-          id,
-          analysis.sessionId,
-          analysis.summary,
-          analysis.goalStatement,
-          analysis.detectedPlatform,
-          analysis.providerUsed,
-          JSON.stringify(analysis.steps),
-          JSON.stringify(analysis.detectedApps),
-          JSON.stringify(analysis.detectedVariables),
-          JSON.stringify(analysis.ambiguities),
-          analysis.estimatedTimeSavedMinutes,
-          analysis.automationFeasibility,
-          createdAt,
-          ts
-        );
-    }
+        .prepare('UPDATE sessions SET updated_at = ? WHERE id = ?')
+        .run(ts, analysis.sessionId);
 
-    this.db
-      .prepare('UPDATE sessions SET updated_at = ? WHERE id = ?')
-      .run(ts, analysis.sessionId);
-
-    return this.getAnalysis(analysis.sessionId)!;
+      return this.getAnalysis(analysis.sessionId)!;
+    });
   }
 
   public getAnalysis(sessionId: string): WorkflowAnalysis | null {
@@ -1402,42 +1568,70 @@ export class ClonerDatabase {
 
   public replaceQuestions(
     sessionId: string,
-    questions: ClarificationQuestion[]
+    questions: Array<ClarificationQuestion & { ambiguityId?: string }>
   ): ClarificationQuestion[] {
-    this.db.prepare('DELETE FROM clarification_questions WHERE session_id = ?').run(sessionId);
-    return this.appendQuestions(sessionId, questions);
+    return this.transaction(() => {
+      this.db.prepare('DELETE FROM clarification_questions WHERE session_id = ?').run(sessionId);
+      return this.appendQuestions(sessionId, questions);
+    });
   }
 
   public appendQuestions(
     sessionId: string,
-    questions: ClarificationQuestion[]
+    questions: Array<ClarificationQuestion & { ambiguityId?: string }>
   ): ClarificationQuestion[] {
-    const stmt = this.db.prepare(
-      `INSERT INTO clarification_questions (
-        id, session_id, round, order_index, category, question, why_asking,
-        suggested_options_json, required, answer, answer_audio_url, answered_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    );
-
-    for (const q of questions) {
-      stmt.run(
-        q.id || createId('qst'),
-        sessionId,
-        q.round,
-        q.orderIndex,
-        q.category,
-        q.question,
-        q.whyAsking,
-        JSON.stringify(q.suggestedOptions ?? []),
-        q.required ? 1 : 0,
-        q.answer ?? null,
-        q.answerAudioUrl ?? null,
-        q.answeredAt ?? null
+    return this.transaction(() => {
+      const analysis = this.getAnalysis(sessionId);
+      const usedAmbiguityIds = new Set<string>(
+        (
+          this.db
+            .prepare(
+              'SELECT ambiguity_id FROM clarification_questions WHERE session_id = ? AND ambiguity_id IS NOT NULL'
+            )
+            .all(sessionId) as Array<Record<string, unknown>>
+        )
+          .map((r) => asOptionalString(r.ambiguity_id))
+          .filter((v): v is string => Boolean(v))
       );
-    }
 
-    this.db.prepare('UPDATE sessions SET updated_at = ? WHERE id = ?').run(nowIso(), sessionId);
-    return this.listQuestions(sessionId);
+      const stmt = this.db.prepare(
+        `INSERT INTO clarification_questions (
+          id, session_id, round, order_index, category, question, why_asking,
+          suggested_options_json, required, answer, answer_audio_url, answered_at, ambiguity_id
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      );
+
+      for (const q of questions) {
+        let linkedAmbiguityId = q.ambiguityId ?? null;
+        if (!linkedAmbiguityId && analysis) {
+          const match = analysis.ambiguities.find(
+            (a) => a.category === q.category && !a.resolved && !usedAmbiguityIds.has(a.id)
+          );
+          if (match) {
+            linkedAmbiguityId = match.id;
+            usedAmbiguityIds.add(match.id);
+          }
+        }
+        stmt.run(
+          q.id || createId('qst'),
+          sessionId,
+          q.round,
+          q.orderIndex,
+          q.category,
+          q.question,
+          q.whyAsking,
+          JSON.stringify(q.suggestedOptions ?? []),
+          q.required ? 1 : 0,
+          q.answer ?? null,
+          q.answerAudioUrl ?? null,
+          q.answeredAt ?? null,
+          linkedAmbiguityId
+        );
+      }
+
+      this.db.prepare('UPDATE sessions SET updated_at = ? WHERE id = ?').run(nowIso(), sessionId);
+      return this.listQuestions(sessionId);
+    });
   }
 
   public listQuestions(sessionId: string): ClarificationQuestion[] {
@@ -1493,138 +1687,171 @@ export class ClonerDatabase {
     answer: string,
     answerAudioUrl?: string
   ): ClarificationQuestion | null {
-    const existing = this.getQuestion(sessionId, questionId);
-    if (!existing) return null;
+    return this.transaction(() => {
+      const row = this.db
+        .prepare('SELECT * FROM clarification_questions WHERE session_id = ? AND id = ?')
+        .get(sessionId, questionId) as Record<string, unknown> | undefined;
+      if (!row) return null;
 
-    const answeredAt = nowIso();
-    const audioUrl = answerAudioUrl ?? existing.answerAudioUrl ?? null;
+      const existingCategory = asString(row.category);
+      const linkedAmbiguityId = asOptionalString(row.ambiguity_id);
+      const answeredAt = nowIso();
+      const audioUrl = answerAudioUrl ?? asOptionalString(row.answer_audio_url) ?? null;
 
-    this.db
-      .prepare(
-        `UPDATE clarification_questions
-         SET answer = ?, answer_audio_url = ?, answered_at = ?
-         WHERE session_id = ? AND id = ?`
-      )
-      .run(answer.trim(), audioUrl, answeredAt, sessionId, questionId);
+      this.db
+        .prepare(
+          `UPDATE clarification_questions
+           SET answer = ?, answer_audio_url = ?, answered_at = ?
+           WHERE session_id = ? AND id = ?`
+        )
+        .run(answer.trim(), audioUrl, answeredAt, sessionId, questionId);
 
-    // Resolve matching ambiguities in analysis
-    const analysis = this.getAnalysis(sessionId);
-    if (analysis) {
-      let changed = false;
-      const updatedAmbiguities = analysis.ambiguities.map((amb) => {
-        if (amb.category === existing.category && !amb.resolved) {
-          changed = true;
-          return { ...amb, resolved: true };
+      // Resolve ONLY the linked ambiguity (or at most the first unresolved ambiguity in this category)
+      const analysis = this.getAnalysis(sessionId);
+      if (analysis) {
+        let resolvedOne = false;
+        const updatedAmbiguities = analysis.ambiguities.map((amb) => {
+          if (amb.resolved) return amb;
+          if (linkedAmbiguityId) {
+            if (amb.id === linkedAmbiguityId) {
+              resolvedOne = true;
+              return { ...amb, resolved: true };
+            }
+            return amb;
+          }
+          if (!resolvedOne && amb.category === existingCategory) {
+            resolvedOne = true;
+            return { ...amb, resolved: true };
+          }
+          return amb;
+        });
+        if (resolvedOne) {
+          this.saveAnalysis({ ...analysis, ambiguities: updatedAmbiguities });
         }
-        return amb;
-      });
-      if (changed) {
-        this.saveAnalysis({ ...analysis, ambiguities: updatedAmbiguities });
       }
-    }
 
-    this.db.prepare('UPDATE sessions SET updated_at = ? WHERE id = ?').run(answeredAt, sessionId);
-    return this.getQuestion(sessionId, questionId);
+      this.db.prepare('UPDATE sessions SET updated_at = ? WHERE id = ?').run(answeredAt, sessionId);
+      return this.getQuestion(sessionId, questionId);
+    });
   }
 
   // ==================== AGENTS ====================
 
-  public saveAgent(agent: AgentSpec): AgentSpec {
-    const existing = this.db.prepare('SELECT id, created_at FROM agents WHERE id = ?').get(agent.id) as
+  public saveAgent(agent: AgentSpec & { createdById?: string }): AgentSpec {
+    return this.transaction(() => {
+      const existing = this.db
+        .prepare('SELECT id, created_at, created_by_id FROM agents WHERE id = ?')
+        .get(agent.id) as Record<string, unknown> | undefined;
+
+      const ts = nowIso();
+      const id = agent.id || createId('agt');
+      const createdAt = existing ? asString(existing.created_at) : agent.createdAt || ts;
+      const createdById =
+        agent.createdById ?? (existing ? asOptionalString(existing.created_by_id) : undefined) ?? null;
+      const environment: AgentLifecycleStage = agent.environment ?? 'draft';
+
+      if (existing) {
+        this.db
+          .prepare(
+            `UPDATE agents SET
+              session_id = ?, name = ?, codename = ?, tagline = ?, description = ?,
+              archetype = ?, avatar_color = ?, avatar_initials = ?, version = ?, status = ?,
+              environment = ?, created_by = ?, created_by_id = ?, approved_by = ?, target_platform = ?,
+              persona_json = ?, system_prompt = ?, trigger_json = ?, inputs_json = ?,
+              tools_json = ?, blueprint_json = ?, guardrails_json = ?,
+              edge_case_rules_json = ?, success_criteria_json = ?, provider_used = ?,
+              updated_at = ?
+             WHERE id = ?`
+          )
+          .run(
+            agent.sessionId,
+            agent.name,
+            agent.codename,
+            agent.tagline,
+            agent.description,
+            agent.archetype ?? null,
+            agent.avatarColor,
+            agent.avatarInitials,
+            agent.version,
+            agent.status,
+            environment,
+            agent.createdBy ?? null,
+            createdById,
+            agent.approvedBy ?? null,
+            agent.targetPlatform,
+            JSON.stringify(agent.persona),
+            agent.systemPrompt,
+            JSON.stringify(agent.trigger),
+            JSON.stringify(agent.inputs),
+            JSON.stringify(agent.tools),
+            JSON.stringify(agent.blueprint),
+            JSON.stringify(agent.guardrails),
+            JSON.stringify(agent.edgeCaseRules),
+            JSON.stringify(agent.successCriteria),
+            agent.providerUsed,
+            ts,
+            id
+          );
+      } else {
+        this.db
+          .prepare(
+            `INSERT INTO agents (
+              id, session_id, name, codename, tagline, description,
+              archetype, avatar_color, avatar_initials, version, status,
+              environment, created_by, created_by_id, approved_by, target_platform,
+              persona_json, system_prompt, trigger_json, inputs_json,
+              tools_json, blueprint_json, guardrails_json,
+              edge_case_rules_json, success_criteria_json, provider_used,
+              created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          )
+          .run(
+            id,
+            agent.sessionId,
+            agent.name,
+            agent.codename,
+            agent.tagline,
+            agent.description,
+            agent.archetype ?? null,
+            agent.avatarColor,
+            agent.avatarInitials,
+            agent.version,
+            agent.status,
+            environment,
+            agent.createdBy ?? null,
+            createdById,
+            agent.approvedBy ?? null,
+            agent.targetPlatform,
+            JSON.stringify(agent.persona),
+            agent.systemPrompt,
+            JSON.stringify(agent.trigger),
+            JSON.stringify(agent.inputs),
+            JSON.stringify(agent.tools),
+            JSON.stringify(agent.blueprint),
+            JSON.stringify(agent.guardrails),
+            JSON.stringify(agent.edgeCaseRules),
+            JSON.stringify(agent.successCriteria),
+            agent.providerUsed,
+            createdAt,
+            ts
+          );
+      }
+
+      return this.getAgent(id)!;
+    });
+  }
+
+  public getAgentCreatedById(id: string): string | undefined {
+    const row = this.db.prepare('SELECT created_by_id FROM agents WHERE id = ?').get(id) as
       | Record<string, unknown>
       | undefined;
+    return asOptionalString(row?.created_by_id);
+  }
 
-    const ts = nowIso();
-    const id = agent.id || createId('agt');
-    const createdAt = existing ? asString(existing.created_at) : agent.createdAt || ts;
-    const environment: AgentLifecycleStage = agent.environment ?? 'draft';
-
-    if (existing) {
-      this.db
-        .prepare(
-          `UPDATE agents SET
-            session_id = ?, name = ?, codename = ?, tagline = ?, description = ?,
-            archetype = ?, avatar_color = ?, avatar_initials = ?, version = ?, status = ?,
-            environment = ?, created_by = ?, approved_by = ?, target_platform = ?,
-            persona_json = ?, system_prompt = ?, trigger_json = ?, inputs_json = ?,
-            tools_json = ?, blueprint_json = ?, guardrails_json = ?,
-            edge_case_rules_json = ?, success_criteria_json = ?, provider_used = ?,
-            updated_at = ?
-           WHERE id = ?`
-        )
-        .run(
-          agent.sessionId,
-          agent.name,
-          agent.codename,
-          agent.tagline,
-          agent.description,
-          agent.archetype ?? null,
-          agent.avatarColor,
-          agent.avatarInitials,
-          agent.version,
-          agent.status,
-          environment,
-          agent.createdBy ?? null,
-          agent.approvedBy ?? null,
-          agent.targetPlatform,
-          JSON.stringify(agent.persona),
-          agent.systemPrompt,
-          JSON.stringify(agent.trigger),
-          JSON.stringify(agent.inputs),
-          JSON.stringify(agent.tools),
-          JSON.stringify(agent.blueprint),
-          JSON.stringify(agent.guardrails),
-          JSON.stringify(agent.edgeCaseRules),
-          JSON.stringify(agent.successCriteria),
-          agent.providerUsed,
-          ts,
-          id
-        );
-    } else {
-      this.db
-        .prepare(
-          `INSERT INTO agents (
-            id, session_id, name, codename, tagline, description,
-            archetype, avatar_color, avatar_initials, version, status,
-            environment, created_by, approved_by, target_platform,
-            persona_json, system_prompt, trigger_json, inputs_json,
-            tools_json, blueprint_json, guardrails_json,
-            edge_case_rules_json, success_criteria_json, provider_used,
-            created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-        )
-        .run(
-          id,
-          agent.sessionId,
-          agent.name,
-          agent.codename,
-          agent.tagline,
-          agent.description,
-          agent.archetype ?? null,
-          agent.avatarColor,
-          agent.avatarInitials,
-          agent.version,
-          agent.status,
-          environment,
-          agent.createdBy ?? null,
-          agent.approvedBy ?? null,
-          agent.targetPlatform,
-          JSON.stringify(agent.persona),
-          agent.systemPrompt,
-          JSON.stringify(agent.trigger),
-          JSON.stringify(agent.inputs),
-          JSON.stringify(agent.tools),
-          JSON.stringify(agent.blueprint),
-          JSON.stringify(agent.guardrails),
-          JSON.stringify(agent.edgeCaseRules),
-          JSON.stringify(agent.successCriteria),
-          agent.providerUsed,
-          createdAt,
-          ts
-        );
-    }
-
-    return this.getAgent(id)!;
+  public setAgentCreatorId(id: string, createdById: string): void {
+    const clean = createdById.trim();
+    if (!clean) return;
+    this.db.prepare('UPDATE agents SET created_by_id = ? WHERE id = ?').run(clean, id);
   }
 
   private mapAgentRow(row: Record<string, unknown>): AgentSpec {
@@ -1699,83 +1926,139 @@ export class ClonerDatabase {
     return rows.map((row) => this.mapAgentRow(row));
   }
 
-  public updateAgent(id: string, patch: Partial<AgentSpec>): AgentSpec | null {
-    const current = this.getAgent(id);
-    if (!current) return null;
+  public updateAgent(
+    id: string,
+    patch: Partial<AgentSpec> & { createdById?: string }
+  ): AgentSpec | null {
+    return this.transaction(() => {
+      const current = this.getAgent(id);
+      if (!current) return null;
+      const existingCreatedById = this.getAgentCreatedById(id);
 
-    const merged: AgentSpec = {
-      ...current,
-      ...patch,
-      id: current.id,
-      sessionId: current.sessionId,
-      createdAt: current.createdAt,
-      environment: patch.environment ?? current.environment ?? 'draft',
-      persona: patch.persona ? { ...current.persona, ...patch.persona } : current.persona,
-      trigger: patch.trigger ? { ...current.trigger, ...patch.trigger } : current.trigger,
-      version: patch.version ?? current.version + 1,
-      updatedAt: nowIso(),
-    };
+      const merged: AgentSpec & { createdById?: string } = {
+        ...current,
+        ...patch,
+        id: current.id,
+        sessionId: current.sessionId,
+        createdAt: current.createdAt,
+        createdById: patch.createdById ?? existingCreatedById,
+        environment: patch.environment ?? current.environment ?? 'draft',
+        approvedBy: 'approvedBy' in patch ? patch.approvedBy : current.approvedBy,
+        persona: patch.persona ? { ...current.persona, ...patch.persona } : current.persona,
+        trigger: patch.trigger ? { ...current.trigger, ...patch.trigger } : current.trigger,
+        version: patch.version ?? current.version + 1,
+        updatedAt: nowIso(),
+      };
 
-    return this.saveAgent(merged);
+      return this.saveAgent(merged);
+    });
   }
 
   public deleteAgent(id: string): boolean {
-    const existing = this.db.prepare('SELECT id FROM agents WHERE id = ?').get(id);
-    if (!existing) return false;
-    this.db.prepare('UPDATE sessions SET agent_id = NULL WHERE agent_id = ?').run(id);
-    this.db.prepare('DELETE FROM agents WHERE id = ?').run(id);
-    return true;
+    return this.transaction(() => {
+      const existing = this.db.prepare('SELECT id FROM agents WHERE id = ?').get(id);
+      if (!existing) return false;
+      this.db.prepare('UPDATE sessions SET agent_id = NULL WHERE agent_id = ?').run(id);
+      this.db.prepare('DELETE FROM desktop_worker_jobs WHERE agent_id = ?').run(id);
+      this.db.prepare('DELETE FROM webhook_nonces WHERE agent_id = ?').run(id);
+      this.db.prepare('DELETE FROM scheduler_fires WHERE agent_id = ?').run(id);
+      this.db.prepare('DELETE FROM agents WHERE id = ?').run(id);
+      return true;
+    });
   }
 
   // ==================== AGENT RUNS & PENDING APPROVALS ====================
 
-  public saveAgentRun(run: AgentRun): AgentRun {
-    const existing = this.db.prepare('SELECT id FROM agent_runs WHERE id = ?').get(run.id);
-
-    if (existing) {
-      this.db
+  public saveAgentRun(run: AgentRun, runtime?: RunRuntimeState): AgentRun {
+    return this.transaction(() => {
+      const existing = this.db
         .prepare(
-          `UPDATE agent_runs SET
-            status = ?, inputs_json = ?, steps_json = ?, summary = ?,
-            initiated_by = COALESCE(?, initiated_by),
-            initiated_role = COALESCE(?, initiated_role),
-            finished_at = ?
-           WHERE id = ?`
+          `SELECT id, initiated_by_id, blueprint_snapshot_json, context_json, deadline_at, waiting_job_id
+           FROM agent_runs WHERE id = ?`
         )
-        .run(
-          run.status,
-          JSON.stringify(run.inputs),
-          JSON.stringify(run.steps),
-          run.summary ?? null,
-          run.initiatedBy ?? null,
-          run.initiatedRole ?? null,
-          run.finishedAt ?? null,
-          run.id
-        );
-    } else {
-      this.db
-        .prepare(
-          `INSERT INTO agent_runs (
-            id, agent_id, mode, status, inputs_json, steps_json, summary,
-            initiated_by, initiated_role, started_at, finished_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-        )
-        .run(
-          run.id,
-          run.agentId,
-          run.mode,
-          run.status,
-          JSON.stringify(run.inputs),
-          JSON.stringify(run.steps),
-          run.summary ?? null,
-          run.initiatedBy ?? null,
-          run.initiatedRole ?? null,
-          run.startedAt,
-          run.finishedAt ?? null
-        );
-    }
+        .get(run.id) as Record<string, unknown> | undefined;
 
-    return this.getAgentRun(run.id)!;
+      const initiatedById =
+        runtime?.initiatedById ?? (existing ? asOptionalString(existing.initiated_by_id) : undefined) ?? null;
+      const blueprintSnapshotJson =
+        runtime?.blueprintSnapshot !== undefined
+          ? JSON.stringify(runtime.blueprintSnapshot)
+          : (existing ? asOptionalString(existing.blueprint_snapshot_json) : undefined) ?? null;
+      const contextJson =
+        runtime?.executionContext !== undefined
+          ? JSON.stringify(runtime.executionContext)
+          : (existing ? asOptionalString(existing.context_json) : undefined) ?? null;
+      const deadlineAt =
+        runtime?.deadlineAt !== undefined
+          ? runtime.deadlineAt
+          : (existing ? asOptionalString(existing.deadline_at) : undefined) ?? null;
+      const waitingJobId =
+        runtime && 'waitingJobId' in runtime
+          ? (runtime.waitingJobId ?? null)
+          : (existing ? asOptionalString(existing.waiting_job_id) : undefined) ?? null;
+
+      if (existing) {
+        this.db
+          .prepare(
+            `UPDATE agent_runs SET
+              status = ?, inputs_json = ?, steps_json = ?, summary = ?,
+              initiated_by = COALESCE(?, initiated_by),
+              initiated_by_id = COALESCE(?, initiated_by_id),
+              initiated_role = COALESCE(?, initiated_role),
+              blueprint_snapshot_json = COALESCE(?, blueprint_snapshot_json),
+              context_json = ?,
+              deadline_at = ?,
+              waiting_job_id = ?,
+              finished_at = ?
+             WHERE id = ?`
+          )
+          .run(
+            run.status,
+            JSON.stringify(run.inputs),
+            JSON.stringify(run.steps),
+            run.summary ?? null,
+            run.initiatedBy ?? null,
+            initiatedById,
+            run.initiatedRole ?? null,
+            blueprintSnapshotJson,
+            contextJson,
+            deadlineAt,
+            waitingJobId,
+            run.finishedAt ?? null,
+            run.id
+          );
+      } else {
+        this.db
+          .prepare(
+            `INSERT INTO agent_runs (
+              id, agent_id, mode, status, inputs_json, steps_json, summary,
+              initiated_by, initiated_by_id, initiated_role,
+              blueprint_snapshot_json, context_json, deadline_at, waiting_job_id,
+              started_at, finished_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          )
+          .run(
+            run.id,
+            run.agentId,
+            run.mode,
+            run.status,
+            JSON.stringify(run.inputs),
+            JSON.stringify(run.steps),
+            run.summary ?? null,
+            run.initiatedBy ?? null,
+            initiatedById,
+            run.initiatedRole ?? null,
+            blueprintSnapshotJson,
+            contextJson,
+            deadlineAt,
+            waitingJobId,
+            run.startedAt,
+            run.finishedAt ?? null
+          );
+      }
+
+      return this.getAgentRun(run.id)!;
+    });
   }
 
   private mapRunRow(row: Record<string, unknown>): AgentRun {
@@ -1796,6 +2079,20 @@ export class ClonerDatabase {
     };
   }
 
+  private mapRunRuntimeState(row: Record<string, unknown>): RunRuntimeState {
+    return {
+      initiatedById: asOptionalString(row.initiated_by_id),
+      blueprintSnapshot: row.blueprint_snapshot_json
+        ? parseJson<AgentBlueprintStep[] | undefined>(row.blueprint_snapshot_json, undefined)
+        : undefined,
+      executionContext: row.context_json
+        ? parseJson<Record<string, unknown> | undefined>(row.context_json, undefined)
+        : undefined,
+      deadlineAt: asOptionalString(row.deadline_at),
+      waitingJobId: asOptionalString(row.waiting_job_id) ?? null,
+    };
+  }
+
   public getAgentRun(runId: string): AgentRun | null {
     const row = this.db
       .prepare(
@@ -1809,17 +2106,176 @@ export class ClonerDatabase {
     return this.mapRunRow(row);
   }
 
-  public listAgentRuns(agentId: string): AgentRun[] {
+  public getRunRuntimeState(runId: string): RunRuntimeState | null {
+    const row = this.db
+      .prepare(
+        `SELECT initiated_by_id, blueprint_snapshot_json, context_json, deadline_at, waiting_job_id
+         FROM agent_runs WHERE id = ?`
+      )
+      .get(runId) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    return this.mapRunRuntimeState(row);
+  }
+
+  public findRunByWaitingJobId(
+    jobId: string
+  ): { run: AgentRun; runtime: RunRuntimeState } | null {
+    const row = this.db
+      .prepare(
+        `SELECT r.*, a.name AS agent_name
+         FROM agent_runs r
+         LEFT JOIN agents a ON r.agent_id = a.id
+         WHERE r.waiting_job_id = ?
+         LIMIT 1`
+      )
+      .get(jobId) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    return {
+      run: this.mapRunRow(row),
+      runtime: this.mapRunRuntimeState(row),
+    };
+  }
+
+  public listAgentRuns(agentId: string, limit = 100): AgentRun[] {
+    const safeLimit = Math.max(1, Math.min(500, Math.round(limit)));
     const rows = this.db
       .prepare(
         `SELECT r.*, a.name AS agent_name
          FROM agent_runs r
          LEFT JOIN agents a ON r.agent_id = a.id
          WHERE r.agent_id = ?
-         ORDER BY r.started_at DESC`
+         ORDER BY r.started_at DESC
+         LIMIT ?`
       )
-      .all(agentId) as Array<Record<string, unknown>>;
+      .all(agentId, safeLimit) as Array<Record<string, unknown>>;
     return rows.map((row) => this.mapRunRow(row));
+  }
+
+  /**
+   * Reconciles orphaned `running` runs on startup (e.g. after crash/restart).
+   * Runs actively waiting on a still-live DesktopWorkerJob within deadline are preserved;
+   * all other in-flight `running` runs are marked `failed`.
+   */
+  public reconcileStaleRuns(
+    reason = 'Run interrupted by server restart before completion'
+  ): number {
+    return this.transaction(() => {
+      const ts = nowIso();
+      const rows = this.db
+        .prepare("SELECT * FROM agent_runs WHERE status = 'running'")
+        .all() as Array<Record<string, unknown>>;
+
+      let reconciled = 0;
+      for (const row of rows) {
+        const waitingJobId = asOptionalString(row.waiting_job_id);
+        const deadlineAt = asOptionalString(row.deadline_at);
+        const isExpired = Boolean(deadlineAt && deadlineAt <= ts);
+
+        if (waitingJobId && !isExpired) {
+          const job = this.getWorkerJob(waitingJobId);
+          if (job && (job.status === 'queued' || job.status === 'claimed')) {
+            continue;
+          }
+        }
+
+        const run = this.mapRunRow(row);
+        const failureText = isExpired
+          ? `Run exceeded execution deadline (${deadlineAt})`
+          : reason;
+        const updatedSteps = run.steps.map((s) =>
+          s.status === 'running'
+            ? {
+                ...s,
+                status: 'failed' as const,
+                finishedAt: ts,
+                outputSummary: failureText,
+              }
+            : s
+        );
+
+        this.db
+          .prepare(
+            `UPDATE agent_runs
+             SET status = 'failed', steps_json = ?, summary = ?, waiting_job_id = NULL, finished_at = ?
+             WHERE id = ?`
+          )
+          .run(JSON.stringify(updatedSteps), failureText, ts, run.id);
+        reconciled += 1;
+      }
+
+      return reconciled;
+    });
+  }
+
+  /**
+   * Marks any `running` run whose `deadline_at` has elapsed as `failed`,
+   * and fails any linked pending/claimed worker job.
+   */
+  public reconcileExpiredRuns(nowMs = Date.now()): number {
+    return this.transaction(() => {
+      const ts = new Date(nowMs).toISOString();
+      const rows = this.db
+        .prepare(
+          `SELECT * FROM agent_runs
+           WHERE status = 'running' AND deadline_at IS NOT NULL AND deadline_at <= ?`
+        )
+        .all(ts) as Array<Record<string, unknown>>;
+
+      let failedCount = 0;
+      for (const row of rows) {
+        const run = this.mapRunRow(row);
+        const waitingJobId = asOptionalString(row.waiting_job_id);
+        const reason = `Run timed out after exceeding execution deadline (${asString(row.deadline_at)}).`;
+        const updatedSteps = run.steps.map((s) =>
+          s.status === 'running'
+            ? {
+                ...s,
+                status: 'failed' as const,
+                finishedAt: ts,
+                outputSummary: reason,
+              }
+            : s
+        );
+
+        this.db
+          .prepare(
+            `UPDATE agent_runs
+             SET status = 'failed', steps_json = ?, summary = ?, waiting_job_id = NULL, finished_at = ?
+             WHERE id = ?`
+          )
+          .run(JSON.stringify(updatedSteps), reason, ts, run.id);
+
+        if (waitingJobId) {
+          this.db
+            .prepare(
+              `UPDATE desktop_worker_jobs
+               SET status = 'failed', completed_at = ?, lease_expires_at = NULL,
+                   last_error = ?, output = COALESCE(output, ?)
+               WHERE id = ? AND status IN ('queued', 'claimed')`
+            )
+            .run(ts, reason, reason, waitingJobId);
+        }
+        failedCount += 1;
+      }
+
+      return failedCount;
+    });
+  }
+
+  public countStaleRunningRuns(staleAfterMs = 10 * 60_000): number {
+    const cutoffIso = new Date(Date.now() - staleAfterMs).toISOString();
+    const now = nowIso();
+    const row = this.db
+      .prepare(
+        `SELECT COUNT(*) AS count FROM agent_runs
+         WHERE status = 'running'
+           AND (
+             (deadline_at IS NOT NULL AND deadline_at <= ?)
+             OR (started_at <= ?)
+           )`
+      )
+      .get(now, cutoffIso) as Record<string, unknown> | undefined;
+    return asNumber(row?.count, 0);
   }
 
   public listPendingApprovals(): PendingApprovalItem[] {
@@ -2349,13 +2805,23 @@ export class ClonerDatabase {
     return rows.map((row) => this.mapAuditRow(row));
   }
 
+  public listAuditLogsAfter(afterSeq: number, limit = 500): AuditLogEntry[] {
+    const safeLimit = Math.max(1, Math.min(2000, Math.round(limit)));
+    const rows = this.db
+      .prepare('SELECT * FROM audit_logs WHERE seq > ? ORDER BY seq ASC LIMIT ?')
+      .all(afterSeq, safeLimit) as Array<Record<string, unknown>>;
+    return rows.map((row) => this.mapAuditRow(row));
+  }
+
   // ==================== LIVE STATEFUL BANK-OPS SANDBOX ====================
 
   public clearLiveSandbox(): void {
-    this.db.prepare('DELETE FROM sandbox_mails').run();
-    this.db.prepare('DELETE FROM sandbox_wires').run();
-    this.db.prepare('DELETE FROM sandbox_recon').run();
-    this.db.prepare('DELETE FROM sandbox_compliance').run();
+    this.transaction(() => {
+      this.db.prepare('DELETE FROM sandbox_mails').run();
+      this.db.prepare('DELETE FROM sandbox_wires').run();
+      this.db.prepare('DELETE FROM sandbox_recon').run();
+      this.db.prepare('DELETE FROM sandbox_compliance').run();
+    });
   }
 
   public countSandboxWires(): number {
@@ -2614,7 +3080,7 @@ export class ClonerDatabase {
       status: asString(row.status, 'OPEN_PENDING_REVIEW') as SandboxComplianceCase['status'],
       sanctionsScreenResult: asString(
         row.sanctions_screen_result,
-        'CLEAR'
+        'PENDING_SCREENING'
       ) as SandboxComplianceCase['sanctionsScreenResult'],
       filedBy: asString(row.filed_by),
       filedAt: asString(row.filed_at),
@@ -2623,7 +3089,11 @@ export class ClonerDatabase {
   }
 
   public insertComplianceCase(
-    input: Omit<SandboxComplianceCase, 'caseId' | 'filedAt'> & { caseId?: string; filedAt?: string }
+    input: Omit<SandboxComplianceCase, 'caseId' | 'filedAt' | 'sanctionsScreenResult'> & {
+      caseId?: string;
+      filedAt?: string;
+      sanctionsScreenResult: SandboxComplianceCase['sanctionsScreenResult'] | 'PENDING_SCREENING';
+    }
   ): SandboxComplianceCase {
     const record: SandboxComplianceCase = {
       caseId: input.caseId ?? `EXC-2026-${crypto.randomBytes(2).toString('hex').toUpperCase()}`,
@@ -2632,7 +3102,8 @@ export class ClonerDatabase {
       varianceAmount: input.varianceAmount,
       severity: input.severity,
       status: input.status,
-      sanctionsScreenResult: input.sanctionsScreenResult,
+      sanctionsScreenResult:
+        input.sanctionsScreenResult as SandboxComplianceCase['sanctionsScreenResult'],
       filedBy: input.filedBy,
       filedAt: input.filedAt ?? nowIso(),
       summary: input.summary,
@@ -2678,7 +3149,7 @@ export class ClonerDatabase {
 
   // ==================== USERS & AUTH ====================
 
-  private mapUserRow(row: Record<string, unknown>): AuthUser {
+  private mapUserRow(row: Record<string, unknown>): DbAuthUser {
     return {
       id: asString(row.id),
       email: asString(row.email),
@@ -2689,6 +3160,15 @@ export class ClonerDatabase {
       active: asNumber(row.active, 1) === 1,
       createdAt: asString(row.created_at),
       lastLoginAt: asOptionalString(row.last_login_at),
+      mustChangePassword: asNumber(row.must_change_password, 0) === 1,
+    };
+  }
+
+  private mapUserRowWithSecrets(row: Record<string, unknown>): DbAuthUserWithSecrets {
+    return {
+      ...this.mapUserRow(row),
+      passwordHash: asString(row.password_hash),
+      tokenVersion: asNumber(row.token_version, 0),
     };
   }
 
@@ -2699,36 +3179,91 @@ export class ClonerDatabase {
     return asNumber(row?.count, 0);
   }
 
-  public listUsers(): AuthUser[] {
+  /** Never includes passwordHash or tokenVersion. */
+  public listUsers(): DbAuthUser[] {
     const rows = this.db
       .prepare('SELECT * FROM users ORDER BY created_at ASC, name ASC')
       .all() as Array<Record<string, unknown>>;
     return rows.map((row) => this.mapUserRow(row));
   }
 
-  public getUserById(id: string): (AuthUser & { passwordHash: string }) | null {
+  public getUserById(id: string): DbAuthUserWithSecrets | null {
     const row = this.db.prepare('SELECT * FROM users WHERE id = ?').get(id) as
       | Record<string, unknown>
       | undefined;
     if (!row) return null;
-    return {
-      ...this.mapUserRow(row),
-      passwordHash: asString(row.password_hash),
-    };
+    return this.mapUserRowWithSecrets(row);
   }
 
-  public getUserByEmail(email: string): (AuthUser & { passwordHash: string }) | null {
+  public getUserByEmail(email: string): DbAuthUserWithSecrets | null {
     const row = this.db
       .prepare('SELECT * FROM users WHERE LOWER(email) = LOWER(?)')
       .get(email.trim()) as Record<string, unknown> | undefined;
     if (!row) return null;
-    return {
-      ...this.mapUserRow(row),
-      passwordHash: asString(row.password_hash),
-    };
+    return this.mapUserRowWithSecrets(row);
   }
 
-  public getUserByRole(role: UserRole): AuthUser | null {
+  public getUserByOidcIdentity(issuer: string, sub: string): DbAuthUserWithSecrets | null {
+    const cleanIssuer = issuer.trim();
+    const cleanSub = sub.trim();
+    if (!cleanIssuer || !cleanSub) return null;
+    const row = this.db
+      .prepare('SELECT * FROM users WHERE oidc_issuer = ? AND oidc_sub = ?')
+      .get(cleanIssuer, cleanSub) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    return this.mapUserRowWithSecrets(row);
+  }
+
+  public linkUserOidcIdentity(id: string, issuer: string, sub: string): void {
+    const cleanIssuer = issuer.trim();
+    const cleanSub = sub.trim();
+    if (!cleanIssuer || !cleanSub) return;
+    this.db
+      .prepare('UPDATE users SET oidc_issuer = ?, oidc_sub = ? WHERE id = ?')
+      .run(cleanIssuer, cleanSub, id);
+  }
+
+  /** Atomically replaces the password hash and revokes all existing sessions (token_version++). */
+  public updateUserPassword(
+    id: string,
+    passwordHash: string,
+    mustChangePassword: boolean
+  ): DbAuthUser | null {
+    const result = this.db
+      .prepare(
+        `UPDATE users
+         SET password_hash = ?, must_change_password = ?, token_version = token_version + 1
+         WHERE id = ?`
+      )
+      .run(passwordHash, mustChangePassword ? 1 : 0, id);
+    if (asNumber(result.changes, 0) === 0) return null;
+    const row = this.db.prepare('SELECT * FROM users WHERE id = ?').get(id) as
+      | Record<string, unknown>
+      | undefined;
+    return row ? this.mapUserRow(row) : null;
+  }
+
+  /** Activates/deactivates a user and revokes all existing sessions (token_version++). */
+  public setUserActive(id: string, active: boolean): DbAuthUser | null {
+    const result = this.db
+      .prepare('UPDATE users SET active = ?, token_version = token_version + 1 WHERE id = ?')
+      .run(active ? 1 : 0, id);
+    if (asNumber(result.changes, 0) === 0) return null;
+    const row = this.db.prepare('SELECT * FROM users WHERE id = ?').get(id) as
+      | Record<string, unknown>
+      | undefined;
+    return row ? this.mapUserRow(row) : null;
+  }
+
+  /** Increments token_version (logout / revoke-all) and returns the new version, or -1 if unknown user. */
+  public bumpUserTokenVersion(id: string): number {
+    const row = this.db
+      .prepare('UPDATE users SET token_version = token_version + 1 WHERE id = ? RETURNING token_version')
+      .get(id) as Record<string, unknown> | undefined;
+    return row ? asNumber(row.token_version, 0) : -1;
+  }
+
+  public getUserByRole(role: UserRole): DbAuthUser | null {
     const row = this.db
       .prepare('SELECT * FROM users WHERE role = ? AND active = 1 ORDER BY created_at ASC LIMIT 1')
       .get(role) as Record<string, unknown> | undefined;
@@ -2745,14 +3280,18 @@ export class ClonerDatabase {
     title?: string;
     department?: string;
     active?: boolean;
-  }): AuthUser {
+    mustChangePassword?: boolean;
+    oidcIssuer?: string;
+    oidcSub?: string;
+  }): DbAuthUser {
     const id = input.id ?? createId('usr');
     const createdAt = nowIso();
     this.db
       .prepare(
         `INSERT INTO users (
-          id, email, name, password_hash, role, title, department, active, created_at, last_login_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`
+          id, email, name, password_hash, role, title, department, active, created_at, last_login_at,
+          must_change_password, token_version, oidc_issuer, oidc_sub
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, 0, ?, ?)`
       )
       .run(
         id,
@@ -2763,7 +3302,10 @@ export class ClonerDatabase {
         input.title?.trim() ?? '',
         input.department?.trim() ?? '',
         input.active === false ? 0 : 1,
-        createdAt
+        createdAt,
+        input.mustChangePassword ? 1 : 0,
+        input.oidcIssuer?.trim() || null,
+        input.oidcSub?.trim() || null
       );
     return this.mapUserRow(
       this.db.prepare('SELECT * FROM users WHERE id = ?').get(id) as Record<string, unknown>
@@ -2945,10 +3487,19 @@ export class ClonerDatabase {
     };
   }
 
-  public listChatMessages(agentId: string): AgentChatMessage[] {
+  public listChatMessages(agentId: string, limit = 200): AgentChatMessage[] {
+    const safeLimit = Math.max(1, Math.min(500, Math.round(limit)));
     const rows = this.db
-      .prepare('SELECT * FROM agent_chat_messages WHERE agent_id = ? ORDER BY created_at ASC, rowid ASC')
-      .all(agentId) as Array<Record<string, unknown>>;
+      .prepare(
+        `SELECT * FROM (
+           SELECT * FROM agent_chat_messages
+           WHERE agent_id = ?
+           ORDER BY created_at DESC, rowid DESC
+           LIMIT ?
+         ) sub
+         ORDER BY created_at ASC, rowid ASC`
+      )
+      .all(agentId, safeLimit) as Array<Record<string, unknown>>;
     return rows.map((row) => this.mapChatMessageRow(row));
   }
 
@@ -2991,7 +3542,7 @@ export class ClonerDatabase {
     this.db.prepare('DELETE FROM agent_chat_messages WHERE agent_id = ?').run(agentId);
   }
 
-  // ==================== AGENT SIGNED WEBHOOKS ====================
+  // ==================== AGENT SIGNED WEBHOOKS & SCHEDULER STATE ====================
 
   public getWebhookConfig(agentId: string): WebhookConfigInfo {
     const row = this.db
@@ -3030,47 +3581,49 @@ export class ClonerDatabase {
     agentId: string,
     patch: { enabled?: boolean; plainSecret?: string }
   ): WebhookConfigInfo {
-    const existing = this.db
-      .prepare('SELECT * FROM agent_webhooks WHERE agent_id = ?')
-      .get(agentId) as Record<string, unknown> | undefined;
+    return this.transaction(() => {
+      const existing = this.db
+        .prepare('SELECT * FROM agent_webhooks WHERE agent_id = ?')
+        .get(agentId) as Record<string, unknown> | undefined;
 
-    const ts = nowIso();
-    const nextEnabled =
-      patch.enabled !== undefined
-        ? patch.enabled
-          ? 1
-          : 0
-        : existing
-          ? asNumber(existing.enabled, 0)
-          : 0;
-    const nextEncrypted =
-      patch.plainSecret !== undefined
-        ? encryptSecret(patch.plainSecret)
-        : (asOptionalString(existing?.secret_encrypted) ?? null);
-    const nextPreview =
-      patch.plainSecret !== undefined
-        ? formatSecretPreview(patch.plainSecret)
-        : (asOptionalString(existing?.secret_preview) ?? null);
+      const ts = nowIso();
+      const nextEnabled =
+        patch.enabled !== undefined
+          ? patch.enabled
+            ? 1
+            : 0
+          : existing
+            ? asNumber(existing.enabled, 0)
+            : 0;
+      const nextEncrypted =
+        patch.plainSecret !== undefined
+          ? encryptSecret(patch.plainSecret)
+          : (asOptionalString(existing?.secret_encrypted) ?? null);
+      const nextPreview =
+        patch.plainSecret !== undefined
+          ? formatSecretPreview(patch.plainSecret)
+          : (asOptionalString(existing?.secret_preview) ?? null);
 
-    if (existing) {
-      this.db
-        .prepare(
-          `UPDATE agent_webhooks
-           SET enabled = ?, secret_encrypted = ?, secret_preview = ?, updated_at = ?
-           WHERE agent_id = ?`
-        )
-        .run(nextEnabled, nextEncrypted, nextPreview, ts, agentId);
-    } else {
-      this.db
-        .prepare(
-          `INSERT INTO agent_webhooks (
-            agent_id, enabled, secret_encrypted, secret_preview, last_triggered_at, trigger_count, updated_at
-          ) VALUES (?, ?, ?, ?, NULL, 0, ?)`
-        )
-        .run(agentId, nextEnabled, nextEncrypted, nextPreview, ts);
-    }
+      if (existing) {
+        this.db
+          .prepare(
+            `UPDATE agent_webhooks
+             SET enabled = ?, secret_encrypted = ?, secret_preview = ?, updated_at = ?
+             WHERE agent_id = ?`
+          )
+          .run(nextEnabled, nextEncrypted, nextPreview, ts, agentId);
+      } else {
+        this.db
+          .prepare(
+            `INSERT INTO agent_webhooks (
+              agent_id, enabled, secret_encrypted, secret_preview, last_triggered_at, trigger_count, updated_at
+            ) VALUES (?, ?, ?, ?, NULL, 0, ?)`
+          )
+          .run(agentId, nextEnabled, nextEncrypted, nextPreview, ts);
+      }
 
-    return this.getWebhookConfig(agentId);
+      return this.getWebhookConfig(agentId);
+    });
   }
 
   public recordWebhookTrigger(agentId: string): WebhookConfigInfo {
@@ -3083,6 +3636,71 @@ export class ClonerDatabase {
       )
       .run(ts, ts, agentId);
     return this.getWebhookConfig(agentId);
+  }
+
+  /**
+   * DB-backed webhook replay protection. Returns true if the nonce is fresh and recorded,
+   * or false if an unexpired matching nonce already exists (replay detected).
+   */
+  public recordWebhookNonce(
+    agentId: string,
+    nonce: string,
+    ttlMs: number,
+    nowMs = Date.now()
+  ): boolean {
+    return this.transaction(() => {
+      const nowStr = new Date(nowMs).toISOString();
+      const expiresStr = new Date(nowMs + Math.max(1_000, ttlMs)).toISOString();
+      this.db.prepare('DELETE FROM webhook_nonces WHERE expires_at <= ?').run(nowStr);
+      const res = this.db
+        .prepare(
+          `INSERT OR IGNORE INTO webhook_nonces (agent_id, nonce, expires_at)
+           VALUES (?, ?, ?)`
+        )
+        .run(agentId, nonce, expiresStr);
+      return asNumber(res.changes, 0) === 1;
+    });
+  }
+
+  /**
+   * Persists a cron fire claim for `(agentId, minuteKey)` so restarts or multiple nodes
+   * never double-fire the same scheduled minute. Returns true if claimed by this caller.
+   */
+  public claimSchedulerFire(agentId: string, minuteKey: string, firedAtIso: string): boolean {
+    return this.transaction(() => {
+      const pruneCutoff = new Date(Date.now() - 7 * 24 * 60 * 60_000).toISOString();
+      this.db.prepare('DELETE FROM scheduler_fires WHERE fired_at < ?').run(pruneCutoff);
+      const res = this.db
+        .prepare(
+          `INSERT OR IGNORE INTO scheduler_fires (agent_id, minute_key, fired_at)
+           VALUES (?, ?, ?)`
+        )
+        .run(agentId, minuteKey, firedAtIso);
+      return asNumber(res.changes, 0) === 1;
+    });
+  }
+
+  public recordManualSchedulerFire(agentId: string, firedAtIso: string): void {
+    const key = `manual:${firedAtIso}:${createId('sf')}`;
+    this.db
+      .prepare(
+        `INSERT OR IGNORE INTO scheduler_fires (agent_id, minute_key, fired_at)
+         VALUES (?, ?, ?)`
+      )
+      .run(agentId, key, firedAtIso);
+  }
+
+  public getLastSchedulerFires(): Map<string, string> {
+    const rows = this.db
+      .prepare('SELECT agent_id, MAX(fired_at) AS last_fired_at FROM scheduler_fires GROUP BY agent_id')
+      .all() as Array<Record<string, unknown>>;
+    const map = new Map<string, string>();
+    for (const r of rows) {
+      const id = asOptionalString(r.agent_id);
+      const fired = asOptionalString(r.last_fired_at);
+      if (id && fired) map.set(id, fired);
+    }
+    return map;
   }
 
   // ==================== DESKTOP / VDI WORKER JOB QUEUE ====================
@@ -3104,14 +3722,124 @@ export class ClonerDatabase {
     };
   }
 
-  public listWorkerJobs(status?: DesktopWorkerJob['status']): DesktopWorkerJob[] {
-    const rows = status
-      ? (this.db
-          .prepare('SELECT * FROM desktop_worker_jobs WHERE status = ? ORDER BY created_at DESC LIMIT 100')
-          .all(status) as Array<Record<string, unknown>>)
-      : (this.db
-          .prepare('SELECT * FROM desktop_worker_jobs ORDER BY created_at DESC LIMIT 100')
-          .all() as Array<Record<string, unknown>>);
+  /**
+   * Reaps expired worker leases: re-queues jobs with remaining attempts or permanently
+   * fails jobs that exhausted `max_attempts` (and fails any run waiting on them).
+   */
+  public reapExpiredWorkerJobs(nowMs = Date.now()): {
+    requeuedIds: string[];
+    failedJobs: DesktopWorkerJob[];
+  } {
+    return this.transaction(() => {
+      const nowStr = new Date(nowMs).toISOString();
+      const expiredRows = this.db
+        .prepare(
+          `SELECT * FROM desktop_worker_jobs
+           WHERE status = 'claimed' AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?
+           ORDER BY created_at ASC, rowid ASC`
+        )
+        .all(nowStr) as Array<Record<string, unknown>>;
+
+      const requeuedIds: string[] = [];
+      const failedJobs: DesktopWorkerJob[] = [];
+
+      for (const row of expiredRows) {
+        const id = asString(row.id);
+        const attempts = asNumber(row.attempts, 1);
+        const maxAttempts = Math.max(1, asNumber(row.max_attempts, 3));
+
+        if (attempts >= maxAttempts) {
+          const reason = `Worker lease expired after ${attempts}/${maxAttempts} attempt(s); job permanently failed.`;
+          this.db
+            .prepare(
+              `UPDATE desktop_worker_jobs
+               SET status = 'failed', completed_at = ?, lease_expires_at = NULL,
+                   last_error = ?, output = COALESCE(output, ?)
+               WHERE id = ? AND status = 'claimed'`
+            )
+            .run(nowStr, reason, reason, id);
+
+          const updated = this.getWorkerJob(id);
+          if (updated) failedJobs.push(updated);
+
+          // Fail any run actively waiting on this permanently-failed job
+          const waitingRunRow = this.db
+            .prepare(
+              `SELECT * FROM agent_runs WHERE waiting_job_id = ? AND status = 'running' LIMIT 1`
+            )
+            .get(id) as Record<string, unknown> | undefined;
+          if (waitingRunRow) {
+            const run = this.mapRunRow(waitingRunRow);
+            const updatedSteps = run.steps.map((s) =>
+              s.stepId === asString(row.step_id) || s.status === 'running'
+                ? {
+                    ...s,
+                    status: 'failed' as const,
+                    finishedAt: nowStr,
+                    outputSummary: reason,
+                  }
+                : s
+            );
+            this.db
+              .prepare(
+                `UPDATE agent_runs
+                 SET status = 'failed', steps_json = ?, summary = ?, waiting_job_id = NULL, finished_at = ?
+                 WHERE id = ?`
+              )
+              .run(JSON.stringify(updatedSteps), reason, nowStr, run.id);
+          }
+        } else {
+          const reason = `Worker lease expired on attempt ${attempts}/${maxAttempts}; re-queued for retry.`;
+          this.db
+            .prepare(
+              `UPDATE desktop_worker_jobs
+               SET status = 'queued', worker_id = NULL, claimed_at = NULL,
+                   lease_expires_at = NULL, last_error = ?
+               WHERE id = ? AND status = 'claimed'`
+            )
+            .run(reason, id);
+          requeuedIds.push(id);
+        }
+      }
+
+      return { requeuedIds, failedJobs };
+    });
+  }
+
+  public listWorkerJobs(
+    filter?:
+      | DesktopWorkerJob['status']
+      | { status?: DesktopWorkerJob['status']; runId?: string; limit?: number }
+  ): DesktopWorkerJob[] {
+    this.reapExpiredWorkerJobs();
+
+    const status = typeof filter === 'string' ? filter : filter?.status;
+    const runId = typeof filter === 'object' ? filter?.runId?.trim() : undefined;
+    const rawLimit = typeof filter === 'object' ? filter?.limit : undefined;
+    const safeLimit = Math.max(1, Math.min(500, Math.round(rawLimit ?? 100)));
+
+    const clauses: string[] = [];
+    const params: Array<string | number> = [];
+
+    if (status) {
+      clauses.push('status = ?');
+      params.push(status);
+    }
+    if (runId) {
+      clauses.push('run_id = ?');
+      params.push(runId);
+    }
+
+    const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    params.push(safeLimit);
+
+    // FIFO ordering so older queued jobs are never starved
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM desktop_worker_jobs ${whereSql} ORDER BY created_at ASC, rowid ASC LIMIT ?`
+      )
+      .all(...params) as Array<Record<string, unknown>>;
+
     return rows.map((row) => this.mapWorkerJobRow(row));
   }
 
@@ -3122,6 +3850,28 @@ export class ClonerDatabase {
     return row ? this.mapWorkerJobRow(row) : null;
   }
 
+  public getWorkerJobMetadata(id: string): {
+    claimedAt?: string;
+    leaseExpiresAt?: string;
+    attempts: number;
+    maxAttempts: number;
+    lastError?: string;
+  } | null {
+    const row = this.db
+      .prepare(
+        'SELECT claimed_at, lease_expires_at, attempts, max_attempts, last_error FROM desktop_worker_jobs WHERE id = ?'
+      )
+      .get(id) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    return {
+      claimedAt: asOptionalString(row.claimed_at),
+      leaseExpiresAt: asOptionalString(row.lease_expires_at),
+      attempts: asNumber(row.attempts, 0),
+      maxAttempts: asNumber(row.max_attempts, 3),
+      lastError: asOptionalString(row.last_error),
+    };
+  }
+
   public createWorkerJob(input: {
     agentId: string;
     runId: string;
@@ -3129,14 +3879,17 @@ export class ClonerDatabase {
     platform: PlatformType;
     targetApp: string;
     actionScript: string;
+    maxAttempts?: number;
   }): DesktopWorkerJob {
     const id = createId('wjob');
     const createdAt = nowIso();
+    const maxAttempts = Math.max(1, Math.min(10, Math.round(input.maxAttempts ?? 3)));
     this.db
       .prepare(
         `INSERT INTO desktop_worker_jobs (
-          id, agent_id, run_id, step_id, platform, target_app, action_script, status, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?)`
+          id, agent_id, run_id, step_id, platform, target_app, action_script,
+          status, attempts, max_attempts, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', 0, ?, ?)`
       )
       .run(
         id,
@@ -3146,36 +3899,187 @@ export class ClonerDatabase {
         input.platform,
         input.targetApp,
         input.actionScript,
+        maxAttempts,
         createdAt
       );
     return this.getWorkerJob(id)!;
   }
 
-  public claimWorkerJob(id: string, workerId: string): DesktopWorkerJob | null {
-    const existing = this.getWorkerJob(id);
-    if (!existing) return null;
-    this.db
-      .prepare("UPDATE desktop_worker_jobs SET status = 'claimed', worker_id = ? WHERE id = ?")
-      .run(workerId.trim(), id);
-    return this.getWorkerJob(id);
+  /**
+   * Atomically claims a `queued` job with a lease. Returns `conflict` if already
+   * claimed, completed, or failed (caller responds HTTP 409).
+   */
+  public claimWorkerJob(
+    id: string,
+    workerId: string,
+    leaseMs = DEFAULT_WORKER_LEASE_MS
+  ): ClaimWorkerJobResult {
+    return this.transaction(() => {
+      this.reapExpiredWorkerJobs();
+
+      const existing = this.getWorkerJob(id);
+      if (!existing) return { outcome: 'not_found' };
+
+      const cleanWorker = workerId.trim();
+      const nowMs = Date.now();
+      const claimedAt = new Date(nowMs).toISOString();
+      const leaseExpiresAt = new Date(nowMs + Math.max(1_000, leaseMs)).toISOString();
+
+      const res = this.db
+        .prepare(
+          `UPDATE desktop_worker_jobs
+           SET status = 'claimed', worker_id = ?, claimed_at = ?, lease_expires_at = ?,
+               attempts = attempts + 1
+           WHERE id = ? AND status = 'queued'`
+        )
+        .run(cleanWorker, claimedAt, leaseExpiresAt, id);
+
+      if (asNumber(res.changes, 0) !== 1) {
+        const current = this.getWorkerJob(id)!;
+        return {
+          outcome: 'conflict',
+          reason: `Job ${id} cannot be claimed because its status is "${current.status}"${
+            current.workerId ? ` (claimed by "${current.workerId}")` : ''
+          }.`,
+          job: current,
+        };
+      }
+
+      return { outcome: 'claimed', job: this.getWorkerJob(id)! };
+    });
   }
 
+  /** Renews the lease on a currently claimed job, only for the worker that claimed it. */
+  public heartbeatWorkerJob(
+    id: string,
+    workerId: string,
+    leaseMs = DEFAULT_WORKER_LEASE_MS
+  ): ClaimWorkerJobResult {
+    return this.transaction(() => {
+      const existing = this.getWorkerJob(id);
+      if (!existing) return { outcome: 'not_found' };
+
+      const cleanWorker = workerId.trim();
+      const leaseExpiresAt = new Date(Date.now() + Math.max(1_000, leaseMs)).toISOString();
+      const res = this.db
+        .prepare(
+          `UPDATE desktop_worker_jobs
+           SET lease_expires_at = ?
+           WHERE id = ? AND status = 'claimed' AND worker_id = ?`
+        )
+        .run(leaseExpiresAt, id, cleanWorker);
+
+      if (asNumber(res.changes, 0) !== 1) {
+        const current = this.getWorkerJob(id)!;
+        return {
+          outcome: 'conflict',
+          reason: `Cannot renew lease on job ${id} (status="${current.status}", owner="${current.workerId ?? 'none'}").`,
+          job: current,
+        };
+      }
+
+      return { outcome: 'claimed', job: this.getWorkerJob(id)! };
+    });
+  }
+
+  /**
+   * Completes a claimed job ONLY if currently `claimed` by the same `workerId`.
+   * Re-submitting the identical terminal status from the same worker is idempotent.
+   * All other state/owner mismatches return `conflict` (HTTP 409).
+   */
   public completeWorkerJob(
     id: string,
     input: { status: 'completed' | 'failed'; output?: string; workerId?: string }
-  ): DesktopWorkerJob | null {
-    const existing = this.getWorkerJob(id);
-    if (!existing) return null;
-    const completedAt = nowIso();
-    this.db
+  ): CompleteWorkerJobResult {
+    return this.transaction(() => {
+      const existing = this.getWorkerJob(id);
+      if (!existing) return { outcome: 'not_found' };
+
+      const cleanWorker = input.workerId?.trim() ?? '';
+      if (!cleanWorker) {
+        return {
+          outcome: 'conflict',
+          reason: 'workerId is required and must match the worker that claimed this job.',
+          job: existing,
+        };
+      }
+
+      if (existing.status === 'completed' || existing.status === 'failed') {
+        if (existing.workerId === cleanWorker && existing.status === input.status) {
+          return { outcome: 'completed', job: existing, idempotent: true };
+        }
+        return {
+          outcome: 'conflict',
+          reason: `Job ${id} is already in terminal state "${existing.status}" (worker "${existing.workerId ?? 'unknown'}").`,
+          job: existing,
+        };
+      }
+
+      if (existing.status !== 'claimed') {
+        return {
+          outcome: 'conflict',
+          reason: `Job ${id} must be claimed before reporting a result (current status: "${existing.status}").`,
+          job: existing,
+        };
+      }
+
+      if (existing.workerId !== cleanWorker) {
+        return {
+          outcome: 'conflict',
+          reason: `Job ${id} is claimed by worker "${existing.workerId ?? 'unknown'}", not "${cleanWorker}".`,
+          job: existing,
+        };
+      }
+
+      const completedAt = nowIso();
+      const lastError =
+        input.status === 'failed' ? (input.output?.slice(0, 500) ?? 'Worker reported failure') : null;
+      const res = this.db
+        .prepare(
+          `UPDATE desktop_worker_jobs
+           SET status = ?, output = ?, completed_at = ?, lease_expires_at = NULL, last_error = ?
+           WHERE id = ? AND status = 'claimed' AND worker_id = ?`
+        )
+        .run(input.status, input.output ?? null, completedAt, lastError, id, cleanWorker);
+
+      if (asNumber(res.changes, 0) !== 1) {
+        const current = this.getWorkerJob(id)!;
+        return {
+          outcome: 'conflict',
+          reason: `Job ${id} changed state concurrently while submitting result.`,
+          job: current,
+        };
+      }
+
+      return { outcome: 'completed', job: this.getWorkerJob(id)!, idempotent: false };
+    });
+  }
+
+  public getWorkerQueueStats(): WorkerQueueStats {
+    const nowStr = nowIso();
+    const row = this.db
       .prepare(
-        `UPDATE desktop_worker_jobs
-         SET status = ?, output = ?, worker_id = COALESCE(?, worker_id), completed_at = ?
-         WHERE id = ?`
+        `SELECT
+           COUNT(*) AS total,
+           SUM(CASE WHEN status = 'queued' THEN 1 ELSE 0 END) AS queued,
+           SUM(CASE WHEN status = 'claimed' THEN 1 ELSE 0 END) AS claimed,
+           SUM(CASE WHEN status = 'claimed' AND lease_expires_at IS NOT NULL AND lease_expires_at <= ? THEN 1 ELSE 0 END) AS expired_leases,
+           SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed,
+           SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END) AS completed
+         FROM desktop_worker_jobs`
       )
-      .run(input.status, input.output ?? null, input.workerId?.trim() ?? null, completedAt, id);
-    return this.getWorkerJob(id);
+      .get(nowStr) as Record<string, unknown> | undefined;
+
+    return {
+      total: asNumber(row?.total, 0),
+      queued: asNumber(row?.queued, 0),
+      claimed: asNumber(row?.claimed, 0),
+      expiredLeases: asNumber(row?.expired_leases, 0),
+      failed: asNumber(row?.failed, 0),
+      completed: asNumber(row?.completed, 0),
+    };
   }
 }
+
 
 

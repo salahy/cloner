@@ -2430,4 +2430,18 @@
     flex-direction: column;
     align-items: stretch;
   }
+
+  .live-table-wrap,
+  .audit-table-wrap {
+    overflow-x: auto;
+    max-width: 100%;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .ent-banner,
+  .intake-hero-banner,
+  .readiness-scorecard-head {
+    flex-direction: column;
+    align-items: stretch;
+  }
 }

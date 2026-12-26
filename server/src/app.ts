@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -11,12 +12,16 @@ import { createAgentsRouter } from './routes/agents.js';
 import { createSettingsRouter } from './routes/settings.js';
 import { createAdminRouter } from './routes/admin.js';
 import { createSandboxSystemsRouter } from './routes/sandboxSystems.js';
-import { createAuthRouter } from './routes/auth.js';
+import { createAuthRouter, setSessionCookie } from './routes/auth.js';
 import { createMcpDemoRouter } from './routes/mcpDemo.js';
 import { createWebhooksRouter } from './routes/webhooks.js';
 import { createWorkerRouter } from './routes/worker.js';
 import { getAuthMode, resolveVerifiedActor } from './services/actorContext.js';
-import { getEncryptionStatus } from './services/cryptoService.js';
+import {
+  assertMasterKeyReady,
+  getEncryptionStatus,
+  getSessionIdleTimeoutSec,
+} from './services/cryptoService.js';
 import {
   createRateLimiter,
   securityHeadersMiddleware,
@@ -25,6 +30,8 @@ import {
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const REPO_ROOT = path.resolve(__dirname, '..', '..');
+
+const SAFE_REQUEST_ID_REGEX = /^[A-Za-z0-9._-]{1,64}$/;
 
 export interface CreatedApp {
   app: Express;
@@ -65,11 +72,68 @@ function isAllowedCorsOrigin(origin: string | undefined): boolean {
   return false;
 }
 
+function configureTrustProxy(app: Express): void {
+  const raw = process.env.ECHOFORM_TRUST_PROXY?.trim();
+  if (!raw) return;
+  const lower = raw.toLowerCase();
+  if (lower === 'true') {
+    app.set('trust proxy', true);
+  } else if (lower === 'false') {
+    app.set('trust proxy', false);
+  } else if (/^\d+$/.test(raw)) {
+    app.set('trust proxy', Number(raw));
+  } else {
+    app.set('trust proxy', raw);
+  }
+}
+
 export function createApp(options: DatabaseOptions = {}): CreatedApp {
+  // Fail fast in production if ECHOFORM_MASTER_KEY / _FILE is missing
+  assertMasterKeyReady();
+
   const db = new ClonerDatabase(options);
   const app = express();
 
   app.disable('x-powered-by');
+  configureTrustProxy(app);
+
+  // Request correlation ID & structured JSON access logging
+  app.use((req, res, next) => {
+    const incomingId = req.header('x-request-id')?.trim();
+    const requestId =
+      incomingId && SAFE_REQUEST_ID_REGEX.test(incomingId)
+        ? incomingId
+        : crypto.randomUUID();
+    (req as Request & { requestId?: string }).requestId = requestId;
+    res.setHeader('X-Request-Id', requestId);
+
+    const startNs = process.hrtime.bigint();
+    const isTest = process.env.NODE_ENV === 'test' || Boolean(process.env.VITEST);
+    if (!isTest) {
+      res.on('finish', () => {
+        const durationMs = Number(process.hrtime.bigint() - startNs) / 1_000_000;
+        const cleanPath = (req.originalUrl || req.url || '/').split('?')[0];
+        const entry = {
+          level: res.statusCode >= 500 ? 'error' : res.statusCode >= 400 ? 'warn' : 'info',
+          type: 'http_access',
+          ts: new Date().toISOString(),
+          requestId,
+          method: req.method,
+          path: cleanPath,
+          status: res.statusCode,
+          durationMs: Math.round(durationMs * 100) / 100,
+          ip: req.ip || req.socket.remoteAddress || 'unknown',
+        };
+        if (res.statusCode >= 500) {
+          console.error(JSON.stringify(entry));
+        } else {
+          console.log(JSON.stringify(entry));
+        }
+      });
+    }
+    next();
+  });
+
   app.use(securityHeadersMiddleware);
   app.use(
     cors({
@@ -98,22 +162,6 @@ export function createApp(options: DatabaseOptions = {}): CreatedApp {
       windowMs: 60_000,
       maxRequests: 300,
       keyPrefix: 'api-general',
-    })
-  );
-
-  // Static media uploads (keyframes, video, audio narration, voice answers)
-  app.use(
-    '/uploads',
-    express.static(db.uploadsDir, {
-      maxAge: '1h',
-      setHeaders: (res) => {
-        res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
-        res.setHeader(
-          'Content-Security-Policy',
-          "default-src 'none'; img-src 'self' data:; media-src 'self'; style-src 'unsafe-inline'; sandbox"
-        );
-        res.setHeader('X-Content-Type-Options', 'nosniff');
-      },
     })
   );
 
@@ -151,8 +199,19 @@ export function createApp(options: DatabaseOptions = {}): CreatedApp {
     });
   });
 
-  // Health endpoint
-  app.get('/api/health', (_req, res) => {
+  // Health endpoint: minimal `{ ok, status, timestamp }` when unauthenticated in enforced mode
+  app.get('/api/health', (req, res) => {
+    if (getAuthMode() === 'enforced') {
+      const actor = resolveVerifiedActor(req, db);
+      if (!actor.authenticated) {
+        res.json({
+          ok: true,
+          status: 'ok',
+          timestamp: new Date().toISOString(),
+        });
+        return;
+      }
+    }
     const settings = db.getPublicSettings();
     const counts = db.getCounts();
     res.json({
@@ -167,21 +226,93 @@ export function createApp(options: DatabaseOptions = {}): CreatedApp {
     });
   });
 
-  // Enforce signed HttpOnly cookie authentication (verified against live DB) when authMode === 'enforced'
+  // Static media uploads (keyframes, video, audio narration, voice answers) — AUTHENTICATED in enforced mode
+  app.use(
+    '/uploads',
+    (req, res, next) => {
+      if (getAuthMode() === 'enforced') {
+        const actor = resolveVerifiedActor(req, db);
+        if (!actor.authenticated) {
+          res.status(401).json({
+            error: 'Authentication required to access uploaded media assets.',
+          });
+          return;
+        }
+        if (actor.mustChangePassword) {
+          res.status(403).json({
+            error: 'Password change required before accessing uploaded media assets.',
+            code: 'PASSWORD_CHANGE_REQUIRED',
+          });
+          return;
+        }
+      }
+      next();
+    },
+    express.static(db.uploadsDir, {
+      dotfiles: 'deny',
+      maxAge: 0,
+      setHeaders: (res) => {
+        res.setHeader(
+          'Cross-Origin-Resource-Policy',
+          process.env.NODE_ENV === 'production' ? 'same-origin' : 'same-site'
+        );
+        res.setHeader('Cache-Control', 'private, no-store');
+        res.setHeader(
+          'Content-Security-Policy',
+          "default-src 'none'; img-src 'self' data:; media-src 'self'; style-src 'unsafe-inline'; sandbox"
+        );
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+      },
+    })
+  );
+
+  // Enforce signed HttpOnly cookie authentication (verified against live DB + tokenVersion + idle timeout)
+  // and refresh sliding idle timeout on active cookie sessions.
   app.use('/api', (req, res, next) => {
-    if (getAuthMode() !== 'enforced') {
+    const fullPath = `/api${req.path}`;
+    const authMode = getAuthMode();
+    const actor = resolveVerifiedActor(req, db);
+
+    // Refresh sliding idle window for active cookie sessions (never extending absolute expiry)
+    if (
+      actor.authenticated &&
+      actor.authSource === 'cookie' &&
+      fullPath !== '/api/auth/logout' &&
+      fullPath !== '/api/auth/change-password'
+    ) {
+      const nowSec = Math.floor(Date.now() / 1000);
+      const idleTimeoutSec = getSessionIdleTimeoutSec();
+      const remainingIdle = (actor.sessionIdleExp ?? nowSec) - nowSec;
+      if (idleTimeoutSec - remainingIdle >= 60) {
+        const dbUser = db.getUserById(actor.id);
+        if (dbUser && dbUser.active) {
+          setSessionCookie(req, res, dbUser, dbUser.tokenVersion, {
+            absoluteExp: actor.sessionExp,
+            jti: actor.sessionJti,
+          });
+        }
+      }
+    }
+
+    if (authMode !== 'enforced') {
       next();
       return;
     }
-    const fullPath = `/api${req.path}`;
     if (isPublicApiPath(fullPath)) {
       next();
       return;
     }
-    const actor = resolveVerifiedActor(req, db);
     if (!actor.authenticated) {
       res.status(401).json({
         error: 'Authentication required. Sign in via POST /api/auth/login to obtain a session cookie.',
+      });
+      return;
+    }
+    if (actor.mustChangePassword && fullPath !== '/api/auth/change-password') {
+      res.status(403).json({
+        error:
+          'Password change required before accessing the API. Call POST /api/auth/change-password.',
+        code: 'PASSWORD_CHANGE_REQUIRED',
       });
       return;
     }
@@ -219,12 +350,23 @@ export function createApp(options: DatabaseOptions = {}): CreatedApp {
     });
   }
 
-  // Centralized error handler
-  app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+  // Centralized error handler (never leaks raw internal errors on 5xx)
+  app.use((err: unknown, req: Request, res: Response, _next: NextFunction) => {
+    const requestId = (req as Request & { requestId?: string }).requestId;
+
     if (err instanceof multer.MulterError) {
-      res.status(400).json({ error: `Upload error: ${err.message}` });
+      res.status(400).json({ error: `Upload error: ${err.message}`, requestId });
       return;
     }
+    if (
+      err instanceof SyntaxError &&
+      'status' in err &&
+      (err as { status?: number }).status === 400
+    ) {
+      res.status(400).json({ error: 'Malformed JSON request body', requestId });
+      return;
+    }
+
     const status =
       typeof err === 'object' &&
       err !== null &&
@@ -232,11 +374,24 @@ export function createApp(options: DatabaseOptions = {}): CreatedApp {
       typeof (err as { status?: unknown }).status === 'number'
         ? (err as { status: number }).status
         : 500;
-    const message = err instanceof Error ? err.message : 'Internal server error';
+
     if (status >= 500) {
-      console.error('[Echoform Server Error]', err);
+      console.error(
+        JSON.stringify({
+          level: 'error',
+          type: 'unhandled_server_error',
+          ts: new Date().toISOString(),
+          requestId,
+          path: (req.originalUrl || req.url || '/').split('?')[0],
+          message: err instanceof Error ? err.message : String(err),
+        })
+      );
+      res.status(status).json({ error: 'Internal server error', requestId });
+      return;
     }
-    res.status(status).json({ error: message });
+
+    const message = err instanceof Error ? err.message : 'Request failed';
+    res.status(status).json({ error: message, requestId });
   });
 
   return { app, db };

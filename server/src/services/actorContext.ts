@@ -2,10 +2,11 @@ import type { Request } from 'express';
 import type { UserRole } from '@cloner/shared';
 import type { ClonerDatabase } from '../db/database.js';
 import { appendAudit } from './auditService.js';
-import { verifySessionToken } from './cryptoService.js';
+import { verifySessionToken, type SessionTokenPayload } from './cryptoService.js';
 import { parseCookies } from './securityMiddleware.js';
 
 export const SESSION_COOKIE_NAME = 'echoform_session';
+export const HOST_SESSION_COOKIE_NAME = '__Host-echoform_session';
 
 export class HttpError extends Error {
   public readonly status: number;
@@ -24,6 +25,11 @@ export interface ActorContext {
   email?: string;
   authenticated?: boolean;
   authSource?: 'cookie' | 'header' | 'default' | 'system';
+  mustChangePassword?: boolean;
+  tokenVersion?: number;
+  sessionExp?: number;
+  sessionIdleExp?: number;
+  sessionJti?: string;
 }
 
 export const DEFAULT_ACTOR: ActorContext = {
@@ -36,23 +42,66 @@ export const DEFAULT_ACTOR: ActorContext = {
 };
 
 const VALID_ROLES = new Set<UserRole>(['maker', 'checker', 'admin', 'auditor']);
+const warnedDemoHybridRejections = new Set<string>();
 
+export function resetAuthModeWarningForTesting(): void {
+  warnedDemoHybridRejections.clear();
+}
+
+/**
+ * Returns true ONLY when the configured bind host is an explicit loopback address.
+ */
+export function isLoopbackBindHost(rawHost: string | undefined = process.env.HOST): boolean {
+  const normalized = (rawHost ?? '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  return normalized === '127.0.0.1' || normalized === '::1' || normalized === 'localhost';
+}
+
+/**
+ * Resolves the effective authentication mode (fail-closed default: `enforced`).
+ * `demo_hybrid` is permitted ONLY when:
+ *   1. ECHOFORM_AUTH_MODE=demo_hybrid is explicitly set, AND
+ *   2. NODE_ENV !== 'production', AND
+ *   3. HOST is explicitly bound to loopback (127.0.0.1, ::1, or localhost).
+ * Any attempt to enable demo_hybrid on a non-loopback or production bind logs loudly
+ * and runs in `enforced` mode anyway.
+ */
 export function getAuthMode(): 'demo_hybrid' | 'enforced' {
-  if (
-    process.env.ECHOFORM_AUTH_MODE?.trim().toLowerCase() === 'enforced' ||
-    process.env.NODE_ENV === 'production'
-  ) {
+  const requested = process.env.ECHOFORM_AUTH_MODE?.trim().toLowerCase();
+  if (requested !== 'demo_hybrid') {
     return 'enforced';
   }
+
+  const nodeEnv = process.env.NODE_ENV ?? '';
+  const bindHost = process.env.HOST ?? '(unset)';
+  if (nodeEnv === 'production' || !isLoopbackBindHost(process.env.HOST)) {
+    const warnKey = `${nodeEnv}|${bindHost}`;
+    if (!warnedDemoHybridRejections.has(warnKey)) {
+      warnedDemoHybridRejections.add(warnKey);
+      console.error(
+        `[Echoform Security] REFUSING ECHOFORM_AUTH_MODE=demo_hybrid (NODE_ENV=${
+          nodeEnv || '(unset)'
+        }, HOST=${bindHost}). demo_hybrid requires NODE_ENV!==production AND an explicit loopback bind (HOST=127.0.0.1 or ::1). Forcing authMode=enforced.`
+      );
+    }
+    return 'enforced';
+  }
+
   return 'demo_hybrid';
 }
 
-export function extractCookieActor(req: Request): ActorContext | null {
+export function extractSessionTokenFromRequest(req: Request): string | undefined {
   const cookies = parseCookies(req.headers.cookie);
-  const rawToken = cookies[SESSION_COOKIE_NAME];
-  if (!rawToken) return null;
+  return cookies[HOST_SESSION_COOKIE_NAME] || cookies[SESSION_COOKIE_NAME] || undefined;
+}
 
-  const verified = verifySessionToken(rawToken);
+export function extractVerifiedSessionPayload(req: Request): SessionTokenPayload | null {
+  const rawToken = extractSessionTokenFromRequest(req);
+  if (!rawToken) return null;
+  return verifySessionToken(rawToken);
+}
+
+export function extractCookieActor(req: Request): ActorContext | null {
+  const verified = extractVerifiedSessionPayload(req);
   if (!verified) return null;
 
   return {
@@ -62,14 +111,18 @@ export function extractCookieActor(req: Request): ActorContext | null {
     email: verified.email,
     authenticated: true,
     authSource: 'cookie',
+    tokenVersion: verified.tv,
+    sessionExp: verified.exp,
+    sessionIdleExp: verified.idleExp,
+    sessionJti: verified.jti,
   };
 }
 
 /**
  * Resolves the active operator identity for RBAC, Four-Eyes Dual Control, and Audit Trails.
- * - Signed HttpOnly `echoform_session` cookie ALWAYS takes precedence over headers.
- * - In `enforced` auth mode, untrusted `X-Echoform-Actor-*` headers are IGNORED completely.
- * - In `demo_hybrid` mode (local dev / tests), falls back to actor headers then Maya Chen.
+ * - Signed HttpOnly session cookie ALWAYS takes precedence over headers.
+ * - In `enforced` auth mode (the default), untrusted `X-Echoform-Actor-*` headers are IGNORED completely.
+ * - In `demo_hybrid` mode (explicit loopback dev/test only), falls back to actor headers then Maya Chen.
  */
 export function extractActorContext(req: Request): ActorContext {
   const cookieActor = extractCookieActor(req);
@@ -108,18 +161,17 @@ export function extractActorContext(req: Request): ActorContext {
 
 /**
  * Resolves and verifies the active operator against the live users table.
- * - If an `echoform_session` cookie is present and cryptographically valid, looks up `db.getUserById(verified.sub)`.
- * - Revoked (missing) or deactivated (`!user.active`) cookie users are rejected as unauthenticated `auditor`.
- * - Active cookie users return their live DB role/name/email.
+ * - Validates HMAC signature, absolute expiry, idle expiry, user existence, active status,
+ *   and per-user `tokenVersion` (for immediate logout/password-change/deactivation revocation).
+ * - Revoked, deactivated, or mismatched-tokenVersion cookie users are rejected as unauthenticated `auditor`.
  */
 export function resolveVerifiedActor(req: Request, db: ClonerDatabase): ActorContext {
-  const cookies = parseCookies(req.headers.cookie);
-  const rawToken = cookies[SESSION_COOKIE_NAME];
+  const rawToken = extractSessionTokenFromRequest(req);
   if (rawToken) {
     const verified = verifySessionToken(rawToken);
     if (verified) {
       const dbUser = db.getUserById(verified.sub);
-      if (!dbUser || !dbUser.active) {
+      if (!dbUser || !dbUser.active || dbUser.tokenVersion !== verified.tv) {
         return {
           id: 'usr_unauthenticated',
           name: 'Unauthenticated',
@@ -135,6 +187,11 @@ export function resolveVerifiedActor(req: Request, db: ClonerDatabase): ActorCon
         email: dbUser.email,
         authenticated: true,
         authSource: 'cookie',
+        mustChangePassword: dbUser.mustChangePassword,
+        tokenVersion: dbUser.tokenVersion,
+        sessionExp: verified.exp,
+        sessionIdleExp: verified.idleExp,
+        sessionJti: verified.jti,
       };
     }
   }
@@ -165,6 +222,29 @@ export function requireAdminRole(
       actorRole: actor.role,
       appSource: 'admin',
       action: 'rbac.admin_required_blocked',
+      resourceType: 'security',
+      resourceId: actionDesc.slice(0, 80),
+      summary: msg,
+      outcome: 'blocked',
+      metadata: { attemptedRole: actor.role, actionDesc },
+    });
+    throw new HttpError(403, msg);
+  }
+}
+
+export function requireAdminOrAuditorRole(
+  actor: ActorContext,
+  db: ClonerDatabase,
+  actionDesc: string
+): void {
+  if (actor.role !== 'admin' && actor.role !== 'auditor') {
+    const msg = `RBAC Enforcement: ${actor.name} (${actor.role}) is not authorized to ${actionDesc}. Sign in as an Admin or Auditor.`;
+    appendAudit(db, {
+      actorId: actor.id,
+      actorName: actor.name,
+      actorRole: actor.role,
+      appSource: 'admin',
+      action: 'rbac.admin_or_auditor_required_blocked',
       resourceType: 'security',
       resourceId: actionDesc.slice(0, 80),
       summary: msg,

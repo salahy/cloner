@@ -445,7 +445,12 @@
 }
 
 .rail-operator-select:focus {
-  outline: none;
+  border-color: var(--ink-primary);
+}
+
+.rail-operator-select:focus-visible {
+  outline: 2px solid var(--ink-primary);
+  outline-offset: 2px;
   border-color: var(--ink-primary);
 }
 

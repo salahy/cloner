@@ -12,6 +12,7 @@ import {
   ShieldCheck,
   Terminal,
   Users,
+  X,
   Zap,
 } from 'lucide-react';
 import type {
@@ -28,6 +29,8 @@ export interface VisualRunReplayStageProps {
   agent: AgentSpec;
   run: AgentRun;
   session?: RecordingSession | null;
+  /** True only when server confirmed demo_hybrid mode. */
+  isDemoMode?: boolean;
   onToast?: (message: string, isError?: boolean) => void;
 }
 
@@ -152,10 +155,22 @@ function speedGlideMs(speed: ActionSpeed): number {
   return 210;
 }
 
+const TERMINAL_RUN_STATUSES = new Set<AgentRun['status']>([
+  'completed',
+  'failed',
+  'cancelled',
+]);
+
+function prefersReducedMotion(): boolean {
+  if (typeof window === 'undefined' || !window.matchMedia) return false;
+  return window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+}
+
 export function VisualRunReplayStage({
   agent,
   run,
   session,
+  isDemoMode = false,
   onToast,
 }: VisualRunReplayStageProps) {
   const [overlayMode, setOverlayMode] = useState<OverlayMode>('act');
@@ -164,7 +179,7 @@ export function VisualRunReplayStage({
   const [twinTick, setTwinTick] = useState(0);
 
   const [activeIndex, setActiveIndex] = useState(0);
-  const [isPlaying, setIsPlaying] = useState(true);
+  const [isPlaying, setIsPlaying] = useState(() => !prefersReducedMotion());
   const [clickPulseKey, setClickPulseKey] = useState(0);
   const [prevRunId, setPrevRunId] = useState(run.id);
 
@@ -173,13 +188,16 @@ export function VisualRunReplayStage({
   const desktopCanvasRef = useRef<HTMLDivElement | null>(null);
 
   const [workerJobs, setWorkerJobs] = useState<DesktopWorkerJob[]>([]);
+  const [workerJobsError, setWorkerJobsError] = useState<string | null>(null);
   const [workerConfig, setWorkerConfig] = useState<WorkerBridgeConfig | null>(null);
   const [togglingWorker, setTogglingWorker] = useState(false);
+  const [confirmLiveExecOpen, setConfirmLiveExecOpen] = useState(false);
+  const [confirmTwinDemoOpen, setConfirmTwinDemoOpen] = useState(false);
 
   if (run.id !== prevRunId) {
     setPrevRunId(run.id);
     setActiveIndex(0);
-    setIsPlaying(true);
+    setIsPlaying(!prefersReducedMotion());
     setTwinDemoActive(false);
     setClickPulseKey((k) => k + 1);
   }
@@ -202,38 +220,85 @@ export function VisualRunReplayStage({
     return () => window.clearTimeout(timer);
   }, [activeIndex, isPlaying, stepDelayMs, totalSteps, twinDemoActive]);
 
-  // 3-Agent Twin-Cursor simultaneous demo timer
+  // 3-Agent Twin-Cursor simultaneous demo timer (demo mode only)
   useEffect(() => {
-    if (!twinDemoActive) return;
+    if (!twinDemoActive || !isDemoMode) return;
     const timer = window.setInterval(() => {
       setTwinTick((t) => t + 1);
       setClickPulseKey((k) => k + 1);
     }, Math.max(700, stepDelayMs + 250));
     return () => window.clearInterval(timer);
-  }, [stepDelayMs, twinDemoActive]);
+  }, [isDemoMode, stepDelayMs, twinDemoActive]);
 
-  // Poll Desktop/VDI worker queue jobs linked to this run
+  // Poll Desktop/VDI worker queue jobs scoped to this runId; pause when hidden and stop when terminal
   useEffect(() => {
     let cancelled = false;
+    let intervalId: number | null = null;
+    const runIsTerminal = TERMINAL_RUN_STATUSES.has(run.status);
+
+    const stopPolling = () => {
+      if (intervalId !== null) {
+        window.clearInterval(intervalId);
+        intervalId = null;
+      }
+    };
+
     async function loadJobs() {
+      if (document.visibilityState === 'hidden') return;
       try {
-        const all = await api.listWorkerJobs();
-        if (!cancelled) {
-          setWorkerJobs(all.filter((j) => j.runId === run.id));
+        const jobs = await api.listWorkerJobs(run.id);
+        if (cancelled) return;
+        const scoped = jobs.filter((j) => j.runId === run.id);
+        setWorkerJobs(scoped);
+        setWorkerJobsError(null);
+
+        const hasActiveJob = scoped.some(
+          (j) => j.status === 'queued' || j.status === 'claimed'
+        );
+        if (runIsTerminal && !hasActiveJob) {
+          stopPolling();
         }
-      } catch {
-        // Non-blocking
+      } catch (err) {
+        if (!cancelled) {
+          setWorkerJobsError(
+            err instanceof Error
+              ? err.message
+              : 'Unable to fetch desktop worker jobs.'
+          );
+        }
       }
     }
+
+    const startPolling = () => {
+      if (intervalId !== null || document.visibilityState === 'hidden') return;
+      intervalId = window.setInterval(() => {
+        void loadJobs();
+      }, 3000);
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        stopPolling();
+      } else {
+        void loadJobs();
+        if (!runIsTerminal) {
+          startPolling();
+        }
+      }
+    };
+
     void loadJobs();
-    const interval = window.setInterval(() => {
-      void loadJobs();
-    }, 3000);
+    if (!runIsTerminal) {
+      startPolling();
+    }
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+
     return () => {
       cancelled = true;
-      window.clearInterval(interval);
+      stopPolling();
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
     };
-  }, [run.id]);
+  }, [run.id, run.status]);
 
   // Load native Electron Desktop worker & overlay config if present
   useEffect(() => {
@@ -287,28 +352,36 @@ export function VisualRunReplayStage({
     }
   };
 
-  const handleToggleTwinDemo = () => {
-    const next = !twinDemoActive;
-    setTwinDemoActive(next);
-    if (next) {
-      setIsPlaying(false);
-      setTwinTick(0);
-      setClickPulseKey((k) => k + 1);
-      const bridge = getWorkerBridge();
-      if (bridge?.runTwinCursorDemo) {
-        void bridge.runTwinCursorDemo();
-        onToast?.('Launched 3-agent full-screen Twin-Cursor desktop overlay demo (physical mouse untouched).');
-      }
+  const startTwinDemoConfirmed = () => {
+    if (!isDemoMode) return;
+    setConfirmTwinDemoOpen(false);
+    setTwinDemoActive(true);
+    setIsPlaying(false);
+    setTwinTick(0);
+    setClickPulseKey((k) => k + 1);
+    const bridge = getWorkerBridge();
+    if (bridge?.runTwinCursorDemo) {
+      void bridge.runTwinCursorDemo();
+      onToast?.('Launched 3-agent full-screen Twin-Cursor desktop overlay demo (physical mouse untouched).');
     }
   };
 
-  const handleToggleLiveDesktop = async () => {
+  const handleToggleTwinDemo = () => {
+    if (!isDemoMode) return;
+    if (twinDemoActive) {
+      setTwinDemoActive(false);
+      return;
+    }
+    setConfirmTwinDemoOpen(true);
+  };
+
+  const applyLiveDesktopExecution = async (enable: boolean) => {
     const bridge = getWorkerBridge();
     if (!bridge?.setLiveExecution || !workerConfig || togglingWorker) return;
     setTogglingWorker(true);
+    setConfirmLiveExecOpen(false);
     try {
-      const next = !workerConfig.liveDesktopExecution;
-      const res = await bridge.setLiveExecution(next);
+      const res = await bridge.setLiveExecution(enable);
       setWorkerConfig({ ...workerConfig, liveDesktopExecution: res.liveDesktopExecution });
       onToast?.(
         res.liveDesktopExecution
@@ -320,6 +393,15 @@ export function VisualRunReplayStage({
     } finally {
       setTogglingWorker(false);
     }
+  };
+
+  const handleToggleLiveDesktop = () => {
+    if (!workerConfig || togglingWorker) return;
+    if (!workerConfig.liveDesktopExecution) {
+      setConfirmLiveExecOpen(true);
+      return;
+    }
+    void applyLiveDesktopExecution(false);
   };
 
   const handleCanvasMouseMove = (e: MouseEvent<HTMLDivElement>) => {
@@ -477,15 +559,17 @@ export function VisualRunReplayStage({
               {isPlaying && !twinDemoActive ? 'Pause' : 'Replay Run'}
             </button>
 
-            <button
-              id="btn-twin-cursor-demo"
-              type="button"
-              className={`btn btn-sm ${twinDemoActive ? 'btn-signal' : ''}`}
-              onClick={handleToggleTwinDemo}
-            >
-              <Users size={13} />
-              {twinDemoActive ? 'Stop 3-Agent Demo' : '3-Agent Twin-Cursor Demo'}
-            </button>
+            {isDemoMode && (
+              <button
+                id="btn-twin-cursor-demo"
+                type="button"
+                className={`btn btn-sm ${twinDemoActive ? 'btn-signal' : ''}`}
+                onClick={handleToggleTwinDemo}
+              >
+                <Users size={13} />
+                {twinDemoActive ? 'Stop 3-Agent Demo' : '3-Agent Twin-Cursor Demo'}
+              </button>
+            )}
 
             {/* Skydive Act vs Guide/Point Toggle */}
             <div
@@ -626,7 +710,7 @@ export function VisualRunReplayStage({
               type="button"
               className={`btn btn-sm ${workerConfig.liveDesktopExecution ? 'btn-signal' : ''}`}
               disabled={togglingWorker}
-              onClick={() => void handleToggleLiveDesktop()}
+              onClick={handleToggleLiveDesktop}
             >
               <ShieldCheck size={13} />
               Native Windows Twin-Cursor UIA:{' '}
@@ -1278,7 +1362,140 @@ export function VisualRunReplayStage({
             </div>
           </div>
         )}
+        {workerJobsError && (
+          <div className="admin-role-notice" role="alert">
+            <ShieldAlert size={14} />
+            <span>Worker queue status unavailable: {workerJobsError}</span>
+          </div>
+        )}
       </div>
+
+      {confirmLiveExecOpen && workerConfig && (
+        <div
+          id="confirm-live-desktop-modal"
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Confirm Live Windows Desktop Execution"
+          onClick={() => {
+            if (!togglingWorker) setConfirmLiveExecOpen(false);
+          }}
+        >
+          <div
+            className="modal-dialog"
+            style={{ maxWidth: 480 }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="modal-header">
+              <div>
+                <span className="stage-eyebrow" style={{ color: 'var(--accent-signal)' }}>
+                  Desktop Automation Warning
+                </span>
+                <h2 className="panel-title" style={{ marginTop: 2 }}>
+                  Arm Live Windows UIA Execution?
+                </h2>
+              </div>
+              <button
+                type="button"
+                className="btn btn-sm btn-ghost"
+                aria-label="Cancel live desktop execution"
+                disabled={togglingWorker}
+                onClick={() => setConfirmLiveExecOpen(false)}
+              >
+                <X size={16} />
+              </button>
+            </div>
+            <div className="modal-body">
+              <p className="panel-subtitle">
+                Enabling live desktop execution allows the Echoform Desktop Worker
+                to send real UI Automation clicks and keystrokes to applications on
+                this workstation. Press{' '}
+                <strong className="mono">{workerConfig.emergencyStopHotkey}</strong>{' '}
+                at any time to trigger an emergency stop.
+              </p>
+              <div className="identity-editor-actions" style={{ marginTop: 12 }}>
+                <button
+                  type="button"
+                  className="btn btn-ghost"
+                  disabled={togglingWorker}
+                  onClick={() => setConfirmLiveExecOpen(false)}
+                >
+                  Cancel
+                </button>
+                <button
+                  id="btn-confirm-live-desktop-exec"
+                  type="button"
+                  className="btn btn-signal"
+                  disabled={togglingWorker}
+                  onClick={() => void applyLiveDesktopExecution(true)}
+                >
+                  {togglingWorker ? <span className="spinner" /> : <ShieldCheck size={14} />}
+                  Arm Live Execution
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {confirmTwinDemoOpen && isDemoMode && (
+        <div
+          id="confirm-twin-demo-modal"
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Confirm 3-Agent Twin-Cursor Demo"
+          onClick={() => setConfirmTwinDemoOpen(false)}
+        >
+          <div
+            className="modal-dialog"
+            style={{ maxWidth: 460 }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="modal-header">
+              <div>
+                <span className="stage-eyebrow">Demo Mode Preview</span>
+                <h2 className="panel-title" style={{ marginTop: 2 }}>
+                  Launch 3-Agent Twin-Cursor Demo?
+                </h2>
+              </div>
+              <button
+                type="button"
+                className="btn btn-sm btn-ghost"
+                aria-label="Cancel twin cursor demo"
+                onClick={() => setConfirmTwinDemoOpen(false)}
+              >
+                <X size={16} />
+              </button>
+            </div>
+            <div className="modal-body">
+              <p className="panel-subtitle">
+                This runs a simulated 3-agent visual overlay demo. When running
+                in the Echoform Desktop app, it renders a click-through full-screen
+                demo overlay without touching your physical mouse.
+              </p>
+              <div className="identity-editor-actions" style={{ marginTop: 12 }}>
+                <button
+                  type="button"
+                  className="btn btn-ghost"
+                  onClick={() => setConfirmTwinDemoOpen(false)}
+                >
+                  Cancel
+                </button>
+                <button
+                  id="btn-confirm-twin-demo"
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={startTwinDemoConfirmed}
+                >
+                  <Users size={14} />
+                  Start Demo
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
     </section>
   );
 }

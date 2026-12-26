@@ -7,8 +7,10 @@ import {
   Bot,
   CheckCircle2,
   Inbox,
+  KeyRound,
   Lock,
   LogIn,
+  LogOut,
   Maximize2,
   Minimize2,
   Monitor,
@@ -37,9 +39,14 @@ import type {
 } from '@cloner/shared';
 import {
   api,
+  ApiError,
   DEMO_OPERATORS,
   getActiveOperator,
+  onPasswordChangeRequired,
+  onUnauthorized,
   setActiveOperator,
+  setClientAuthMode,
+  type ClientAuthMode,
 } from './api/client';
 import {
   StudioRail,
@@ -48,15 +55,38 @@ import {
   type WorkforceNavSection,
 } from './components/StudioRail';
 import { PipelineHeader } from './components/PipelineHeader';
-import { CaptureStudio } from './components/CaptureStudio';
-import { UnderstandingView } from './components/UnderstandingView';
-import { InterviewView } from './components/InterviewView';
 import type { DossierTab } from './components/AgentForgeView';
-import { SessionsLibrary } from './components/SessionsLibrary';
-import { AgentsRoster } from './components/AgentsRoster';
-import { SettingsView } from './components/SettingsView';
-import { UniversalAgentCreatorModal } from './components/UniversalAgentCreatorModal';
+import { ErrorBoundary } from './components/ErrorBoundary';
 
+// Lazy-load both Capture and Workforce surfaces so /workforce never pulls in
+// CaptureStudio/PracticeWorkspace and /capture never pulls in Workforce views.
+const CaptureStudio = lazy(() =>
+  import('./components/CaptureStudio').then((m) => ({ default: m.CaptureStudio }))
+);
+const UnderstandingView = lazy(() =>
+  import('./components/UnderstandingView').then((m) => ({
+    default: m.UnderstandingView,
+  }))
+);
+const InterviewView = lazy(() =>
+  import('./components/InterviewView').then((m) => ({ default: m.InterviewView }))
+);
+const SessionsLibrary = lazy(() =>
+  import('./components/SessionsLibrary').then((m) => ({
+    default: m.SessionsLibrary,
+  }))
+);
+const AgentsRoster = lazy(() =>
+  import('./components/AgentsRoster').then((m) => ({ default: m.AgentsRoster }))
+);
+const SettingsView = lazy(() =>
+  import('./components/SettingsView').then((m) => ({ default: m.SettingsView }))
+);
+const UniversalAgentCreatorModal = lazy(() =>
+  import('./components/UniversalAgentCreatorModal').then((m) => ({
+    default: m.UniversalAgentCreatorModal,
+  }))
+);
 const AgentForgeView = lazy(() =>
   import('./components/AgentForgeView').then((m) => ({ default: m.AgentForgeView }))
 );
@@ -85,6 +115,23 @@ const AuditTrailView = lazy(() =>
     default: m.AuditTrailView,
   }))
 );
+
+function collectLoadFailures(
+  results: PromiseSettledResult<unknown>[],
+  labels: Array<string | null>
+): string[] {
+  const failed: string[] = [];
+  results.forEach((res, idx) => {
+    const label = labels[idx];
+    if (!label || res.status === 'fulfilled') return;
+    // 401 triggers login_required; 403 is an expected RBAC boundary for non-admin roles.
+    if (res.reason instanceof ApiError && (res.reason.status === 401 || res.reason.status === 403)) {
+      return;
+    }
+    failed.push(label);
+  });
+  return failed;
+}
 
 export interface ClonerDesktopSource {
   id: string;
@@ -201,15 +248,31 @@ export function App() {
   const [demoPresets, setDemoPresets] = useState<DemoPresetInfo[]>([]);
   const [settings, setSettings] = useState<ProviderSettings | null>(null);
   const [loadingLists, setLoadingLists] = useState(true);
+  // Names of workspace lists that failed to load (shown as an error banner with Retry
+  // instead of silently rendering misleading empty states).
+  const [workspaceLoadErrors, setWorkspaceLoadErrors] = useState<string[]>([]);
 
-  // Enterprise auth gate (only enforced when backend authMode === 'enforced')
+  // Enterprise auth gate. Fails CLOSED: if the auth probe errors we show an error/retry
+  // screen instead of falling through to the workspace.
   const [authGate, setAuthGate] = useState<
-    'checking' | 'login_required' | 'ready'
+    'checking' | 'login_required' | 'password_change_required' | 'error' | 'ready'
   >('checking');
+  const [authProbeError, setAuthProbeError] = useState<string | null>(null);
+  const [authProbeAttempt, setAuthProbeAttempt] = useState(0);
+  // Auth mode as confirmed by the server; demo-only UI is shown only for 'demo_hybrid'.
+  const [authMode, setAuthModeState] = useState<ClientAuthMode>('unknown');
+  const isDemoMode = authMode === 'demo_hybrid';
   const [loginEmail, setLoginEmail] = useState('');
   const [loginPassword, setLoginPassword] = useState('');
   const [loginError, setLoginError] = useState<string | null>(null);
   const [loginBusy, setLoginBusy] = useState(false);
+
+  // Forced password rotation state (bootstrapped / rotated accounts with mustChangePassword=true)
+  const [currentPassword, setCurrentPassword] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const [passwordChangeError, setPasswordChangeError] = useState<string | null>(null);
+  const [passwordChangeBusy, setPasswordChangeBusy] = useState(false);
 
   // Workforce Handoff Intake interactive states
   const [forgingSessionId, setForgingSessionId] = useState<string | null>(null);
@@ -268,14 +331,7 @@ export function App() {
   }, []);
 
   const refreshEnterpriseState = useCallback(async () => {
-    const [
-      sessionsRes,
-      agentsRes,
-      connectorsRes,
-      policiesRes,
-      securityRes,
-      approvalsRes,
-    ] = await Promise.allSettled([
+    const results = await Promise.allSettled([
       api.listSessions(),
       api.listAgents(),
       api.listConnectors(),
@@ -283,6 +339,14 @@ export function App() {
       api.getSecurityConfig(),
       api.listPendingApprovals(),
     ]);
+    const [
+      sessionsRes,
+      agentsRes,
+      connectorsRes,
+      policiesRes,
+      securityRes,
+      approvalsRes,
+    ] = results;
 
     if (sessionsRes.status === 'fulfilled') setSessions(sessionsRes.value);
     if (agentsRes.status === 'fulfilled') setAgents(agentsRes.value);
@@ -296,20 +360,21 @@ export function App() {
     if (approvalsRes.status === 'fulfilled') {
       setPendingApprovals(approvalsRes.value);
     }
+    setWorkspaceLoadErrors(
+      collectLoadFailures(results, [
+        'sessions',
+        'agents',
+        'connectors',
+        'policies',
+        'security config',
+        'approvals',
+      ])
+    );
   }, []);
 
   const loadWorkspaceState = useCallback(async (isCancelled?: () => boolean) => {
     setLoadingLists(true);
-    const [
-      sessionsRes,
-      agentsRes,
-      connectorsRes,
-      policiesRes,
-      securityRes,
-      approvalsRes,
-      presetsRes,
-      settingsRes,
-    ] = await Promise.allSettled([
+    const results = await Promise.allSettled([
       api.listSessions(),
       api.listAgents(),
       api.listConnectors(),
@@ -319,6 +384,16 @@ export function App() {
       api.listDemoPresets(),
       api.getSettings(),
     ]);
+    const [
+      sessionsRes,
+      agentsRes,
+      connectorsRes,
+      policiesRes,
+      securityRes,
+      approvalsRes,
+      presetsRes,
+      settingsRes,
+    ] = results;
 
     if (isCancelled?.()) return;
 
@@ -337,6 +412,19 @@ export function App() {
     if (presetsRes.status === 'fulfilled') setDemoPresets(presetsRes.value);
     if (settingsRes.status === 'fulfilled') setSettings(settingsRes.value);
 
+    setWorkspaceLoadErrors(
+      collectLoadFailures(results, [
+        'sessions',
+        'agents',
+        'connectors',
+        'policies',
+        'security config',
+        'approvals',
+        // Demo presets are optional (not served in enforced mode): never an error.
+        null,
+        'settings',
+      ])
+    );
     setLoadingLists(false);
   }, []);
 
@@ -351,29 +439,60 @@ export function App() {
     };
     setActiveOperator(nextOp);
     setActiveOperatorState(nextOp);
+    if (user.mustChangePassword) {
+      setCurrentPassword('');
+      setNewPassword('');
+      setConfirmPassword('');
+      setPasswordChangeError(null);
+      setAuthGate('password_change_required');
+    }
   }, []);
 
-  // Load initial Echoform auth state FIRST; gate workspace API calls when authMode === 'enforced'
+  const applyAuthMode = useCallback((mode: ClientAuthMode) => {
+    setClientAuthMode(mode);
+    setAuthModeState(mode);
+  }, []);
+
+  // Load initial Echoform auth state FIRST; gate workspace API calls when authMode === 'enforced'.
+  // Fails closed: a failed probe shows an error/retry screen, never the workspace.
   useEffect(() => {
     let cancelled = false;
     async function bootstrap() {
       setLoadingLists(true);
+      setAuthGate('checking');
+      setAuthProbeError(null);
       try {
         const authRes = await api.getAuthMe();
         if (cancelled) return;
+
+        applyAuthMode(authRes.authMode === 'demo_hybrid' ? 'demo_hybrid' : 'enforced');
+
+        if (authRes.authMode !== 'demo_hybrid' && !authRes.authenticated) {
+          setAuthGate('login_required');
+          setLoadingLists(false);
+          return;
+        }
 
         if (authRes.user) {
           handleAuthenticatedOperator(authRes.user);
         }
 
-        if (authRes.authMode === 'enforced' && !authRes.authenticated) {
-          setAuthGate('login_required');
+        if (authRes.authenticated && authRes.user?.mustChangePassword) {
+          setAuthGate('password_change_required');
           setLoadingLists(false);
           return;
         }
-      } catch {
+      } catch (err) {
         if (cancelled) return;
-        // Seamless fallback when auth probe is unavailable (demo_hybrid/dev preview)
+        applyAuthMode('unknown');
+        setAuthProbeError(
+          err instanceof Error
+            ? err.message
+            : 'Could not verify your Echoform session.'
+        );
+        setAuthGate('error');
+        setLoadingLists(false);
+        return;
       }
 
       setAuthGate('ready');
@@ -384,7 +503,29 @@ export function App() {
     return () => {
       cancelled = true;
     };
-  }, [handleAuthenticatedOperator, loadWorkspaceState]);
+  }, [applyAuthMode, authProbeAttempt, handleAuthenticatedOperator, loadWorkspaceState]);
+
+  // Session expired / revoked mid-session: drop back to the sign-in screen.
+  useEffect(() => {
+    return onUnauthorized(() => {
+      setAuthGate((prev) =>
+        prev === 'ready' || prev === 'password_change_required'
+          ? 'login_required'
+          : prev
+      );
+      setLoginError('Your session has expired. Please sign in again.');
+    });
+  }, []);
+
+  // Backend enforces password rotation with 403 PASSWORD_CHANGE_REQUIRED.
+  useEffect(() => {
+    return onPasswordChangeRequired(() => {
+      setAuthGate('password_change_required');
+      setPasswordChangeError(
+        'A password change is required before accessing Echoform.'
+      );
+    });
+  }, []);
 
   const handleEnterpriseSignIn = useCallback(
     async (e: FormEvent<HTMLFormElement>) => {
@@ -400,10 +541,19 @@ export function App() {
       setLoginError(null);
       try {
         const res = await api.login({ email, password: loginPassword });
+        applyAuthMode(res.authMode === 'demo_hybrid' ? 'demo_hybrid' : 'enforced');
         if (res.user) {
           handleAuthenticatedOperator(res.user);
         }
         setLoginPassword('');
+        if (res.user?.mustChangePassword) {
+          setCurrentPassword('');
+          setNewPassword('');
+          setConfirmPassword('');
+          setPasswordChangeError(null);
+          setAuthGate('password_change_required');
+          return;
+        }
         setAuthGate('ready');
         await loadWorkspaceState();
         showToast(
@@ -422,6 +572,7 @@ export function App() {
       }
     },
     [
+      applyAuthMode,
       handleAuthenticatedOperator,
       loadWorkspaceState,
       loginBusy,
@@ -431,36 +582,127 @@ export function App() {
     ]
   );
 
+  const handlePasswordChange = useCallback(
+    async (e: FormEvent<HTMLFormElement>) => {
+      e.preventDefault();
+      if (passwordChangeBusy) return;
+      if (!currentPassword || !newPassword || !confirmPassword) {
+        setPasswordChangeError('Please fill in your current password and confirm your new password.');
+        return;
+      }
+      if (newPassword !== confirmPassword) {
+        setPasswordChangeError('New password and confirmation do not match.');
+        return;
+      }
+      if (newPassword === currentPassword) {
+        setPasswordChangeError('New password must be different from your current password.');
+        return;
+      }
+
+      setPasswordChangeBusy(true);
+      setPasswordChangeError(null);
+      try {
+        await api.changePassword(currentPassword, newPassword);
+        // Re-probe /api/auth/me to confirm session and cleared mustChangePassword flag.
+        const verified = await api.getAuthMe();
+        applyAuthMode(
+          verified.authMode === 'demo_hybrid' ? 'demo_hybrid' : 'enforced'
+        );
+        if (verified.user) {
+          handleAuthenticatedOperator(verified.user);
+        }
+        setCurrentPassword('');
+        setNewPassword('');
+        setConfirmPassword('');
+        if (verified.authenticated && !verified.user?.mustChangePassword) {
+          setAuthGate('ready');
+          await loadWorkspaceState();
+          showToast('Password updated and prior sessions revoked.');
+        } else {
+          setAuthGate('login_required');
+          setLoginError('Password updated. Please sign in with your new password.');
+        }
+      } catch (err) {
+        setPasswordChangeError(
+          err instanceof Error
+            ? err.message
+            : 'Failed to update password. Please check the requirements and try again.'
+        );
+      } finally {
+        setPasswordChangeBusy(false);
+      }
+    },
+    [
+      applyAuthMode,
+      confirmPassword,
+      currentPassword,
+      handleAuthenticatedOperator,
+      loadWorkspaceState,
+      newPassword,
+      passwordChangeBusy,
+      showToast,
+    ]
+  );
+
+  const handleSignedOut = useCallback(() => {
+    setLoginPassword('');
+    setLoginError(null);
+    setCurrentPassword('');
+    setNewPassword('');
+    setConfirmPassword('');
+    setPasswordChangeError(null);
+    if (!isDemoMode) {
+      setAuthGate('login_required');
+    } else {
+      setAuthProbeAttempt((n) => n + 1);
+    }
+  }, [isDemoMode]);
+
+  const handleSignOut = useCallback(async () => {
+    try {
+      await api.logout();
+      handleSignedOut();
+      showToast('Signed out of Echoform.');
+    } catch (err) {
+      showToast(
+        err instanceof Error ? err.message : 'Failed to sign out.',
+        true
+      );
+    }
+  }, [handleSignedOut, showToast]);
+
   // Listen for native Electron Desktop global OS shortcuts
   useEffect(() => {
     const bridge = getDesktopBridge();
     if (!bridge?.onShortcut) return;
 
     const unsubscribe = bridge.onShortcut((event) => {
-      window.dispatchEvent(
-        new CustomEvent('cloner:desktop-shortcut', { detail: event })
-      );
-      window.dispatchEvent(
-        new CustomEvent('echoform:desktop-shortcut', { detail: event })
-      );
-
-      if (event.action === 'toggle-recording') {
-        setAppMode('capture');
-        setActiveNav('capture');
-        setActiveStage('capture');
-        showToast('Desktop hotkey triggered: Toggle Recording.');
+      if (event.action === 'mark-step' && event.activeWindow?.isSensitiveWindow) {
+        showToast(
+          `Privacy Guard blocked capture on sensitive window "${event.activeWindow.appName}" (matched rule: ${event.activeWindow.matchedBlocklistRule ?? 'blocklist'}).`,
+          true
+        );
         return;
       }
 
-      if (event.action === 'mark-step') {
-        if (event.activeWindow?.isSensitiveWindow) {
-          showToast(
-            `Privacy Guard blocked capture on sensitive window "${event.activeWindow.appName}" (matched rule: ${event.activeWindow.matchedBlocklistRule ?? 'blocklist'}).`,
-            true
-          );
-          return;
-        }
+      const shortcutEvent = new CustomEvent('echoform:desktop-shortcut', {
+        detail: event,
+        cancelable: true,
+      });
+      // CaptureStudio listens for this event and calls preventDefault() when mounted.
+      const handledByStudio = !window.dispatchEvent(shortcutEvent);
 
+      if (event.action === 'toggle-recording') {
+        if (!handledByStudio) {
+          setAppMode('capture');
+          setActiveNav('capture');
+          setActiveStage('capture');
+          showToast('Switched to Capture Studio — press shortcut again or click Record.');
+        }
+        return;
+      }
+
+      if (event.action === 'mark-step' && !handledByStudio) {
         const current = activeSessionRef.current;
         const appName = event.activeWindow?.appName;
         const windowTitle = event.activeWindow?.windowTitle;
@@ -513,25 +755,44 @@ export function App() {
 
   const handleSelectOperator = useCallback(
     (operator: ActiveOperator) => {
-      setActiveOperator(operator);
-      setActiveOperatorState(operator);
-      void api.demoSwitchUser(operator.role).catch(() => {
-        // Silent fallback when authMode === 'enforced'
-      });
-      showToast(
-        `Active operator switched to ${operator.name} (${operator.role.toUpperCase()}).`
-      );
+      if (!isDemoMode) {
+        showToast(
+          'Operator switching is disabled in enforced authentication mode. Sign out and sign in as another user.',
+          true
+        );
+        return;
+      }
+      void api
+        .demoSwitchUser(operator.role)
+        .then((res) => {
+          if (res.user) {
+            handleAuthenticatedOperator(res.user);
+          } else {
+            setActiveOperator(operator);
+            setActiveOperatorState(operator);
+          }
+          showToast(
+            `Active operator switched to ${operator.name} (${operator.role.toUpperCase()}).`
+          );
+        })
+        .catch((err: unknown) => {
+          showToast(
+            err instanceof Error ? err.message : 'Failed to switch demo operator.',
+            true
+          );
+        });
     },
-    [showToast]
+    [handleAuthenticatedOperator, isDemoMode, showToast]
   );
 
   const handleSwitchToChecker = useCallback(() => {
+    if (!isDemoMode) return;
     const checker =
       DEMO_OPERATORS.find((op) => op.role === 'checker') ?? DEMO_OPERATORS[1];
     if (checker) {
       handleSelectOperator(checker);
     }
-  }, [handleSelectOperator]);
+  }, [handleSelectOperator, isDemoMode]);
 
   const handleSwitchAppMode = useCallback(
     (mode: AppMode, targetNav?: NavSection) => {
@@ -990,6 +1251,177 @@ export function App() {
     );
   }
 
+  if (authGate === 'error') {
+    return (
+      <div className="auth-gate-screen" role="alert" aria-label="Session verification failed">
+        <div className="auth-gate-card">
+          <div className="auth-gate-brand">
+            <div className="rail-emblem" aria-hidden="true">
+              <AlertCircle size={20} color="#F6F5F1" />
+            </div>
+            <div>
+              <div className="auth-gate-wordmark">Echoform</div>
+              <div className="auth-gate-kicker mono">
+                SESSION VERIFICATION FAILED
+              </div>
+            </div>
+          </div>
+
+          <h1 className="auth-gate-title">Unable to reach authentication service</h1>
+          <p className="auth-gate-subtitle">
+            {authProbeError ||
+              'The Echoform backend did not respond to session verification. Access stays locked until authentication succeeds.'}
+          </p>
+
+          <button
+            id="btn-auth-gate-retry"
+            type="button"
+            className="btn btn-primary btn-lg auth-gate-submit"
+            onClick={() => setAuthProbeAttempt((n) => n + 1)}
+          >
+            Retry Connection
+          </button>
+
+          <div className="auth-gate-footer mono">
+            <Lock size={12} />
+            <span>Fail-closed protection active</span>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (authGate === 'password_change_required') {
+    return (
+      <div
+        className="auth-gate-screen"
+        aria-label="Echoform Required Password Rotation"
+      >
+        <div className="auth-gate-card">
+          <div className="auth-gate-brand">
+            <div className="rail-emblem" aria-hidden="true">
+              <KeyRound size={20} color="#F6F5F1" />
+            </div>
+            <div>
+              <div className="auth-gate-wordmark">Echoform</div>
+              <div className="auth-gate-kicker mono">
+                PASSWORD ROTATION REQUIRED
+              </div>
+            </div>
+          </div>
+
+          <h1 className="auth-gate-title">Update your password</h1>
+          <p className="auth-gate-subtitle">
+            Signed in as <strong>{activeOperator.name}</strong>
+            {activeOperator.email ? ` (${activeOperator.email})` : ''}. Your
+            account requires a new password (at least 12 characters with mixed
+            case, a digit, and a symbol) before accessing Echoform.
+          </p>
+
+          <form
+            className="auth-gate-form"
+            onSubmit={(e) => void handlePasswordChange(e)}
+          >
+            <div className="field">
+              <label className="field-label" htmlFor="auth-current-password">
+                Current Password
+              </label>
+              <input
+                id="auth-current-password"
+                type="password"
+                autoComplete="current-password"
+                className="input"
+                placeholder="Enter your current password"
+                value={currentPassword}
+                onChange={(e) => setCurrentPassword(e.target.value)}
+                disabled={passwordChangeBusy}
+                required
+                autoFocus
+              />
+            </div>
+
+            <div className="field">
+              <label className="field-label" htmlFor="auth-new-password">
+                New Password
+              </label>
+              <input
+                id="auth-new-password"
+                type="password"
+                autoComplete="new-password"
+                className="input"
+                placeholder="Minimum 12 characters"
+                value={newPassword}
+                onChange={(e) => setNewPassword(e.target.value)}
+                disabled={passwordChangeBusy}
+                required
+              />
+            </div>
+
+            <div className="field">
+              <label className="field-label" htmlFor="auth-confirm-password">
+                Confirm New Password
+              </label>
+              <input
+                id="auth-confirm-password"
+                type="password"
+                autoComplete="new-password"
+                className="input"
+                placeholder="Re-enter your new password"
+                value={confirmPassword}
+                onChange={(e) => setConfirmPassword(e.target.value)}
+                disabled={passwordChangeBusy}
+                required
+              />
+            </div>
+
+            {passwordChangeError && (
+              <div className="auth-gate-error" role="alert">
+                <AlertCircle size={15} />
+                <span>{passwordChangeError}</span>
+              </div>
+            )}
+
+            <button
+              id="btn-auth-gate-change-password"
+              type="submit"
+              className="btn btn-primary btn-lg auth-gate-submit"
+              disabled={passwordChangeBusy}
+            >
+              {passwordChangeBusy ? (
+                <>
+                  <span className="spinner" />
+                  <span>Updating Password…</span>
+                </>
+              ) : (
+                <>
+                  <KeyRound size={16} />
+                  <span>Update Password &amp; Continue</span>
+                </>
+              )}
+            </button>
+
+            <button
+              id="btn-auth-gate-signout"
+              type="button"
+              className="btn btn-ghost"
+              style={{ width: '100%', justifyContent: 'center' }}
+              disabled={passwordChangeBusy}
+              onClick={() => void handleSignOut()}
+            >
+              <LogOut size={14} />
+              <span>Sign Out</span>
+            </button>
+          </form>
+
+          <div className="auth-gate-footer mono">
+            <Lock size={12} />
+            <span>Prior sessions are revoked immediately on rotation</span>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   if (authGate === 'login_required') {
     return (
       <div className="auth-gate-screen" aria-label="Echoform Enterprise Sign-In">
@@ -1055,7 +1487,7 @@ export function App() {
                 type="email"
                 autoComplete="username"
                 className="input"
-                placeholder="operator@meridianbank.internal"
+                placeholder="operator@company.internal"
                 value={loginEmail}
                 onChange={(e) => setLoginEmail(e.target.value)}
                 required
@@ -1124,8 +1556,10 @@ export function App() {
         onSelectNav={handleSelectNav}
         onNewCapture={handleNewCapture}
         activeOperator={activeOperator}
-        operators={DEMO_OPERATORS}
+        operators={isDemoMode ? DEMO_OPERATORS : []}
+        showOperatorSwitcher={isDemoMode}
         onSelectOperator={handleSelectOperator}
+        onSignOut={!isDemoMode ? () => void handleSignOut() : undefined}
         sessionCount={sessions.length}
         handedOffCount={handedOffCount}
         agentCount={agents.length}
@@ -1187,6 +1621,33 @@ export function App() {
         )}
 
         <main className="app-workspace">
+          {workspaceLoadErrors.length > 0 && (
+            <div className="ent-banner is-signal" role="alert" style={{ marginBottom: 16 }}>
+              <div className="ent-banner-copy">
+                <AlertCircle size={16} style={{ marginTop: 2, flexShrink: 0 }} />
+                <div>
+                  <div className="ent-banner-title">
+                    Some workspace data failed to load
+                  </div>
+                  <p className="ent-banner-desc">
+                    Could not load {workspaceLoadErrors.join(', ')}. Displayed counts or lists may be incomplete.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => void loadWorkspaceState()}
+              >
+                Retry
+              </button>
+            </div>
+          )}
+
+          <ErrorBoundary
+            scope="workspace"
+            resetKey={`${appMode}:${activeNav}:${activeStage}:${inspectingAgent}`}
+          >
           <Suspense
             fallback={
               <div className="panel">
@@ -1206,7 +1667,7 @@ export function App() {
                 <CaptureStudio
                   session={activeSession}
                   settings={settings}
-                  demoPresets={demoPresets}
+                  demoPresets={isDemoMode ? demoPresets : []}
                   securityConfig={securityConfig}
                   onSessionCreated={handleSessionCreated}
                   onSessionUpdated={handleSessionUpdated}
@@ -1310,50 +1771,52 @@ export function App() {
                 </div>
               </div>
 
-              {/* Quick-Launch Meridian Bank Real Scenario Hero Banner */}
-              <section
-                className="intake-hero-banner"
-                aria-label="Meridian Bank Real Scenario Quick Launch"
-              >
-                <div className="intake-hero-copy">
-                  <span className="stage-eyebrow" style={{ color: 'var(--accent-signal)' }}>
-                    End-to-End Real Scenario · Meridian Bank Wire Operations
-                  </span>
-                  <h2 className="intake-hero-title">
-                    Cross-Border Wire Discrepancy (WR-88412) Live Demo
-                  </h2>
-                  <p className="intake-hero-desc">
-                    Launch the complete banking workflow across{' '}
-                    <strong>Enterprise Mail (SWIFT MT103)</strong>,{' '}
-                    <strong>CoreBank Nostro Ledger</strong> (-$42,500.00
-                    variance), <strong>Treasury Excel Recon Workbook</strong>,
-                    and <strong>Compliance Case Portal</strong> with enforced
-                    Four-Eyes Maker-Checker dual control and SHA-256 audit trail.
-                  </p>
-                </div>
+              {/* Quick-Launch Meridian Bank Real Scenario Hero Banner (demo_hybrid only) */}
+              {isDemoMode && (
+                <section
+                  className="intake-hero-banner"
+                  aria-label="Meridian Bank Real Scenario Quick Launch"
+                >
+                  <div className="intake-hero-copy">
+                    <span className="stage-eyebrow" style={{ color: 'var(--accent-signal)' }}>
+                      End-to-End Real Scenario · Meridian Bank Wire Operations
+                    </span>
+                    <h2 className="intake-hero-title">
+                      Cross-Border Wire Discrepancy (WR-88412) Live Demo
+                    </h2>
+                    <p className="intake-hero-desc">
+                      Launch the complete banking workflow across{' '}
+                      <strong>Enterprise Mail (SWIFT MT103)</strong>,{' '}
+                      <strong>CoreBank Nostro Ledger</strong> (-$42,500.00
+                      variance), <strong>Treasury Excel Recon Workbook</strong>,
+                      and <strong>Compliance Case Portal</strong> with enforced
+                      Four-Eyes Maker-Checker dual control and SHA-256 audit trail.
+                    </p>
+                  </div>
 
-                <div className="stage-actions">
-                  <button
-                    id="btn-quick-launch-meridian"
-                    type="button"
-                    className="btn btn-signal btn-lg"
-                    disabled={launchingScenario}
-                    onClick={() => void handleQuickLaunchMeridianScenario()}
-                  >
-                    {launchingScenario ? (
-                      <>
-                        <span className="spinner" />
-                        Preparing Scenario…
-                      </>
-                    ) : (
-                      <>
-                        <Play size={16} />
-                        Quick-Launch Meridian Bank Scenario
-                      </>
-                    )}
-                  </button>
-                </div>
-              </section>
+                  <div className="stage-actions">
+                    <button
+                      id="btn-quick-launch-meridian"
+                      type="button"
+                      className="btn btn-signal btn-lg"
+                      disabled={launchingScenario}
+                      onClick={() => void handleQuickLaunchMeridianScenario()}
+                    >
+                      {launchingScenario ? (
+                        <>
+                          <span className="spinner" />
+                          Preparing Scenario…
+                        </>
+                      ) : (
+                        <>
+                          <Play size={16} />
+                          Quick-Launch Meridian Bank Scenario
+                        </>
+                      )}
+                    </button>
+                  </div>
+                </section>
+              )}
 
               {/* Enterprise Workforce KPI Strip */}
               <section className="ent-kpi-strip" aria-label="Workforce metrics">
@@ -1435,19 +1898,21 @@ export function App() {
                       <Sparkles size={28} />
                       <h3>No workflow handoffs received yet</h3>
                       <p>
-                        Record or load a preset in Echoform Capture and hand off
-                        the redacted package here, or click Quick-Launch
-                        Meridian Bank Scenario above.
+                        {isDemoMode
+                          ? 'Record or load a preset in Echoform Capture and hand off the redacted package here, or click Quick-Launch Meridian Bank Scenario above.'
+                          : 'Record a workflow in Echoform Capture and hand off the redacted package here to forge an AI agent.'}
                       </p>
                       <div className="stage-actions">
-                        <button
-                          type="button"
-                          className="btn btn-primary"
-                          onClick={() => void handleQuickLaunchMeridianScenario()}
-                        >
-                          <Play size={14} />
-                          Quick-Launch Meridian Bank Scenario
-                        </button>
+                        {isDemoMode && (
+                          <button
+                            type="button"
+                            className="btn btn-primary"
+                            onClick={() => void handleQuickLaunchMeridianScenario()}
+                          >
+                            <Play size={14} />
+                            Quick-Launch Meridian Bank Scenario
+                          </button>
+                        )}
                         <button
                           type="button"
                           className="btn"
@@ -1614,10 +2079,11 @@ export function App() {
                   session={activeSession}
                   connectors={connectors}
                   activeOperator={activeOperator}
+                  isDemoMode={isDemoMode}
                   initialTab={agentInitialTab}
                   onAgentUpdated={handleAgentUpdated}
                   onAgentPromoted={handleAgentUpdated}
-                  onSwitchToChecker={handleSwitchToChecker}
+                  onSwitchToChecker={isDemoMode ? handleSwitchToChecker : undefined}
                   onOpenLiveSystems={handleOpenLiveSystems}
                   onRunMutated={refreshEnterpriseState}
                   onBackToInterview={
@@ -1651,7 +2117,7 @@ export function App() {
               loading={loadingLists}
               activeOperator={activeOperator}
               fourEyesEnforced={securityConfig?.fourEyesEnforced ?? true}
-              onSwitchToChecker={handleSwitchToChecker}
+              onSwitchToChecker={isDemoMode ? handleSwitchToChecker : undefined}
               onDecisionCompleted={refreshEnterpriseState}
               onRefresh={refreshEnterpriseState}
               onOpenAgent={(agentId) => void handleOpenAgentById(agentId, 'console')}
@@ -1677,6 +2143,7 @@ export function App() {
             <ConnectorsAdminView
               connectors={connectors}
               loading={loadingLists}
+              isDemoMode={isDemoMode}
               onConnectorsChanged={refreshEnterpriseState}
               onToast={showToast}
             />
@@ -1688,9 +2155,11 @@ export function App() {
               policies={policies}
               loading={loadingLists}
               activeOperator={activeOperator}
+              isDemoMode={isDemoMode}
               onSecurityConfigUpdated={setSecurityConfig}
               onPoliciesChanged={refreshEnterpriseState}
               onAuthenticatedOperator={handleAuthenticatedOperator}
+              onSignedOut={handleSignedOut}
               onToast={showToast}
             />
           )}
@@ -1709,19 +2178,26 @@ export function App() {
             />
           )}
           </Suspense>
+          </ErrorBoundary>
         </main>
       </div>
 
-      <UniversalAgentCreatorModal
-        open={showIntakeCreatorModal}
-        agents={agents}
-        onClose={() => setShowIntakeCreatorModal(false)}
-        onAgentCreated={(agent) => {
-          setShowIntakeCreatorModal(false);
-          handleUniversalAgentCreated(agent);
-        }}
-        onToast={showToast}
-      />
+      {showIntakeCreatorModal && (
+        <ErrorBoundary scope="agent creator">
+          <Suspense fallback={null}>
+            <UniversalAgentCreatorModal
+              open={showIntakeCreatorModal}
+              agents={agents}
+              onClose={() => setShowIntakeCreatorModal(false)}
+              onAgentCreated={(agent) => {
+                setShowIntakeCreatorModal(false);
+                handleUniversalAgentCreated(agent);
+              }}
+              onToast={showToast}
+            />
+          </Suspense>
+        </ErrorBoundary>
+      )}
 
       {toast && (
         <div

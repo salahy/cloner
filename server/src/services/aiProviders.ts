@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import type { ZodType } from 'zod';
 import type { AIProviderId } from '@cloner/shared';
 import type { InternalSettings } from '../db/database.js';
 
@@ -14,13 +15,14 @@ export interface MultimodalAudioInput {
   base64Data: string;
 }
 
-export interface StructuredAICallParams {
+export interface StructuredAICallParams<T = unknown> {
   settings: InternalSettings;
   systemPrompt: string;
   userPrompt: string;
   images?: MultimodalImageInput[];
   audio?: MultimodalAudioInput;
   maxTokens?: number;
+  schema?: ZodType<T>;
 }
 
 export interface StructuredAIResult<T> {
@@ -401,7 +403,7 @@ async function callAnthropicStructured<T>(
  * can smoothly fall back to the local intelligent engine.
  */
 export async function callStructuredAI<T>(
-  params: StructuredAICallParams
+  params: StructuredAICallParams<T>
 ): Promise<StructuredAIResult<T> | null> {
   const { provider } = getEffectiveProvider(params.settings);
   if (provider === 'local') {
@@ -413,44 +415,53 @@ export async function callStructuredAI<T>(
     ? redactSensitiveText(params.systemPrompt)
     : params.systemPrompt;
   const userPrompt = shouldRedact ? redactSensitiveText(params.userPrompt) : params.userPrompt;
-  const images = params.images ?? [];
+  // Never transmit raw, unredacted screen keyframes or audio recordings in redacted_cloud mode.
+  const images = shouldRedact ? [] : (params.images ?? []);
+  const audio = shouldRedact ? undefined : params.audio;
 
   try {
+    let rawData: unknown;
     if (provider === 'gemini') {
-      const data = await callGeminiStructured<T>(
+      rawData = await callGeminiStructured<unknown>(
         params.settings,
         systemPrompt,
         userPrompt,
         images,
-        params.audio,
+        audio,
         params.maxTokens
       );
-      return { data, providerUsed: 'gemini' };
-    }
-
-    if (provider === 'openai') {
-      const data = await callOpenAIStructured<T>(
-        params.settings,
-        systemPrompt,
-        userPrompt,
-        images,
-        params.maxTokens
-      );
-      return { data, providerUsed: 'openai' };
-    }
-
-    if (provider === 'anthropic') {
-      const data = await callAnthropicStructured<T>(
+    } else if (provider === 'openai') {
+      rawData = await callOpenAIStructured<unknown>(
         params.settings,
         systemPrompt,
         userPrompt,
         images,
         params.maxTokens
       );
-      return { data, providerUsed: 'anthropic' };
+    } else if (provider === 'anthropic') {
+      rawData = await callAnthropicStructured<unknown>(
+        params.settings,
+        systemPrompt,
+        userPrompt,
+        images,
+        params.maxTokens
+      );
+    } else {
+      return null;
     }
 
-    return null;
+    if (params.schema) {
+      const parsed = params.schema.safeParse(rawData);
+      if (!parsed.success) {
+        console.warn(
+          `[Cloner AI] Provider '${provider}' returned invalid schema (${parsed.error.issues[0]?.message ?? 'validation failed'}); falling back to local engine.`
+        );
+        return null;
+      }
+      return { data: parsed.data, providerUsed: provider };
+    }
+
+    return { data: rawData as T, providerUsed: provider };
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     console.warn(`[Cloner AI] Provider '${provider}' failed (${message}); falling back to local engine.`);
@@ -466,19 +477,16 @@ export async function transcribeAudioWithProvider(params: {
   language?: string;
 }): Promise<{ text: string; source: 'whisper' | 'gemini' } | null> {
   const { settings } = params;
-  if (settings.privacyMode === 'local_only') {
+  // Respect activeProvider='local' and never send raw audio in local_only or redacted_cloud modes.
+  const { provider } = getEffectiveProvider(settings);
+  if (provider === 'local' || settings.privacyMode !== 'standard_cloud') {
     return null;
   }
 
   const audio = readAudioAssetForProvider(params.uploadsDir, params.filename, params.mimeType);
   if (!audio) return null;
 
-  // Prefer OpenAI Whisper if OpenAI is active or key is present and active isn't Gemini
-  const preferWhisper =
-    Boolean(settings.openaiApiKey) &&
-    (settings.activeProvider === 'openai' || !settings.geminiApiKey);
-
-  if (preferWhisper && settings.openaiApiKey) {
+  if (provider === 'openai' && settings.openaiApiKey) {
     try {
       const form = new FormData();
       const bytes = new Uint8Array(audio.buffer);
@@ -505,9 +513,10 @@ export async function transcribeAudioWithProvider(params: {
     } catch (err) {
       console.warn('[Cloner AI] OpenAI Whisper transcription failed:', err);
     }
+    return null;
   }
 
-  if (settings.geminiApiKey) {
+  if (provider === 'gemini' && settings.geminiApiKey) {
     try {
       const model = settings.geminiModel || 'gemini-2.5-flash';
       const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(

@@ -29,10 +29,10 @@
 - **Twin-Cursor & Skydive Co-Working Stage**: Built right into the **Run & Test Console** — renders named, colored second AI cursors with circular click ripples, dashed UIA bounding boxes, **`Act (Zero-Steal UIA)`** vs. **`Guide / Point`** modes, **`Deliberate` / `Balanced` / `Fast`** speeds, a live **3-Agent Twin-Cursor Demo** (operating across `LoanDeskPro.exe`, `Pricing_Model_Q4.xlsm`, and `CoreBank Terminal` simultaneously while your own mouse stays free), and the **Desktop/VDI Worker Queue**.
 - **Enterprise Admin & Connectors Hub**: 7 pre-configured Vault-backed enterprise connectors + custom MCP server registry, HashiCorp Vault KV v2 live secret resolution (`VAULT_ADDR` / `VAULT_TOKEN`), risk tiers, egress domain allowlists, and rate limits.
 - **Security, SSO, Governance & Audit**:
-  - **AES-256-GCM Encryption at Rest** (`ECHOFORM_MASTER_KEY`), **`scrypt` Password Auth & Signed `HttpOnly` Cookies** (`ECHOFORM_AUTH_MODE=enforced`), and **OIDC / Entra ID / Okta SSO** (`/api/auth/oidc/status`, `/start`, `/callback`).
-  - **Four-Eyes Separation of Duties** (Makers cannot self-approve dual-control checkpoints or Production promotions).
-  - **SHA-256 Hash-Chained Immutable Audit Trail**, non-blocking HTTPS **SIEM webhook streaming**, **Policy-as-Code Deterministic Guardrails**, **0 `npm audit` CVEs** (`zod@^4.6.7`, `vitest@^5.1.2`, `nodemailer@^11.2.0`), and multi-node **PostgreSQL 17 + Row-Level Security schema** (`server/db/postgres-schema.sql`).
-  - **Live Bank-Ops Scenario (`Meridian Bank Cross-Border Wire Ops`)**: Stateful live backend systems mutated end-to-end during Live Execution.
+  - **AES-256-GCM Encryption at Rest** (`ECHOFORM_MASTER_KEY` / `ECHOFORM_MASTER_KEY_FILE`, fail-fast in production), **`scrypt` Password Auth & Signed `HttpOnly` Cookies** (`enforced` by default with forced first-login password rotation), **strict CSP + COOP + `X-Frame-Options: DENY`**, and **OIDC / Entra ID / Okta SSO** (`/api/auth/oidc/status`, `/start`, `/callback` with JWKS/PKCE/nonce/`iss+sub` verification).
+  - **Four-Eyes Separation of Duties** (ID-based Maker-Checker enforcement with no admin self-approval/self-promotion exemption, immutable approval blueprint snapshots, and server-side production+active gates on live runs).
+  - **HMAC-SHA256 Keyed Hash-Chained Immutable Audit Trail** (with SQLite `UPDATE`/`DELETE` triggers), bounded HTTPS **SIEM webhook streaming**, **Policy-as-Code Deterministic Guardrails**, **0 `npm audit` CVEs** (`zod@^4.6.7`, `vitest@^5.1.2`, `nodemailer@^11.2.0`), and a validated **PostgreSQL 17 + RESTRICTIVE Row-Level Security design-reference schema** (`server/db/postgres-schema.sql`; single-node SQLite WAL runtime today).
+  - **Live Bank-Ops Scenario (`Meridian Bank Cross-Border Wire Ops`)**: Stateful live backend systems mutated end-to-end during Live Execution (`demo_hybrid` seed only).
 
 ---
 
@@ -44,25 +44,31 @@
 ```bash
 npm install
 npm run build
-npm start            # local demo_hybrid mode (97% scorecard; 1-click Demo Role Switcher enabled)
-# OR lock strict 100% (9/9 PASS) cookie auth right away:
-npm run start:enforced
+npm start            # local loopback (127.0.0.1) demo_hybrid mode with 1-click Demo Role Switcher
 ```
-- **App 1 (Echoform Capture)**: `http://localhost:4100/capture`
-- **App 2 (Echoform Workforce & Admin Portal)**: `http://localhost:4100/workforce`
-- **Health / K8s Probes**: `/api/live`, `/api/ready`, `/api/health`
-- **Demo Accounts** (password in `demo_hybrid` mode: `EchoformDemo2026!`):
+- **Auth Defaults to `enforced`:** Running `node server/dist/index.js` directly (or `npm run start:enforced`) enforces signed `HttpOnly` session cookies and refuses `demo_hybrid` unless `ECHOFORM_AUTH_MODE=demo_hybrid` is explicitly set **and** `HOST` is bound to loopback (`127.0.0.1` or `::1`) outside `NODE_ENV=production`. The local scripts (`npm run dev`, `npm start`, `npm run desktop:*`) opt into loopback `demo_hybrid` automatically for convenient workstation evaluation.
+- **Starting in `enforced` Mode:** Demo accounts (`EchoformDemo2026!`) are **never** seeded in `enforced` mode. On a fresh database, provide `ECHOFORM_BOOTSTRAP_ADMIN_EMAIL` and `ECHOFORM_BOOTSTRAP_ADMIN_PASSWORD` (min 12 chars); the web UI enforces first-login password rotation (`mustChangePassword`). In `NODE_ENV=production`, `ECHOFORM_MASTER_KEY` (or `ECHOFORM_MASTER_KEY_FILE`) is also required at boot:
+  ```bash
+  ECHOFORM_MASTER_KEY=$(node -e "console.log(require('crypto').randomBytes(32).toString('hex'))") \
+  ECHOFORM_BOOTSTRAP_ADMIN_EMAIL=admin@example.com \
+  ECHOFORM_BOOTSTRAP_ADMIN_PASSWORD="ChangeMeImmediately!2026" \
+  npm run start:enforced
+  ```
+- **App 1 (Echoform Capture)**: `http://127.0.0.1:4100/capture`
+- **App 2 (Echoform Workforce & Admin Portal)**: `http://127.0.0.1:4100/workforce`
+- **Health / K8s Probes**: `/api/live`, `/api/ready`, `/api/health` (minimal `{ ok, status, timestamp }` when unauthenticated in `enforced` mode)
+- **Demo Accounts** (seeded **only** in local loopback `demo_hybrid` mode; password: `EchoformDemo2026!`):
   - `maya.chen@meridianbank.internal` (`maker`)
   - `david.alvarez@meridianbank.internal` (`checker`)
   - `nadia.khoury@meridianbank.internal` (`admin`)
   - `robert.patel@meridianbank.internal` (`auditor`)
 
-### Option B: Tomorrow's Real-Life Windows Desktop App Test (`C:\Users\salah\cloner`)
+### Option B: Windows Desktop App Testing (`C:\Users\salah\cloner`)
 ```powershell
 git pull origin main
 npm install
 
-# First run automatically builds workspaces (if needed) and installs/bootstraps Electron via desktop/ensure-electron.js!
+# First run automatically builds stale workspaces and installs/bootstraps Electron via desktop/ensure-electron.js!
 # 1. Launch Echoform Capture (records real screen, Excel/.exe UIA focus, hotkeys Ctrl+Shift+R / Ctrl+Shift+M)
 npm run desktop:capture
 
@@ -77,19 +83,27 @@ npm run desktop:twin-demo
 #    EMERGENCY KILL-SWITCH ANYTIME: Press Ctrl+Shift+X
 npm run desktop:workforce:live
 ```
-> **Note**: Only jobs dispatched in **Live Execution** mode with `# ECHOFORM_RPA_SPEC: {"executionMode":"live", ...}` trigger OS overlay/UIA actions. Typing is strictly gated by `shouldType: true` so click/navigate/read steps never type stray text into buttons. All safe Windows hotkeys (`Alt+S`, `F2`, `F5`, `Ctrl+Shift+S`, etc.) are supported while destructive OS shortcuts are blocked. Sensitive blocklisted apps (`1Password`, `KeePass`, `Bitwarden`, `CyberArk`, `Keychain Access`) always abort OS input automatically. For live word-by-word voice transcription without an API key, record in Chrome/Edge at `http://localhost:4100/capture`; in Electron Desktop, set `GEMINI_API_KEY` or `OPENAI_API_KEY` (with `redacted_cloud` or `standard_cloud`) for automatic server-side transcription.
+> **Windows Test-Day Checklist:**
+> - **Stop any older `:4100` backend first** so the desktop shell spawns the freshly built server on `127.0.0.1:4100` (`ensure-electron.js` auto-installs root deps if missing and rebuilds whenever sources or `git HEAD` change).
+> - **Side-by-side Capture + Workforce Live:** Safe to run `desktop:capture` and `desktop:workforce:live` concurrently — each uses an isolated `userData` profile, Capture registers `Ctrl+Shift+R`/`M`, and Workforce Live exclusively owns the `Ctrl+Shift+X` kill switch (which kills in-flight PowerShell children, pauses polling, and reports `failed: emergency_stop`).
+> - **Target apps & PowerShell:** Keep target apps (Excel, Notepad, browsers, `.exe` apps) at standard (non-Administrator) integrity so Windows UIPI permits UIA/input, and verify PowerShell runs in `FullLanguage` mode (`$ExecutionContext.SessionState.LanguageMode`).
+> - **Safety guarantees:** Only live-mode jobs (`executionMode: "live"`) are claimed for Win32 UIA actuation; non-live/dry-run jobs never touch OS input. Full-app matching + foreground verification + no blind center-clicks prevent stray input, Per-Monitor V2 DPI scaling keeps overlays aligned at 125%/150%, destructive hotkeys are blocked on translated codes, and sensitive blocklisted apps (`1Password`, `KeePass`, `Bitwarden`, `CyberArk`, `Keychain Access`) always abort OS input. For browser STT without an API key, opt in via Chrome/Edge at `http://127.0.0.1:4100/capture`; in Electron Desktop, configure `GEMINI_API_KEY` or `OPENAI_API_KEY` (with `standard_cloud`) for automatic server-side transcription.
 
 ### Option C: Production Docker Deployment
 ```bash
 cp .env.example .env
-# Configure ECHOFORM_MASTER_KEY, ECHOFORM_AUTH_MODE=enforced, and optional OIDC/Vault/SMTP keys
+# Required in production: ECHOFORM_MASTER_KEY (or ECHOFORM_MASTER_KEY_FILE),
+# plus ECHOFORM_BOOTSTRAP_ADMIN_EMAIL and ECHOFORM_BOOTSTRAP_ADMIN_PASSWORD (min 12 chars) on first boot.
+# Optional: ECHOFORM_TRUST_PROXY, ECHOFORM_CORS_ORIGINS, OIDC, Vault, SMTP, and LLM keys.
 docker compose up -d --build
 ```
 
 ### Verification Suite
 ```bash
+node --check desktop/main.js desktop/preload.js desktop/overlayPreload.js desktop/ensure-electron.js
 npm run typecheck
+npm run lint
 npm run build
-npm test
+npm test          # 3/3 test files, 30/30 unique tests (pipeline, securityHardening, backendHardening)
 npm audit --omit=dev
 ```

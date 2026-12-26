@@ -12,11 +12,11 @@
   --bg-ink-surface: #181816;
   --bg-ink-elevated: #242421;
 
-  /* Ink Hierarchy */
+  /* Ink Hierarchy (WCAG AA >= 4.5:1 against canvas #f6f5f1 & surface #ffffff) */
   --ink-primary: #171715;
   --ink-secondary: #4c4b46;
-  --ink-muted: #78766e;
-  --ink-faint: #a19e94;
+  --ink-muted: #5f5d56;
+  --ink-faint: #6e6c64;
   --ink-on-dark: #f6f5f1;
   --ink-on-dark-muted: #b6b3a8;
 
@@ -37,7 +37,7 @@
   --accent-ready-soft: #e6f4ee;
   --accent-ready-border: #b7dfd0;
 
-  --accent-amber: #b4690e;        /* Maker-Checker / Interview Attention */
+  --accent-amber: #8f5006;        /* Maker-Checker / Interview Attention (>= 5.7:1 on amber-soft) */
   --accent-amber-soft: #fdf3e4;
   --accent-amber-border: #edd2a7;
 

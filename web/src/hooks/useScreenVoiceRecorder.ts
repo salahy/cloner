@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { Dispatch, SetStateAction } from 'react';
 
-export type RecorderState = 'idle' | 'recording' | 'paused' | 'stopping';
+export type RecorderState = 'idle' | 'starting' | 'recording' | 'paused' | 'stopping';
 
 export interface CapturedTranscriptLine {
   id: string;
@@ -39,7 +39,8 @@ export interface CapturedKeyframe {
   uiControl?: string;
   hotkey?: string;
   blob: Blob;
-  dataUrl: string;
+  /** Object URL created from `blob` (revoked on eviction, clear, or unmount). */
+  previewUrl: string;
 }
 
 export interface DesktopCaptureSource {
@@ -70,11 +71,15 @@ export interface StartDesktopCaptureOptions {
   keyframeIntervalSec?: number;
   language?: string;
   initialAppContext?: string;
+  /** Opt-in flag for browser SpeechRecognition (sends mic audio to browser speech servers). Defaults to false. */
+  enableBrowserStt?: boolean;
 }
 
 export interface StartVoiceOnlyOptions {
   language?: string;
   allowSilentFallback?: boolean;
+  /** Opt-in flag for browser SpeechRecognition (sends mic audio to browser speech servers). Defaults to false. */
+  enableBrowserStt?: boolean;
 }
 
 export interface StopCaptureResult {
@@ -87,10 +92,16 @@ export interface StopCaptureResult {
   keyframes: CapturedKeyframe[];
 }
 
+export interface UseScreenVoiceRecorderOptions {
+  /** Called when the browser/OS "Stop sharing" button ends a live screen capture so callers can preserve the recorded blobs. */
+  onScreenShareEnded?: (result: StopCaptureResult) => void;
+}
+
 export interface UseScreenVoiceRecorderResult {
   state: RecorderState;
   elapsedMs: number;
-  audioLevels: number[];
+  /** Subscribe to 60fps audio meter updates directly (avoids React re-renders). */
+  subscribeWaveform: (listener: (levels: number[]) => void) => () => void;
   liveTranscript: CapturedTranscriptLine[];
   interimTranscript: string;
   capturedKeyframes: CapturedKeyframe[];
@@ -119,7 +130,6 @@ export interface UseScreenVoiceRecorderResult {
     uiControl?: string;
     hotkey?: string;
     blob: Blob;
-    dataUrl: string;
   }) => CapturedKeyframe;
   setLiveTranscript: Dispatch<SetStateAction<CapturedTranscriptLine[]>>;
   clearCapturedBuffers: () => void;
@@ -246,10 +256,25 @@ function stopMediaRecorderAsync(
   });
 }
 
-export function useScreenVoiceRecorder(): UseScreenVoiceRecorderResult {
+const MAX_BUFFERED_KEYFRAMES = 60;
+const MAX_MEDIA_BUFFER_BYTES = 250 * 1024 * 1024; // 250 MB safety cap
+
+function stopStreamTracks(stream: MediaStream | null): void {
+  if (!stream) return;
+  stream.getTracks().forEach((track) => {
+    try {
+      track.stop();
+    } catch {
+      // Ignore track stop errors
+    }
+  });
+}
+
+export function useScreenVoiceRecorder(
+  hookOptions?: UseScreenVoiceRecorderOptions
+): UseScreenVoiceRecorderResult {
   const [state, setState] = useState<RecorderState>('idle');
   const [elapsedMs, setElapsedMs] = useState(0);
-  const [audioLevels, setAudioLevels] = useState<number[]>(IDLE_LEVELS);
   const [liveTranscript, setLiveTranscript] = useState<CapturedTranscriptLine[]>(
     []
   );
@@ -268,6 +293,13 @@ export function useScreenVoiceRecorder(): UseScreenVoiceRecorderResult {
   );
   const [error, setError] = useState<string | null>(null);
 
+  const mountedRef = useRef<boolean>(true);
+  const startAttemptRef = useRef<number>(0);
+  const onScreenShareEndedRef = useRef(hookOptions?.onScreenShareEnded);
+  useEffect(() => {
+    onScreenShareEndedRef.current = hookOptions?.onScreenShareEnded;
+  }, [hookOptions?.onScreenShareEnded]);
+
   const stateRef = useRef<RecorderState>('idle');
   const screenStreamRef = useRef<MediaStream | null>(null);
   const micStreamRef = useRef<MediaStream | null>(null);
@@ -275,6 +307,8 @@ export function useScreenVoiceRecorder(): UseScreenVoiceRecorderResult {
   const voiceRecorderRef = useRef<MediaRecorder | null>(null);
   const screenChunksRef = useRef<Blob[]>([]);
   const voiceChunksRef = useRef<Blob[]>([]);
+  const mediaBufferedBytesRef = useRef<number>(0);
+  const mediaCapWarnedRef = useRef<boolean>(false);
   const screenMimeRef = useRef<string>('video/webm');
   const voiceMimeRef = useRef<string>('audio/webm');
 
@@ -284,6 +318,7 @@ export function useScreenVoiceRecorder(): UseScreenVoiceRecorderResult {
   const prevLumaGridRef = useRef<Float32Array | null>(null);
   const sceneDetectTimerRef = useRef<number | null>(null);
   const lastKeyframeAtRef = useRef<number>(0);
+  const keyframeObjectUrlsRef = useRef<Set<string>>(new Set());
 
   const windowPollTimerRef = useRef<number | null>(null);
   const windowPollInFlightRef = useRef<boolean>(false);
@@ -291,6 +326,7 @@ export function useScreenVoiceRecorder(): UseScreenVoiceRecorderResult {
   const activeOsWindowRef = useRef<OsActiveWindowInfo | null>(null);
   const privacyAutoPausedRef = useRef<boolean>(false);
   const activeLanguageRef = useRef<string>('en-US');
+  const browserSttEnabledRef = useRef<boolean>(false);
 
   const keyframeTimerRef = useRef<number | null>(null);
   const initialFrameTimeoutRef = useRef<number | null>(null);
@@ -300,6 +336,8 @@ export function useScreenVoiceRecorder(): UseScreenVoiceRecorderResult {
   const audioCtxRef = useRef<AudioContext | null>(null);
   const analyserRef = useRef<AnalyserNode | null>(null);
   const rafRef = useRef<number | null>(null);
+  const audioLevelsRef = useRef<number[]>(IDLE_LEVELS);
+  const waveformListenersRef = useRef<Set<(levels: number[]) => void>>(new Set());
 
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
   const sttErrorCountRef = useRef<number>(0);
@@ -310,6 +348,7 @@ export function useScreenVoiceRecorder(): UseScreenVoiceRecorderResult {
 
   const transcriptRef = useRef<CapturedTranscriptLine[]>([]);
   const keyframesRef = useRef<CapturedKeyframe[]>([]);
+  const stopFnRef = useRef<(() => Promise<StopCaptureResult>) | null>(null);
 
   useEffect(() => {
     transcriptRef.current = liveTranscript;
@@ -318,6 +357,39 @@ export function useScreenVoiceRecorder(): UseScreenVoiceRecorderResult {
   useEffect(() => {
     keyframesRef.current = capturedKeyframes;
   }, [capturedKeyframes]);
+
+  const notifyWaveformListeners = useCallback((levels: number[]) => {
+    audioLevelsRef.current = levels;
+    waveformListenersRef.current.forEach((listener) => {
+      try {
+        listener(levels);
+      } catch {
+        // Ignore subscriber errors
+      }
+    });
+  }, []);
+
+  const subscribeWaveform = useCallback(
+    (listener: (levels: number[]) => void): (() => void) => {
+      waveformListenersRef.current.add(listener);
+      listener(audioLevelsRef.current);
+      return () => {
+        waveformListenersRef.current.delete(listener);
+      };
+    },
+    []
+  );
+
+  const revokeAllKeyframeUrls = useCallback(() => {
+    keyframeObjectUrlsRef.current.forEach((url) => {
+      try {
+        URL.revokeObjectURL(url);
+      } catch {
+        // Ignore
+      }
+    });
+    keyframeObjectUrlsRef.current.clear();
+  }, []);
 
   const getCurrentElapsedMs = useCallback((): number => {
     if (stateRef.current === 'recording' && segmentStartedAtRef.current > 0) {
@@ -336,8 +408,8 @@ export function useScreenVoiceRecorder(): UseScreenVoiceRecorderResult {
       audioCtxRef.current = null;
     }
     analyserRef.current = null;
-    setAudioLevels(IDLE_LEVELS);
-  }, []);
+    notifyWaveformListeners(IDLE_LEVELS);
+  }, [notifyWaveformListeners]);
 
   const startWaveformLoop = useCallback(
     (stream: MediaStream | null) => {
@@ -358,10 +430,10 @@ export function useScreenVoiceRecorder(): UseScreenVoiceRecorderResult {
         analyserRef.current = analyser;
 
         const bins = new Uint8Array(analyser.frequencyBinCount);
+        const levelBuf = new Array<number>(LEVEL_BAR_COUNT).fill(0.08);
         const tick = () => {
           if (stateRef.current === 'recording' && analyserRef.current) {
             analyserRef.current.getByteFrequencyData(bins);
-            const nextLevels: number[] = [];
             const usableBins = Math.min(bins.length, 48);
             for (let i = 0; i < LEVEL_BAR_COUNT; i += 1) {
               const startIdx = Math.floor((i * usableBins) / LEVEL_BAR_COUNT);
@@ -374,11 +446,11 @@ export function useScreenVoiceRecorder(): UseScreenVoiceRecorderResult {
                 sum += bins[j] ?? 0;
               }
               const avg = sum / Math.max(1, endIdx - startIdx) / 255;
-              nextLevels.push(Math.max(0.08, Math.min(1, avg * 1.45)));
+              levelBuf[i] = Math.max(0.08, Math.min(1, avg * 1.45));
             }
-            setAudioLevels(nextLevels);
+            notifyWaveformListeners(levelBuf);
           } else {
-            setAudioLevels(IDLE_LEVELS);
+            notifyWaveformListeners(IDLE_LEVELS);
           }
           rafRef.current = requestAnimationFrame(tick);
         };
@@ -388,7 +460,7 @@ export function useScreenVoiceRecorder(): UseScreenVoiceRecorderResult {
         // Ignore audio meter init failures
       }
     },
-    [stopWaveformLoop]
+    [notifyWaveformListeners, stopWaveformLoop]
   );
 
   const stopSpeechRecognition = useCallback(() => {
@@ -509,12 +581,41 @@ export function useScreenVoiceRecorder(): UseScreenVoiceRecorderResult {
     setPrivacyAutoPausedRule(null);
   }, []);
 
+  const appendKeyframeCapped = useCallback((frame: CapturedKeyframe) => {
+    setCapturedKeyframes((prev) => {
+      const next = [...prev, frame];
+      if (next.length <= MAX_BUFFERED_KEYFRAMES) {
+        return next;
+      }
+      // Evict the oldest non-opening frame so opening context and recent frames stay intact.
+      const evicted = next.splice(1, 1)[0];
+      if (evicted?.previewUrl && keyframeObjectUrlsRef.current.has(evicted.previewUrl)) {
+        try {
+          URL.revokeObjectURL(evicted.previewUrl);
+        } catch {
+          // Ignore
+        }
+        keyframeObjectUrlsRef.current.delete(evicted.previewUrl);
+      }
+      return next;
+    });
+  }, []);
+
   const captureKeyframeNow = useCallback(
     async (
       label?: string,
       appContext?: string,
       meta?: CapturedKeyframeMetadata
     ): Promise<CapturedKeyframe | null> => {
+      // Never capture pixels while paused or focused on a privacy-blocked window.
+      if (
+        stateRef.current !== 'recording' ||
+        privacyAutoPausedRef.current ||
+        activeOsWindowRef.current?.isSensitiveWindow
+      ) {
+        return null;
+      }
+
       if (appContext) {
         activeAppContextRef.current = appContext;
       }
@@ -541,12 +642,24 @@ export function useScreenVoiceRecorder(): UseScreenVoiceRecorderResult {
       if (!ctx) return null;
 
       ctx.drawImage(video, 0, 0, targetWidth, targetHeight);
-      const dataUrl = canvas.toDataURL('image/jpeg', 0.78);
 
       const blob = await new Promise<Blob | null>((resolve) => {
         canvas?.toBlob((result) => resolve(result), 'image/jpeg', 0.82);
       });
       if (!blob) return null;
+
+      // Re-check after async encode in case pause/privacy/stop happened mid-frame.
+      if (
+        !mountedRef.current ||
+        stateRef.current !== 'recording' ||
+        privacyAutoPausedRef.current ||
+        activeOsWindowRef.current?.isSensitiveWindow
+      ) {
+        return null;
+      }
+
+      const previewUrl = URL.createObjectURL(blob);
+      keyframeObjectUrlsRef.current.add(previewUrl);
 
       lastKeyframeAtRef.current = Date.now();
       const timestampMs = getCurrentElapsedMs();
@@ -565,13 +678,13 @@ export function useScreenVoiceRecorder(): UseScreenVoiceRecorderResult {
         uiControl: meta?.uiControl ?? safeOsWin?.uiControl,
         hotkey: meta?.hotkey,
         blob,
-        dataUrl,
+        previewUrl,
       };
 
-      setCapturedKeyframes((prev) => [...prev, frame]);
+      appendKeyframeCapped(frame);
       return frame;
     },
-    [getCurrentElapsedMs]
+    [appendKeyframeCapped, getCurrentElapsedMs]
   );
 
   const addExternalKeyframe = useCallback(
@@ -584,8 +697,9 @@ export function useScreenVoiceRecorder(): UseScreenVoiceRecorderResult {
       uiControl?: string;
       hotkey?: string;
       blob: Blob;
-      dataUrl: string;
     }): CapturedKeyframe => {
+      const previewUrl = URL.createObjectURL(frame.blob);
+      keyframeObjectUrlsRef.current.add(previewUrl);
       lastKeyframeAtRef.current = Date.now();
       const created: CapturedKeyframe = {
         id: makeLocalId('kf'),
@@ -597,12 +711,12 @@ export function useScreenVoiceRecorder(): UseScreenVoiceRecorderResult {
         uiControl: frame.uiControl,
         hotkey: frame.hotkey,
         blob: frame.blob,
-        dataUrl: frame.dataUrl,
+        previewUrl,
       };
-      setCapturedKeyframes((prev) => [...prev, created]);
+      appendKeyframeCapped(created);
       return created;
     },
-    [getCurrentElapsedMs]
+    [appendKeyframeCapped, getCurrentElapsedMs]
   );
 
   const startKeyframeExtractionLoop = useCallback(
@@ -771,7 +885,7 @@ export function useScreenVoiceRecorder(): UseScreenVoiceRecorderResult {
         // Ignore
       }
     }
-    if (micStreamRef.current) {
+    if (micStreamRef.current && browserSttEnabledRef.current) {
       startSpeechRecognition(activeLanguageRef.current);
     }
   }, [startClock, startSpeechRecognition]);
@@ -880,7 +994,10 @@ export function useScreenVoiceRecorder(): UseScreenVoiceRecorderResult {
   }, []);
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
+      startAttemptRef.current += 1;
       stateRef.current = 'idle';
       clearKeyframeTimers();
       clearOsWindowWatcher();
@@ -908,11 +1025,13 @@ export function useScreenVoiceRecorder(): UseScreenVoiceRecorderResult {
         }
       }
       releaseAllStreams();
+      revokeAllKeyframeUrls();
     };
   }, [
     clearKeyframeTimers,
     clearOsWindowWatcher,
     releaseAllStreams,
+    revokeAllKeyframeUrls,
     stopClock,
     stopSpeechRecognition,
     stopWaveformLoop,
@@ -922,20 +1041,43 @@ export function useScreenVoiceRecorder(): UseScreenVoiceRecorderResult {
     async (options?: StartDesktopCaptureOptions): Promise<boolean> => {
       if (stateRef.current !== 'idle') return false;
 
+      // Transition synchronously to 'starting' so concurrent clicks or hotkeys
+      // cannot open a second getDisplayMedia / getUserMedia stream.
+      const attempt = ++startAttemptRef.current;
+      stateRef.current = 'starting';
+      setState('starting');
+
       setError(null);
       screenChunksRef.current = [];
       voiceChunksRef.current = [];
+      mediaBufferedBytesRef.current = 0;
+      mediaCapWarnedRef.current = false;
       accumulatedMsRef.current = 0;
       setElapsedMs(0);
 
       const includeMic = options?.includeMic ?? true;
       const keyframeIntervalSec = options?.keyframeIntervalSec ?? 5;
       const language = options?.language ?? 'en-US';
+      const enableBrowserStt = Boolean(options?.enableBrowserStt);
       activeLanguageRef.current = language;
+      browserSttEnabledRef.current = enableBrowserStt;
       activeAppContextRef.current =
         options?.initialAppContext || 'Full Desktop (All Apps)';
 
+      const abortStart = (
+        dStream: MediaStream | null,
+        mStream: MediaStream | null
+      ) => {
+        stopStreamTracks(dStream);
+        stopStreamTracks(mStream);
+        if (mountedRef.current && startAttemptRef.current === attempt) {
+          stateRef.current = 'idle';
+          setState('idle');
+        }
+      };
+
       if (typeof navigator === 'undefined' || !navigator.mediaDevices) {
+        abortStart(null, null);
         setError(
           'Screen recording APIs are unavailable in this environment. Try Upload + Voiceover or the Multi-App Ops Sandbox.'
         );
@@ -967,20 +1109,33 @@ export function useScreenVoiceRecorder(): UseScreenVoiceRecorderResult {
             audio: true,
           });
         } else {
+          abortStart(null, null);
           setError(
             'Screen sharing is not supported in this browser. Switch to Mobile / File Upload or Multi-App Ops Sandbox.'
           );
           return false;
         }
       } catch (err) {
+        abortStart(null, null);
         const cancelled =
           err instanceof DOMException &&
           (err.name === 'NotAllowedError' || err.name === 'AbortError');
-        setError(
-          cancelled
-            ? 'Screen capture permission was cancelled. Pick a window/screen to record, or use the Multi-App Ops Sandbox.'
-            : 'Unable to start screen capture. Try the Multi-App Ops Sandbox or upload a recording.'
-        );
+        if (mountedRef.current) {
+          setError(
+            cancelled
+              ? 'Screen capture permission was cancelled. Pick a window/screen to record, or use the Multi-App Ops Sandbox.'
+              : 'Unable to start screen capture. Try the Multi-App Ops Sandbox or upload a recording.'
+          );
+        }
+        return false;
+      }
+
+      if (
+        !mountedRef.current ||
+        stateRef.current !== 'starting' ||
+        startAttemptRef.current !== attempt
+      ) {
+        abortStart(displayStream, null);
         return false;
       }
 
@@ -995,10 +1150,21 @@ export function useScreenVoiceRecorder(): UseScreenVoiceRecorderResult {
             },
           });
         } catch {
-          setError(
-            'Screen recording started without microphone access. You can type narration notes live below.'
-          );
+          if (mountedRef.current) {
+            setError(
+              'Screen recording started without microphone access. You can type narration notes live below.'
+            );
+          }
         }
+      }
+
+      if (
+        !mountedRef.current ||
+        stateRef.current !== 'starting' ||
+        startAttemptRef.current !== attempt
+      ) {
+        abortStart(displayStream, micStream);
+        return false;
       }
 
       screenStreamRef.current = displayStream;
@@ -1015,12 +1181,29 @@ export function useScreenVoiceRecorder(): UseScreenVoiceRecorderResult {
       hiddenVideoRef.current = videoEl;
       void videoEl.play().catch(() => {});
 
-      // Monitor OS/browser "Stop sharing" action
+      // Monitor OS/browser "Stop sharing" action: stop gracefully & preserve captured blobs
       const primaryVideoTrack = displayStream.getVideoTracks()[0];
       if (primaryVideoTrack) {
         primaryVideoTrack.onended = () => {
-          setScreenEnabled(false);
-          clearKeyframeTimers();
+          if (
+            stateRef.current !== 'recording' &&
+            stateRef.current !== 'paused'
+          ) {
+            return;
+          }
+          const stopFn = stopFnRef.current;
+          if (!stopFn) {
+            setScreenEnabled(false);
+            clearKeyframeTimers();
+            return;
+          }
+          void stopFn().then((result) => {
+            if (!mountedRef.current) return;
+            setError(
+              'Screen sharing ended from the browser or OS — recording stopped automatically and your captured video and frames were preserved.'
+            );
+            onScreenShareEndedRef.current?.(result);
+          });
         };
       }
 
@@ -1038,9 +1221,18 @@ export function useScreenVoiceRecorder(): UseScreenVoiceRecorderResult {
           : new MediaRecorder(displayStream);
 
         sRecorder.ondataavailable = (ev: BlobEvent) => {
-          if (ev.data && ev.data.size > 0) {
-            screenChunksRef.current.push(ev.data);
+          if (!ev.data || ev.data.size === 0) return;
+          if (mediaBufferedBytesRef.current + ev.data.size > MAX_MEDIA_BUFFER_BYTES) {
+            if (!mediaCapWarnedRef.current && mountedRef.current) {
+              mediaCapWarnedRef.current = true;
+              setError(
+                'Recording reached the 250 MB in-memory buffer limit. Stop recording now to upload your capture safely.'
+              );
+            }
+            return;
           }
+          mediaBufferedBytesRef.current += ev.data.size;
+          screenChunksRef.current.push(ev.data);
         };
         screenRecorderRef.current = sRecorder;
         sRecorder.start(500);
@@ -1064,14 +1256,17 @@ export function useScreenVoiceRecorder(): UseScreenVoiceRecorderResult {
             : new MediaRecorder(micStream);
 
           vRecorder.ondataavailable = (ev: BlobEvent) => {
-            if (ev.data && ev.data.size > 0) {
-              voiceChunksRef.current.push(ev.data);
+            if (!ev.data || ev.data.size === 0) return;
+            if (mediaBufferedBytesRef.current + ev.data.size > MAX_MEDIA_BUFFER_BYTES) {
+              return;
             }
+            mediaBufferedBytesRef.current += ev.data.size;
+            voiceChunksRef.current.push(ev.data);
           };
           voiceRecorderRef.current = vRecorder;
           vRecorder.start(400);
         } catch {
-          // Keep going with screen + STT
+          // Keep going with screen + narration
         }
       }
 
@@ -1081,7 +1276,7 @@ export function useScreenVoiceRecorder(): UseScreenVoiceRecorderResult {
       startKeyframeExtractionLoop(keyframeIntervalSec);
       startOsWindowWatcher();
       startWaveformLoop(micStream ?? displayStream);
-      if (micStream) {
+      if (micStream && enableBrowserStt) {
         startSpeechRecognition(language);
       }
 
@@ -1101,14 +1296,30 @@ export function useScreenVoiceRecorder(): UseScreenVoiceRecorderResult {
     async (options?: StartVoiceOnlyOptions): Promise<boolean> => {
       if (stateRef.current !== 'idle') return false;
 
+      const attempt = ++startAttemptRef.current;
+      stateRef.current = 'starting';
+      setState('starting');
+
       setError(null);
       voiceChunksRef.current = [];
+      mediaBufferedBytesRef.current = 0;
+      mediaCapWarnedRef.current = false;
       accumulatedMsRef.current = 0;
       setElapsedMs(0);
 
       const language = options?.language ?? 'en-US';
+      const enableBrowserStt = Boolean(options?.enableBrowserStt);
       activeLanguageRef.current = language;
+      browserSttEnabledRef.current = enableBrowserStt;
       const allowSilentFallback = options?.allowSilentFallback ?? false;
+
+      const abortStart = (mStream: MediaStream | null) => {
+        stopStreamTracks(mStream);
+        if (mountedRef.current && startAttemptRef.current === attempt) {
+          stateRef.current = 'idle';
+          setState('idle');
+        }
+      };
 
       let micStream: MediaStream | null = null;
       if (navigator.mediaDevices?.getUserMedia) {
@@ -1122,19 +1333,34 @@ export function useScreenVoiceRecorder(): UseScreenVoiceRecorderResult {
           });
         } catch {
           if (!allowSilentFallback) {
-            setError(
-              'Microphone permission was denied or unavailable. Enable microphone access or type your narration notes below.'
-            );
+            abortStart(null);
+            if (mountedRef.current) {
+              setError(
+                'Microphone permission was denied or unavailable. Enable microphone access or type your narration notes below.'
+              );
+            }
             return false;
           }
-          setError(
-            'Microphone unavailable — recording in interactive sandbox timeline mode. Click app actions or type narration notes below.'
-          );
+          if (mountedRef.current) {
+            setError(
+              'Microphone unavailable — recording in interactive sandbox timeline mode. Click app actions or type narration notes below.'
+            );
+          }
         }
       } else if (!allowSilentFallback) {
+        abortStart(null);
         setError(
           'Microphone recording is not supported here. Type your narration notes directly below.'
         );
+        return false;
+      }
+
+      if (
+        !mountedRef.current ||
+        stateRef.current !== 'starting' ||
+        startAttemptRef.current !== attempt
+      ) {
+        abortStart(micStream);
         return false;
       }
 
@@ -1155,14 +1381,17 @@ export function useScreenVoiceRecorder(): UseScreenVoiceRecorderResult {
             : new MediaRecorder(micStream);
 
           vRecorder.ondataavailable = (ev: BlobEvent) => {
-            if (ev.data && ev.data.size > 0) {
-              voiceChunksRef.current.push(ev.data);
+            if (!ev.data || ev.data.size === 0) return;
+            if (mediaBufferedBytesRef.current + ev.data.size > MAX_MEDIA_BUFFER_BYTES) {
+              return;
             }
+            mediaBufferedBytesRef.current += ev.data.size;
+            voiceChunksRef.current.push(ev.data);
           };
           voiceRecorderRef.current = vRecorder;
           vRecorder.start(400);
         } catch {
-          // Continue with timeline & STT
+          // Continue with timeline & narration
         }
       }
 
@@ -1171,7 +1400,9 @@ export function useScreenVoiceRecorder(): UseScreenVoiceRecorderResult {
       startClock();
       if (micStream) {
         startWaveformLoop(micStream);
-        startSpeechRecognition(language);
+        if (enableBrowserStt) {
+          startSpeechRecognition(language);
+        }
       }
 
       return true;
@@ -1192,7 +1423,11 @@ export function useScreenVoiceRecorder(): UseScreenVoiceRecorderResult {
   }, [resumeInternal]);
 
   const stop = useCallback(async (): Promise<StopCaptureResult> => {
-    if (stateRef.current === 'idle' || stateRef.current === 'stopping') {
+    if (
+      stateRef.current === 'idle' ||
+      stateRef.current === 'stopping' ||
+      stateRef.current === 'starting'
+    ) {
       return {
         screenVideoBlob: null,
         screenMimeType: screenMimeRef.current,
@@ -1232,8 +1467,10 @@ export function useScreenVoiceRecorder(): UseScreenVoiceRecorderResult {
     releaseAllStreams();
 
     stateRef.current = 'idle';
-    setState('idle');
-    setElapsedMs(finalDurationMs);
+    if (mountedRef.current) {
+      setState('idle');
+      setElapsedMs(finalDurationMs);
+    }
 
     return {
       screenVideoBlob: screenResult.blob,
@@ -1254,19 +1491,26 @@ export function useScreenVoiceRecorder(): UseScreenVoiceRecorderResult {
     stopWaveformLoop,
   ]);
 
+  useEffect(() => {
+    stopFnRef.current = stop;
+  }, [stop]);
+
   const clearCapturedBuffers = useCallback(() => {
     screenChunksRef.current = [];
     voiceChunksRef.current = [];
+    mediaBufferedBytesRef.current = 0;
+    mediaCapWarnedRef.current = false;
     accumulatedMsRef.current = 0;
     lastKeyframeAtRef.current = 0;
     prevLumaGridRef.current = null;
+    revokeAllKeyframeUrls();
     setElapsedMs(0);
     setLiveTranscript([]);
     setInterimTranscript('');
     setCapturedKeyframes([]);
     setPrivacyAutoPausedRule(null);
     setError(null);
-  }, []);
+  }, [revokeAllKeyframeUrls]);
 
   const clearError = useCallback(() => {
     setError(null);
@@ -1275,7 +1519,7 @@ export function useScreenVoiceRecorder(): UseScreenVoiceRecorderResult {
   return {
     state,
     elapsedMs,
-    audioLevels,
+    subscribeWaveform,
     liveTranscript,
     interimTranscript,
     capturedKeyframes,

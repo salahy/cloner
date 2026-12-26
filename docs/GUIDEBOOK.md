@@ -56,31 +56,32 @@ git clone https://github.com/salahy/cloner.git
 cd cloner
 npm install
 npm run build
-npm start
+npm start            # local loopback (127.0.0.1) demo_hybrid mode for workstation evaluation
 ```
-- **Echoform Capture:** `http://localhost:4100/capture`
-- **Echoform Workforce & Admin Portal:** `http://localhost:4100/workforce`
-- **Health & Kubernetes Probes:** `/api/live`, `/api/ready`, `/api/health`
+- **Echoform Capture:** `http://127.0.0.1:4100/capture`
+- **Echoform Workforce & Admin Portal:** `http://127.0.0.1:4100/workforce`
+- **Health & Kubernetes Probes:** `/api/live`, `/api/ready`, `/api/health` (minimal unauthenticated response in `enforced` mode)
+- **Fail-Closed Auth Default:** Echoform defaults to `enforced` cookie authentication. `demo_hybrid` is honored **only** when `ECHOFORM_AUTH_MODE=demo_hybrid` is explicitly set **and** `HOST` is bound to loopback (`127.0.0.1` or `::1`) outside `NODE_ENV=production` (handled automatically by `npm run dev`, `npm start`, and `npm run desktop:*`).
 
 ### B. Native Electron Desktop Apps (Workstation Tracking + Twin-Cursor Overlay)
 ```powershell
-cd desktop
-npm install
-cd ..
-
+# First run auto-installs root deps if needed, rebuilds stale dist/, and bootstraps Electron via desktop/ensure-electron.js
 npm run desktop:capture        # App 1: Capture + Win32/UIA tracking + global hotkeys + Mini-HUD
 npm run desktop:twin-demo      # Full-screen transparent 3-agent second-cursor demo (mouse untouched)
-npm run desktop:workforce      # App 2: Workforce desktop console (safe acknowledgement mode)
+npm run desktop:workforce      # App 2: Workforce desktop console (safe dry-run mode)
 npm run desktop:workforce:live # App 2: Workforce + OPT-IN zero-hijack Windows Twin-Cursor UIA worker
 ```
 
 ### C. Production Docker Deployment
 ```bash
 cp .env.example .env
-# Set ECHOFORM_MASTER_KEY, ECHOFORM_AUTH_MODE=enforced, and optional OIDC / Vault / SMTP keys
+# Required in production: ECHOFORM_MASTER_KEY (or ECHOFORM_MASTER_KEY_FILE),
+# plus ECHOFORM_BOOTSTRAP_ADMIN_EMAIL and ECHOFORM_BOOTSTRAP_ADMIN_PASSWORD (min 12 chars) on first boot.
+# Demo accounts (EchoformDemo2026!) are never seeded in enforced mode; first login requires password rotation.
+# Optional: ECHOFORM_TRUST_PROXY, ECHOFORM_CORS_ORIGINS, OIDC, Vault, SMTP, and LLM keys.
 docker compose up -d --build
 ```
-- Multi-stage non-root `Dockerfile`, `docker-compose.yml`, `/api/live` & `/api/ready` probes, and multi-node **PostgreSQL 17 + Row-Level Security schema** (`../server/db/postgres-schema.sql`).
+- Hardened multi-stage non-root `Dockerfile` (~264 MB runtime image with server/shared prod deps only), `docker-compose.yml` (`env_file` + full 40-var passthrough), `/api/live` & `/api/ready` probes, and a validated **PostgreSQL 17 + RESTRICTIVE Row-Level Security design-reference schema** (`../server/db/postgres-schema.sql`; the running server uses single-node SQLite WAL today).
 
 ---
 
@@ -197,20 +198,22 @@ Every capture handoff, agent build, policy edit, approval decision, failed login
 
 ## Chapter 8 · Operator Reference & Real-Life Windows Test Checklist
 
-### Demo RBAC Accounts (`demo_hybrid` password: `EchoformDemo2026!`)
+### Demo RBAC Accounts (Local Loopback `demo_hybrid` Mode Only — Password: `EchoformDemo2026!`)
+> **Enforced Mode Notice:** Demo accounts are **not** seeded when `ECHOFORM_AUTH_MODE=enforced` (the default). On a fresh database in enforced mode, set `ECHOFORM_BOOTSTRAP_ADMIN_EMAIL` and `ECHOFORM_BOOTSTRAP_ADMIN_PASSWORD` (min 12 chars); the web UI prompts for mandatory password rotation (`POST /api/auth/change-password`) immediately after first sign-in.
+
 | Email | Name | Role | Permissions |
 | --- | --- | --- | --- |
 | `maya.chen@meridianbank.internal` | Maya Chen | `maker` | Record, interview, handoff, forge, launch runs (cannot self-approve) |
 | `david.alvarez@meridianbank.internal` | David Alvarez | `checker` | Approve/reject dual-control checkpoints & promote agents |
-| `nadia.khoury@meridianbank.internal` | Nadia Khoury | `admin` | Full control of Connectors, Policies, Security, SSO, Vault & Users |
-| `robert.patel@meridianbank.internal` | Robert Patel | `auditor` | Read-only access to all logs, runs & SHA-256 verification (all writes blocked) |
+| `nadia.khoury@meridianbank.internal` | Nadia Khoury | `admin` | Full control of Connectors, Policies, Security, SSO, Vault & Users (still subject to Four-Eyes ID separation — no self-approval exemption) |
+| `robert.patel@meridianbank.internal` | Robert Patel | `auditor` | Read-only access to all logs, runs & HMAC-SHA256 verification (all writes blocked) |
 
 ### Global OS Hotkeys (Electron Desktop)
-| Hotkey | Action |
-| --- | --- |
-| `Ctrl+Shift+R` (`Cmd+Shift+R`) | Start / stop recording in Echoform Capture |
-| `Ctrl+Shift+M` (`Cmd+Shift+M`) | Mark step with active OS window, `.exe` process & UIA control label |
-| `Ctrl+Shift+X` (`Cmd+Shift+X`) | **Emergency kill-switch** — immediately disarms live Windows UIA execution & hides all AI cursors |
+| Hotkey | Scope | Action |
+| --- | --- | --- |
+| `Ctrl+Shift+R` (`Cmd+Shift+R`) | Capture mode | Start / stop recording in Echoform Capture |
+| `Ctrl+Shift+M` (`Cmd+Shift+M`) | Capture mode | Mark step with active OS window, `.exe` process & UIA control label |
+| `Ctrl+Shift+X` (`Cmd+Shift+X`) | Worker mode | **Emergency kill-switch** — immediately disarms live Windows UIA execution, kills in-flight PowerShell children, pauses polling, hides all AI cursors, and reports `failed: emergency_stop` |
 
 ### Verification & Real-Life Windows Test Playbook (`C:\Users\salah\cloner`)
 ```powershell
@@ -218,26 +221,34 @@ cd C:\Users\salah\cloner
 git pull origin main
 npm install
 
-# Auto-builds workspaces and installs/bootstraps Electron via desktop/ensure-electron.js on first run!
+# Stop any older Node backend already listening on :4100 before launching so Electron spawns the fresh build!
+# First run auto-rebuilds stale workspaces and bootstraps Electron via desktop/ensure-electron.js:
 # 1. Verify full-screen transparent second AI cursor overlay (mouse stays free!)
 npm run desktop:twin-demo
 
-# 2. Record your real desktop app + voice (or use Chrome/Edge at http://localhost:4100/capture for built-in STT)
+# 2. Record your real desktop app + voice (or opt into browser STT in Chrome/Edge at http://127.0.0.1:4100/capture)
 npm run desktop:capture
 
 # 3. Forge agent in Workforce, preview in Run & Test Console (Act vs Guide/Point), then run live UIA worker:
 npm run desktop:workforce:live
 
-# 4. Optional: start control plane in strict 100% (9/9 PASS) enforced cookie-auth mode:
+# 4. Run control plane in strict enforced cookie-auth mode (requires master key in prod + bootstrap admin on empty DB):
+$env:ECHOFORM_MASTER_KEY = (node -e "console.log(require('crypto').randomBytes(32).toString('hex'))")
+$env:ECHOFORM_BOOTSTRAP_ADMIN_EMAIL = "admin@example.com"
+$env:ECHOFORM_BOOTSTRAP_ADMIN_PASSWORD = "ChangeMeImmediately!2026"
 npm run start:enforced
 ```
+- **Windows Test-Day Notes:**
+  - **Side-by-side Capture + Workforce Live:** Both apps use separate `userData` directories (`Echoform Capture` vs `Echoform Workforce`) and mode-scoped hotkeys, so they can run concurrently without profile lock errors or hotkey collisions.
+  - **Target Apps & UIPI:** Keep target apps (Excel, Notepad, browsers, `.exe` apps) running at normal (non-Administrator) integrity so Windows UIPI permits UIA/input, and confirm PowerShell runs in `FullLanguage` mode (`$ExecutionContext.SessionState.LanguageMode`).
+  - **DPI & Safety Checks:** Per-Monitor V2 DPI scaling aligns overlays at 125%/150%; full app-name matching, matched-window blocklist re-checks, foreground verification, and no blind center-clicks prevent stray input.
 
 ### Final Verification Baseline
+- `node --check desktop/{main,preload,overlayPreload,ensure-electron}.js`: **PASS (4/4)**
 - `npm run typecheck` (`shared`, `server`, `web`): **0 errors**
-- `oxlint` (`web/src`, `server/src`, `shared/src` — 61 files): **0 warnings, 0 errors**
-- `node --check desktop/{main,preload,overlayPreload,ensure-electron}.js`: **exit 0**
-- `npm run build` (Vite v8.4.6): **0 >500 kB chunk warnings** (6 lazy-loaded Workforce chunks)
-- `npm test` (Vitest v5.1.2): **2/2 files, 26/26 integration tests passed** (includes custom Windows `.exe` live UIA spec & `100%` `9/9 PASS` enforced readiness verification)
+- `npm run lint` (`oxlint web/src server/src shared/src` — 64 files): **0 warnings, 0 errors**
+- `npm run build` (Vite v8.4.6): **0 `>500 kB` chunk warnings** (main chunk `289.10 kB` / `88.49 kB` gzip; Capture & Workforce surfaces lazy-split; zero `server/dist/__tests__` emitted)
+- `npm test` (Vitest v5.1.2): **3/3 files, 30/30 unique tests passed** (`pipeline.test.ts` 13, `securityHardening.test.ts` 9, `backendHardening.test.ts` 8; zero `dist/` duplicates)
 - `npm audit && npm audit --omit=dev`: **0 vulnerabilities**
-- Readiness Scorecard: **`97%` (`8/9 PASS, 1 WARN`)** in local `demo_hybrid` convenience mode → **`100%` (`9/9 PASS`)** when `ECHOFORM_AUTH_MODE=enforced` (`npm run start:enforced`) and `ECHOFORM_MASTER_KEY` are set.
-- External items only for bank cluster go-live: populate real `.env` secrets (OIDC IdP, Vault, SMTP, VPC LLM keys), sign Electron installers, and swap SQLite for `server/db/postgres-schema.sql` (+ Temporal.io for multi-node HA).
+- **Production Readiness Scorecard (11 checks):** Checks AES-256-GCM env key, enforced auth mode, live SSRF self-probe, HMAC-SHA256 audit chain integrity, Four-Eyes policy, connectors health, MCP engine, cron scheduler, AI/email runtime, worker/run health, and Docker deployment kit.
+- **External items remaining for multi-node bank cluster go-live:** populate production secrets (OIDC IdP, KMS/Vault, SMTP, VPC LLM keys), sign Electron installers, add Redis for distributed rate limiting, and wire a PostgreSQL driver against the validated design-reference schema (`../server/db/postgres-schema.sql`).

@@ -708,6 +708,7 @@ export interface AuthUser {
   title: string;
   department: string;
   active: boolean;
+  mustChangePassword?: boolean;
   createdAt: string;
   lastLoginAt?: string;
 }

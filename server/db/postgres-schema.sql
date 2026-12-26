@@ -1,9 +1,29 @@
 -- =============================================================================
 -- Echoform Control Plane — Multi-Node PostgreSQL 17 Schema with Row-Level Security
--- Use when migrating beyond single-node SQLite to high-availability bank clusters.
+--
+-- STATUS: DESIGN REFERENCE ONLY — NOT WIRED INTO THE SERVER.
+--   The running server persists exclusively to SQLite (server/src/db/database.ts,
+--   node:sqlite). There is no PostgreSQL driver or migration runner in the codebase.
+--   This file documents the target multi-tenant layout for a future HA migration.
+--   Known divergences to resolve before adoption:
+--     * Application IDs are prefixed TEXT (e.g. `ses_<hex>`, `agt_<hex>`), not UUID.
+--       Either switch the PK/FK columns below to TEXT or add an ID mapping layer.
+--     * SQLite stores timestamps as ISO-8601 TEXT and JSON as TEXT; here they are
+--       TIMESTAMPTZ / JSONB.
+--     * Demo-only mock bank tables (sandbox_mails, sandbox_wires, sandbox_recon,
+--       sandbox_compliance) are intentionally NOT part of the production schema.
+--     * Columns added to SQLite after this file was written (e.g. worker job lease
+--       columns, webhook replay nonces) must be ported when the migration happens.
+--
+-- Idempotent: safe to re-run (IF NOT EXISTS / DROP POLICY IF EXISTS / OR REPLACE).
+--
 -- Expected session variables per transaction:
 --   SET LOCAL app.tenant_id = '<tenant-uuid>';
 --   SET LOCAL app.actor_role = 'maker' | 'checker' | 'admin' | 'auditor';
+--
+-- Connect the application as a NON-OWNER role (see "Application role" at the end).
+-- FORCE ROW LEVEL SECURITY makes policies bind the table owner too, but superusers
+-- and roles with BYPASSRLS always bypass RLS.
 -- =============================================================================
 
 CREATE EXTENSION IF NOT EXISTS pgcrypto;
@@ -209,8 +229,115 @@ CREATE TABLE IF NOT EXISTS desktop_worker_jobs (
   completed_at TIMESTAMPTZ
 );
 
+-- -----------------------------------------------------------------------------
+-- Tables mirrored from the SQLite runtime schema (server/src/db/database.ts)
+-- -----------------------------------------------------------------------------
+
+CREATE TABLE IF NOT EXISTS transcript_segments (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  session_id UUID NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  start_ms BIGINT NOT NULL,
+  end_ms BIGINT NOT NULL,
+  text TEXT NOT NULL,
+  speaker TEXT NOT NULL DEFAULT 'user',
+  source TEXT NOT NULL DEFAULT 'manual'
+);
+
+CREATE TABLE IF NOT EXISTS workflow_analyses (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  session_id UUID NOT NULL UNIQUE REFERENCES sessions(id) ON DELETE CASCADE,
+  summary TEXT NOT NULL,
+  goal_statement TEXT NOT NULL,
+  detected_platform TEXT NOT NULL,
+  provider_used TEXT NOT NULL,
+  steps_json JSONB NOT NULL,
+  detected_apps_json JSONB NOT NULL,
+  detected_variables_json JSONB NOT NULL,
+  ambiguities_json JSONB NOT NULL,
+  estimated_time_saved_minutes INTEGER NOT NULL DEFAULT 15,
+  automation_feasibility TEXT NOT NULL DEFAULT 'high',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS clarification_questions (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  session_id UUID NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  round INTEGER NOT NULL DEFAULT 1,
+  order_index INTEGER NOT NULL DEFAULT 0,
+  category TEXT NOT NULL,
+  question TEXT NOT NULL,
+  why_asking TEXT NOT NULL,
+  suggested_options_json JSONB NOT NULL,
+  required BOOLEAN NOT NULL DEFAULT TRUE,
+  answer TEXT,
+  answer_audio_url TEXT,
+  answered_at TIMESTAMPTZ
+);
+
+-- Per-tenant singleton (SQLite uses a single row with id = 1).
+-- Provider/SMTP secrets must be stored AES-256-GCM encrypted (enc:v1:...).
+CREATE TABLE IF NOT EXISTS settings (
+  tenant_id UUID PRIMARY KEY REFERENCES tenants(id) ON DELETE CASCADE,
+  active_provider TEXT NOT NULL DEFAULT 'local',
+  privacy_mode TEXT NOT NULL DEFAULT 'local_only'
+    CHECK (privacy_mode IN ('local_only', 'redacted_cloud', 'standard_cloud')),
+  gemini_api_key_encrypted TEXT,
+  openai_api_key_encrypted TEXT,
+  anthropic_api_key_encrypted TEXT,
+  gemini_model TEXT NOT NULL DEFAULT 'gemini-2.5-flash',
+  openai_model TEXT NOT NULL DEFAULT 'gpt-4o',
+  anthropic_model TEXT NOT NULL DEFAULT 'claude-sonnet-4-5',
+  capture_keyframe_interval_sec INTEGER NOT NULL DEFAULT 4,
+  speech_language TEXT NOT NULL DEFAULT 'en-US',
+  smtp_host TEXT,
+  smtp_port INTEGER,
+  smtp_user TEXT,
+  smtp_pass_encrypted TEXT,
+  smtp_from TEXT,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- Per-tenant singleton security/governance configuration.
+CREATE TABLE IF NOT EXISTS security_governance (
+  tenant_id UUID PRIMARY KEY REFERENCES tenants(id) ON DELETE CASCADE,
+  config_json JSONB NOT NULL,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS agent_chat_messages (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  agent_id UUID NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+  role TEXT NOT NULL,
+  content TEXT NOT NULL,
+  citations_json JSONB,
+  triggered_run_id UUID REFERENCES agent_runs(id) ON DELETE SET NULL,
+  memory_updates_json JSONB,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS agent_webhooks (
+  agent_id UUID PRIMARY KEY REFERENCES agents(id) ON DELETE CASCADE,
+  tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  enabled BOOLEAN NOT NULL DEFAULT FALSE,
+  secret_encrypted TEXT,
+  secret_preview TEXT,
+  last_triggered_at TIMESTAMPTZ,
+  trigger_count INTEGER NOT NULL DEFAULT 0,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
 -- =============================================================================
 -- Row-Level Security (strict multi-tenant isolation + append-only audit logs)
+--
+-- PostgreSQL ORs together all PERMISSIVE policies for a command, and ANDs in
+-- every RESTRICTIVE policy. Tenant isolation is the single permissive policy per
+-- table. Role-based write limits MUST be RESTRICTIVE: as permissive policies they
+-- would be OR'd with tenant isolation and have no effect.
 -- =============================================================================
 
 DO $$
@@ -220,32 +347,101 @@ BEGIN
   FOREACH tbl IN ARRAY ARRAY[
     'users', 'sessions', 'media_assets', 'step_markers', 'agents', 'agent_runs',
     'connectors', 'agent_knowledge_docs', 'agent_memories', 'governance_policies',
-    'audit_logs', 'desktop_worker_jobs'
+    'audit_logs', 'desktop_worker_jobs', 'transcript_segments', 'workflow_analyses',
+    'clarification_questions', 'settings', 'security_governance',
+    'agent_chat_messages', 'agent_webhooks'
   ]
   LOOP
     EXECUTE format('ALTER TABLE %I ENABLE ROW LEVEL SECURITY', tbl);
     EXECUTE format('ALTER TABLE %I FORCE ROW LEVEL SECURITY', tbl);
+    EXECUTE format('DROP POLICY IF EXISTS %I ON %I', tbl || '_tenant_isolation', tbl);
     EXECUTE format(
-      'CREATE POLICY %I_tenant_isolation ON %I USING (tenant_id = current_setting(''app.tenant_id'', true)::uuid)',
-      tbl, tbl
+      'CREATE POLICY %I ON %I AS PERMISSIVE FOR ALL '
+      'USING (tenant_id = current_setting(''app.tenant_id'', true)::uuid) '
+      'WITH CHECK (tenant_id = current_setting(''app.tenant_id'', true)::uuid)',
+      tbl || '_tenant_isolation', tbl
     );
   END LOOP;
 END $$;
 
--- Enforce admin-only mutations on connectors and governance policies
-CREATE POLICY connectors_admin_write ON connectors
-  FOR ALL
-  USING (tenant_id = current_setting('app.tenant_id', true)::uuid)
-  WITH CHECK (current_setting('app.actor_role', true) = 'admin');
+-- Remove the legacy (ineffective) permissive admin-write policies from older versions.
+DROP POLICY IF EXISTS connectors_admin_write ON connectors;
+DROP POLICY IF EXISTS policies_admin_write ON governance_policies;
 
-CREATE POLICY policies_admin_write ON governance_policies
-  FOR ALL
-  USING (tenant_id = current_setting('app.tenant_id', true)::uuid)
-  WITH CHECK (current_setting('app.actor_role', true) = 'admin');
+-- Admin-only mutations on tenant configuration tables (reads stay tenant-scoped).
+-- Separate INSERT/UPDATE/DELETE policies so SELECT is not restricted.
+DO $$
+DECLARE
+  tbl TEXT;
+  admin_expr CONSTANT TEXT := 'current_setting(''app.actor_role'', true) = ''admin''';
+BEGIN
+  FOREACH tbl IN ARRAY ARRAY[
+    'connectors', 'governance_policies', 'settings', 'security_governance'
+  ]
+  LOOP
+    EXECUTE format('DROP POLICY IF EXISTS %I ON %I', tbl || '_admin_insert', tbl);
+    EXECUTE format(
+      'CREATE POLICY %I ON %I AS RESTRICTIVE FOR INSERT WITH CHECK (%s)',
+      tbl || '_admin_insert', tbl, admin_expr
+    );
+    EXECUTE format('DROP POLICY IF EXISTS %I ON %I', tbl || '_admin_update', tbl);
+    EXECUTE format(
+      'CREATE POLICY %I ON %I AS RESTRICTIVE FOR UPDATE USING (%s) WITH CHECK (%s)',
+      tbl || '_admin_update', tbl, admin_expr, admin_expr
+    );
+    EXECUTE format('DROP POLICY IF EXISTS %I ON %I', tbl || '_admin_delete', tbl);
+    EXECUTE format(
+      'CREATE POLICY %I ON %I AS RESTRICTIVE FOR DELETE USING (%s)',
+      tbl || '_admin_delete', tbl, admin_expr
+    );
+  END LOOP;
+END $$;
 
--- Prevent UPDATE/DELETE tampering on audit_logs (WORM-style append-only)
+-- Append-only (WORM-style) audit_logs.
+-- 1) RESTRICTIVE policies deny UPDATE/DELETE for every non-BYPASSRLS role,
+--    including the table owner (FORCE ROW LEVEL SECURITY is set above).
+DROP POLICY IF EXISTS audit_logs_no_update ON audit_logs;
+CREATE POLICY audit_logs_no_update ON audit_logs AS RESTRICTIVE FOR UPDATE USING (false);
+DROP POLICY IF EXISTS audit_logs_no_delete ON audit_logs;
+CREATE POLICY audit_logs_no_delete ON audit_logs AS RESTRICTIVE FOR DELETE USING (false);
+
+-- 2) Triggers also reject UPDATE/DELETE/TRUNCATE (TRUNCATE is not covered by RLS).
+--    Note: this also blocks ON DELETE CASCADE from tenants; offboarding a tenant
+--    requires a superuser-run, separately audited archival procedure.
+CREATE OR REPLACE FUNCTION echoform_audit_logs_immutable() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+  RAISE EXCEPTION 'audit_logs is append-only (% rejected)', TG_OP
+    USING ERRCODE = 'insufficient_privilege';
+END $$;
+
+DROP TRIGGER IF EXISTS audit_logs_immutable_row ON audit_logs;
+CREATE TRIGGER audit_logs_immutable_row
+  BEFORE UPDATE OR DELETE ON audit_logs
+  FOR EACH ROW EXECUTE FUNCTION echoform_audit_logs_immutable();
+
+DROP TRIGGER IF EXISTS audit_logs_immutable_truncate ON audit_logs;
+CREATE TRIGGER audit_logs_immutable_truncate
+  BEFORE TRUNCATE ON audit_logs
+  FOR EACH STATEMENT EXECUTE FUNCTION echoform_audit_logs_immutable();
+
+-- 3) Privilege layer for non-owner roles.
 REVOKE UPDATE, DELETE, TRUNCATE ON audit_logs FROM PUBLIC;
 
 CREATE INDEX IF NOT EXISTS idx_audit_tenant_seq ON audit_logs (tenant_id, seq DESC);
 CREATE INDEX IF NOT EXISTS idx_runs_tenant_status ON agent_runs (tenant_id, status);
 CREATE INDEX IF NOT EXISTS idx_worker_jobs_queue ON desktop_worker_jobs (tenant_id, status, created_at);
+CREATE INDEX IF NOT EXISTS idx_worker_jobs_run ON desktop_worker_jobs (run_id);
+CREATE INDEX IF NOT EXISTS idx_transcript_session ON transcript_segments (session_id, start_ms);
+CREATE INDEX IF NOT EXISTS idx_questions_session ON clarification_questions (session_id, round, order_index);
+CREATE INDEX IF NOT EXISTS idx_chat_agent_created ON agent_chat_messages (agent_id, created_at);
+
+-- =============================================================================
+-- Application role (run once as a privileged user; adjust the password source).
+-- The app must NOT connect as the table owner or a superuser.
+-- =============================================================================
+-- CREATE ROLE echoform_app LOGIN PASSWORD :'echoform_app_password' NOBYPASSRLS;
+-- GRANT USAGE ON SCHEMA public TO echoform_app;
+-- GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO echoform_app;
+-- REVOKE UPDATE, DELETE, TRUNCATE ON audit_logs FROM echoform_app;
+-- GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO echoform_app;

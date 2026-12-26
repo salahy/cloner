@@ -86,13 +86,20 @@ export function AgentTriggersPanel({
     verifiedSignature: string;
   } | null>(null);
 
+  const [schedulerError, setSchedulerError] = useState<string | null>(null);
+  const [webhookError, setWebhookError] = useState<string | null>(null);
+
   async function refreshScheduler() {
     setLoadingScheduler(true);
+    setSchedulerError(null);
     try {
       const status = await api.getSchedulerStatus();
       setScheduler(status);
-    } catch {
-      // Non-blocking
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : 'Failed to load scheduler status.';
+      setSchedulerError(msg);
+      onToast(msg, true);
     } finally {
       setLoadingScheduler(false);
     }
@@ -100,11 +107,15 @@ export function AgentTriggersPanel({
 
   async function refreshWebhook() {
     setLoadingWebhook(true);
+    setWebhookError(null);
     try {
       const info = await api.getWebhookConfig(agent.id);
       setWebhookConfig(info);
-    } catch {
-      // Non-blocking
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : 'Failed to load webhook configuration.';
+      setWebhookError(msg);
+      onToast(msg, true);
     } finally {
       setLoadingWebhook(false);
     }
@@ -113,13 +124,31 @@ export function AgentTriggersPanel({
   useEffect(() => {
     let cancelled = false;
     async function load() {
+      setSchedulerError(null);
+      setWebhookError(null);
       const [schedRes, hookRes] = await Promise.allSettled([
         api.getSchedulerStatus(),
         api.getWebhookConfig(agent.id),
       ]);
       if (cancelled) return;
-      if (schedRes.status === 'fulfilled') setScheduler(schedRes.value);
-      if (hookRes.status === 'fulfilled') setWebhookConfig(hookRes.value);
+      if (schedRes.status === 'fulfilled') {
+        setScheduler(schedRes.value);
+      } else {
+        setSchedulerError(
+          schedRes.reason instanceof Error
+            ? schedRes.reason.message
+            : 'Failed to load scheduler status.'
+        );
+      }
+      if (hookRes.status === 'fulfilled') {
+        setWebhookConfig(hookRes.value);
+      } else {
+        setWebhookError(
+          hookRes.reason instanceof Error
+            ? hookRes.reason.message
+            : 'Failed to load webhook configuration.'
+        );
+      }
       setLoadingScheduler(false);
       setLoadingWebhook(false);
     }
@@ -316,6 +345,23 @@ export function AgentTriggersPanel({
           className="panel-body"
           style={{ display: 'flex', flexDirection: 'column', gap: 14 }}
         >
+          {schedulerError && (
+            <div className="ent-banner is-signal" role="alert">
+              <div className="ent-banner-copy">
+                <div>
+                  <div className="ent-banner-title">Scheduler status unavailable</div>
+                  <p className="ent-banner-desc">{schedulerError}</p>
+                </div>
+              </div>
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => void refreshScheduler()}
+              >
+                Retry
+              </button>
+            </div>
+          )}
           <div className="spec-list">
             <div className="spec-row">
               <div className="spec-row-head">
@@ -461,6 +507,23 @@ export function AgentTriggersPanel({
           className="panel-body"
           style={{ display: 'flex', flexDirection: 'column', gap: 14 }}
         >
+          {webhookError && (
+            <div className="ent-banner is-signal" role="alert">
+              <div className="ent-banner-copy">
+                <div>
+                  <div className="ent-banner-title">Webhook configuration unavailable</div>
+                  <p className="ent-banner-desc">{webhookError}</p>
+                </div>
+              </div>
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => void refreshWebhook()}
+              >
+                Retry
+              </button>
+            </div>
+          )}
           {loadingWebhook ? (
             <div className="empty-state" style={{ padding: '24px 12px' }}>
               <span className="spinner" />

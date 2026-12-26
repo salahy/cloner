@@ -5,6 +5,8 @@ import type { ClonerDatabase } from '../db/database.js';
 import { dispatchDemoMcpJsonRpc } from './mcpDemo.js';
 import {
   forbidAuditorRole,
+  getAuthMode,
+  requireAdminOrAuditorRole,
   requireAdminRole,
   resolveVerifiedActor,
 } from '../services/actorContext.js';
@@ -16,14 +18,16 @@ import {
   isLocalDemoMcpEndpoint,
 } from '../services/mcpClient.js';
 import {
-  assertSafeOutboundUrlAsync,
+  assertSafeOutboundUrl,
   isSafeOutboundUrl,
+  safePinnedHttpRequest,
 } from '../services/securityMiddleware.js';
 import {
   buildProductionReadinessReport,
   getSchedulerStatus,
 } from '../services/triggerEngine.js';
 import { resolveConnectorSecret } from '../services/vaultResolver.js';
+import { validatePasswordComplexity } from './auth.js';
 
 function paramStr(val: string | string[] | undefined): string {
   return Array.isArray(val) ? (val[0] ?? '') : (val ?? '');
@@ -133,10 +137,20 @@ const updateSecuritySchema = z.object({
 const createUserSchema = z.object({
   email: z.string().trim().email().max(200),
   name: z.string().trim().min(2).max(120),
-  password: z.string().min(8).max(200),
+  password: z.string().min(12, 'Password must be at least 12 characters').max(200),
   role: z.enum(['maker', 'checker', 'admin', 'auditor']),
   title: z.string().trim().max(160).optional(),
   department: z.string().trim().max(160).optional(),
+  mustChangePassword: z.boolean().optional(),
+});
+
+const updateUserStatusSchema = z.object({
+  active: z.boolean(),
+});
+
+const adminResetPasswordSchema = z.object({
+  newPassword: z.string().min(12, 'New password must be at least 12 characters').max(200),
+  mustChangePassword: z.boolean().optional(),
 });
 
 function isPublicHttpProbeUrl(rawUrl: string): boolean {
@@ -283,6 +297,8 @@ export function createAdminRouter(db: ClonerDatabase): Router {
   router.post('/connectors/:id/test', async (req, res, next) => {
     try {
       const actor = resolveVerifiedActor(req, db);
+      requireAdminRole(actor, db, 'test enterprise connectors');
+
       const id = paramStr(req.params.id);
       const connector = db.getConnector(id);
       if (!connector) {
@@ -333,13 +349,11 @@ export function createAdminRouter(db: ClonerDatabase): Router {
           message = 'Missing Vault secret path or configured credential for connector authentication.';
         } else if (isPublicHttpProbeUrl(connector.endpointUrl)) {
           try {
-            const safeUrl = await assertSafeOutboundUrlAsync(connector.endpointUrl, {
-              allowLocalhostForDemo: false,
-            });
-            const probe = await fetch(safeUrl.toString(), {
+            const probe = await safePinnedHttpRequest(connector.endpointUrl, {
               method: 'HEAD',
-              redirect: 'error',
-              signal: AbortSignal.timeout(3000),
+              timeoutMs: 3_000,
+              maxResponseBytes: 4096,
+              ssrf: { allowLocalhostForDemo: false },
             });
             ok = probe.status < 500;
             status = ok ? 'connected' : 'degraded';
@@ -394,6 +408,9 @@ export function createAdminRouter(db: ClonerDatabase): Router {
   // POST /api/admin/connectors/:id/mcp-discover
   router.post('/connectors/:id/mcp-discover', async (req, res, next) => {
     try {
+      const actor = resolveVerifiedActor(req, db);
+      requireAdminRole(actor, db, 'discover MCP tools on enterprise connectors');
+
       const id = paramStr(req.params.id);
       const connector = db.getConnector(id);
       if (!connector) {
@@ -428,7 +445,6 @@ export function createAdminRouter(db: ClonerDatabase): Router {
         lastTestMessage: `MCP ${discovery.protocolVersion}: discovered ${discovery.tools.length} tool(s) in ${discovery.latencyMs}ms.`,
       });
 
-      const actor = resolveVerifiedActor(req, db);
       appendAudit(db, {
         actorId: actor.id,
         actorName: actor.name,
@@ -538,6 +554,32 @@ export function createAdminRouter(db: ClonerDatabase): Router {
         return;
       }
 
+      const isFourEyesPolicy =
+        id === 'pol_maker_checker_wire' || id === 'pol_prod_promotion';
+      if (
+        getAuthMode() === 'enforced' &&
+        (parsed.data.requireFourEyes === false ||
+          (isFourEyesPolicy &&
+            (parsed.data.enabled === false || parsed.data.enforcement === 'audit_only')))
+      ) {
+        const msg =
+          'Four-Eyes Enforcement: Dual-control governance policies cannot be disabled or weakened in enforced mode.';
+        appendAudit(db, {
+          actorId: actor.id,
+          actorName: actor.name,
+          actorRole: actor.role,
+          appSource: 'admin',
+          action: 'policy.four_eyes_disable_blocked',
+          resourceType: 'policy',
+          resourceId: id,
+          summary: msg,
+          outcome: 'blocked',
+          metadata: parsed.data,
+        });
+        res.status(403).json({ error: msg });
+        return;
+      }
+
       const updated = db.updatePolicy(id, parsed.data);
       if (!updated) {
         res.status(404).json({ error: 'Governance policy not found' });
@@ -588,6 +630,40 @@ export function createAdminRouter(db: ClonerDatabase): Router {
         return;
       }
 
+      if (getAuthMode() === 'enforced' && parsed.data.fourEyesEnforced === false) {
+        const msg =
+          'Four-Eyes Enforcement: fourEyesEnforced cannot be disabled when running in enforced mode.';
+        appendAudit(db, {
+          actorId: actor.id,
+          actorName: actor.name,
+          actorRole: actor.role,
+          appSource: 'admin',
+          action: 'security.four_eyes_disable_blocked',
+          resourceType: 'security',
+          resourceId: 'security_governance',
+          summary: msg,
+          outcome: 'blocked',
+          metadata: { attemptedFourEyesEnforced: false },
+        });
+        res.status(403).json({ error: msg });
+        return;
+      }
+
+      if (parsed.data.siemEndpoint && parsed.data.siemEndpoint.length > 0) {
+        if (!parsed.data.siemEndpoint.startsWith('https://')) {
+          res.status(400).json({ error: 'SIEM endpoint must use https://.' });
+          return;
+        }
+        try {
+          assertSafeOutboundUrl(parsed.data.siemEndpoint, { allowLocalhostForDemo: false });
+        } catch (err) {
+          res.status(400).json({
+            error: err instanceof Error ? err.message : 'Invalid SIEM endpoint URL.',
+          });
+          return;
+        }
+      }
+
       const updated = db.updateSecurityConfig(parsed.data);
       appendAudit(db, {
         actorId: actor.id,
@@ -608,10 +684,12 @@ export function createAdminRouter(db: ClonerDatabase): Router {
     }
   });
 
-  // ==================== ENTERPRISE RBAC USERS (Admin RBAC Enforced!) ====================
+  // ==================== ENTERPRISE RBAC USERS (Admin / Auditor RBAC Enforced!) ====================
 
-  router.get('/users', (_req, res, next) => {
+  router.get('/users', (req, res, next) => {
     try {
+      const actor = resolveVerifiedActor(req, db);
+      requireAdminOrAuditorRole(actor, db, 'list enterprise users');
       res.json(db.listUsers());
     } catch (err) {
       next(err);
@@ -626,8 +704,14 @@ export function createAdminRouter(db: ClonerDatabase): Router {
       const parsed = createUserSchema.safeParse(req.body ?? {});
       if (!parsed.success) {
         res.status(400).json({
-          error: parsed.error.issues[0]?.message ?? 'Invalid user payload (password min 8 chars)',
+          error: parsed.error.issues[0]?.message ?? 'Invalid user payload (password min 12 chars)',
         });
+        return;
+      }
+
+      const complexityError = validatePasswordComplexity(parsed.data.password);
+      if (complexityError) {
+        res.status(400).json({ error: complexityError });
         return;
       }
 
@@ -644,6 +728,7 @@ export function createAdminRouter(db: ClonerDatabase): Router {
         title: parsed.data.title ?? '',
         department: parsed.data.department ?? '',
         active: true,
+        mustChangePassword: parsed.data.mustChangePassword ?? false,
       });
 
       appendAudit(db, {
@@ -656,10 +741,146 @@ export function createAdminRouter(db: ClonerDatabase): Router {
         resourceId: created.id,
         summary: `Admin ${actor.name} provisioned enterprise user ${created.name} (${created.email}, role=${created.role}).`,
         outcome: 'success',
-        metadata: { email: created.email, role: created.role, department: created.department },
+        metadata: {
+          email: created.email,
+          role: created.role,
+          department: created.department,
+          mustChangePassword: created.mustChangePassword,
+        },
       });
 
       res.status(201).json(created);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  const handleSetUserActive = (
+    req: Parameters<Parameters<Router['patch']>[1]>[0],
+    res: Parameters<Parameters<Router['patch']>[1]>[1],
+    next: Parameters<Parameters<Router['patch']>[1]>[2],
+    forcedActive?: boolean
+  ): void => {
+    try {
+      const actor = resolveVerifiedActor(req, db);
+      requireAdminRole(actor, db, 'update user account status');
+
+      const targetId = paramStr(req.params.id);
+      let nextActive: boolean;
+      if (forcedActive !== undefined) {
+        nextActive = forcedActive;
+      } else {
+        const parsed = updateUserStatusSchema.safeParse(req.body ?? {});
+        if (!parsed.success) {
+          res.status(400).json({
+            error: parsed.error.issues[0]?.message ?? 'Boolean "active" field is required',
+          });
+          return;
+        }
+        nextActive = parsed.data.active;
+      }
+
+      const targetUser = db.getUserById(targetId);
+      if (!targetUser) {
+        res.status(404).json({ error: 'User not found' });
+        return;
+      }
+
+      if (!nextActive) {
+        if (targetUser.id === actor.id) {
+          res.status(400).json({ error: 'Administrators cannot deactivate their own account.' });
+          return;
+        }
+        if (targetUser.role === 'admin' && targetUser.active) {
+          const activeAdmins = db.listUsers().filter((u) => u.role === 'admin' && u.active);
+          if (activeAdmins.length <= 1) {
+            res.status(400).json({
+              error: 'Cannot deactivate the last active administrator account.',
+            });
+            return;
+          }
+        }
+      }
+
+      const updated = db.setUserActive(targetId, nextActive);
+      if (!updated) {
+        res.status(404).json({ error: 'User not found' });
+        return;
+      }
+
+      appendAudit(db, {
+        actorId: actor.id,
+        actorName: actor.name,
+        actorRole: actor.role,
+        appSource: 'admin',
+        action: nextActive ? 'user.reactivated' : 'user.deactivated',
+        resourceType: 'security',
+        resourceId: updated.id,
+        summary: `Admin ${actor.name} ${nextActive ? 'reactivated' : 'deactivated'} user ${updated.name} (${updated.email}) and revoked active session tokens.`,
+        outcome: 'success',
+        metadata: { email: updated.email, role: updated.role, active: updated.active },
+      });
+
+      res.json(updated);
+    } catch (err) {
+      next(err);
+    }
+  };
+
+  // PATCH /api/admin/users/:id
+  router.patch('/users/:id', (req, res, next) => handleSetUserActive(req, res, next));
+
+  // POST /api/admin/users/:id/deactivate
+  router.post('/users/:id/deactivate', (req, res, next) =>
+    handleSetUserActive(req, res, next, false)
+  );
+
+  // POST /api/admin/users/:id/password (Admin password rotation / reset + immediate session revocation)
+  router.post('/users/:id/password', (req, res, next) => {
+    try {
+      const actor = resolveVerifiedActor(req, db);
+      requireAdminRole(actor, db, 'reset enterprise user passwords');
+
+      const targetId = paramStr(req.params.id);
+      const parsed = adminResetPasswordSchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        res.status(400).json({
+          error: parsed.error.issues[0]?.message ?? 'Valid newPassword (min 12 chars) is required',
+        });
+        return;
+      }
+
+      const complexityError = validatePasswordComplexity(parsed.data.newPassword);
+      if (complexityError) {
+        res.status(400).json({ error: complexityError });
+        return;
+      }
+
+      const mustChange = parsed.data.mustChangePassword ?? targetId !== actor.id;
+      const updated = db.updateUserPassword(
+        targetId,
+        hashPassword(parsed.data.newPassword),
+        mustChange
+      );
+      if (!updated) {
+        res.status(404).json({ error: 'User not found' });
+        return;
+      }
+
+      appendAudit(db, {
+        actorId: actor.id,
+        actorName: actor.name,
+        actorRole: actor.role,
+        appSource: 'admin',
+        action: 'user.password_reset',
+        resourceType: 'security',
+        resourceId: updated.id,
+        summary: `Admin ${actor.name} rotated password for ${updated.name} (${updated.email}) and revoked prior sessions.`,
+        outcome: 'success',
+        metadata: { email: updated.email, mustChangePassword: mustChange },
+      });
+
+      res.json(updated);
     } catch (err) {
       next(err);
     }
@@ -687,6 +908,9 @@ export function createAdminRouter(db: ClonerDatabase): Router {
 
   router.get('/audit', (req, res, next) => {
     try {
+      const actor = resolveVerifiedActor(req, db);
+      requireAdminOrAuditorRole(actor, db, 'read immutable audit logs');
+
       const rawLimit = typeof req.query.limit === 'string' ? Number(req.query.limit) : 100;
       const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(500, rawLimit)) : 100;
       res.json(db.listAuditLogs(limit));
@@ -695,8 +919,11 @@ export function createAdminRouter(db: ClonerDatabase): Router {
     }
   });
 
-  router.get('/audit/verify', (_req, res, next) => {
+  router.get('/audit/verify', (req, res, next) => {
     try {
+      const actor = resolveVerifiedActor(req, db);
+      requireAdminOrAuditorRole(actor, db, 'verify audit hash chain integrity');
+
       res.json(verifyAuditChain(db));
     } catch (err) {
       next(err);

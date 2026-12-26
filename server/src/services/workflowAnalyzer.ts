@@ -1,3 +1,4 @@
+import { z } from 'zod';
 import type {
   AIProviderId,
   AgentCapability,
@@ -1442,18 +1443,6 @@ function analyzeSessionLocally(session: RecordingSession): WorkflowAnalysis {
   };
 }
 
-interface RawCloudAnalysisPayload {
-  summary?: string;
-  goalStatement?: string;
-  detectedPlatform?: PlatformType;
-  steps?: Array<Partial<ObservedStep>>;
-  detectedApps?: Array<Partial<DetectedApp>>;
-  detectedVariables?: Array<Partial<DetectedVariable>>;
-  ambiguities?: Array<Partial<AmbiguityItem>>;
-  estimatedTimeSavedMinutes?: number;
-  automationFeasibility?: 'high' | 'medium' | 'assisted';
-}
-
 const VALID_ACTION_TYPES = new Set<StepActionType>([
   'open_app',
   'navigate',
@@ -1488,21 +1477,152 @@ const VALID_AUTOMATION_STRATEGIES = new Set<NonNullable<DetectedApp['automationS
   'vision_rpa',
 ]);
 
+const VALID_PLATFORMS = new Set<PlatformType>(['desktop', 'mobile', 'web', 'cross-platform']);
+const VALID_APP_CATEGORIES = new Set<AppCategory>([
+  'email',
+  'browser',
+  'desktop_app',
+  'mobile_app',
+  'spreadsheet',
+  'chat',
+  'crm',
+  'files',
+  'api',
+  'other',
+]);
+const VALID_CAPABILITIES = new Set<AgentCapability>([
+  'email.read',
+  'email.send',
+  'browser.automate',
+  'spreadsheet.ops',
+  'http.request',
+  'fs.read_write',
+  'desktop.action',
+  'mobile.action',
+  'llm.reason',
+  'notify.user',
+  'schedule.cron',
+  'mcp.call',
+  'agent.delegate',
+  'knowledge.search',
+  'memory.ops',
+  'code.transform',
+]);
+const VALID_VAR_TYPES = new Set<DetectedVariable['type']>([
+  'string',
+  'email',
+  'url',
+  'number',
+  'boolean',
+  'secret',
+  'file',
+  'list',
+]);
+const VALID_VAR_SOURCES = new Set<DetectedVariable['source']>([
+  'visual',
+  'voice',
+  'interview',
+  'inferred',
+]);
+const VALID_SEVERITIES = new Set<AmbiguityItem['severity']>(['high', 'medium', 'low']);
+const VALID_FEASIBILITIES = new Set<WorkflowAnalysis['automationFeasibility']>([
+  'high',
+  'medium',
+  'assisted',
+]);
+
+export const cloudAnalysisPayloadSchema = z.object({
+  summary: z.string().max(4000).optional(),
+  goalStatement: z.string().max(2000).optional(),
+  detectedPlatform: z.string().max(40).optional(),
+  steps: z
+    .array(
+      z.object({
+        timestampMs: z.number().finite().optional(),
+        title: z.string().max(400).optional(),
+        appName: z.string().max(200).optional(),
+        actionType: z.string().max(60).optional(),
+        visualObservation: z.string().max(2000).optional(),
+        voiceIntent: z.string().max(2000).optional(),
+        targetElement: z.string().max(400).optional(),
+        windowTitle: z.string().max(400).optional(),
+        processName: z.string().max(200).optional(),
+        keyboardShortcut: z.string().max(80).optional(),
+        excelContext: z.string().max(800).optional(),
+        inputValues: z.array(z.union([z.string(), z.number(), z.boolean()])).max(50).optional(),
+        confidence: z.number().finite().optional(),
+        keyframeUrl: z.string().max(500).optional(),
+      })
+    )
+    .max(100)
+    .optional(),
+  detectedApps: z
+    .array(
+      z.object({
+        name: z.string().min(1).max(200),
+        category: z.string().max(60).optional(),
+        platform: z.string().max(40).optional(),
+        suggestedCapability: z.string().max(60).optional(),
+        isCustomApp: z.boolean().optional(),
+        executableHint: z.string().max(200).optional(),
+        automationStrategy: z.string().max(60).optional(),
+      })
+    )
+    .max(50)
+    .optional(),
+  detectedVariables: z
+    .array(
+      z.object({
+        name: z.string().min(1).max(120),
+        label: z.string().max(200).optional(),
+        type: z.string().max(40).optional(),
+        description: z.string().max(1000).optional(),
+        exampleValue: z.union([z.string(), z.number(), z.boolean()]).optional(),
+        required: z.boolean().optional(),
+        source: z.string().max(40).optional(),
+      })
+    )
+    .max(50)
+    .optional(),
+  ambiguities: z
+    .array(
+      z.object({
+        category: z.string().max(60).optional(),
+        summary: z.string().min(1).max(1000),
+        severity: z.string().max(20).optional(),
+      })
+    )
+    .max(50)
+    .optional(),
+  estimatedTimeSavedMinutes: z.number().finite().optional(),
+  automationFeasibility: z.string().max(40).optional(),
+});
+
+type ValidatedCloudAnalysis = z.infer<typeof cloudAnalysisPayloadSchema>;
+
 function normalizeCloudAnalysis(
-  raw: RawCloudAnalysisPayload,
+  raw: ValidatedCloudAnalysis,
   session: RecordingSession,
   providerUsed: AIProviderId,
   localFallback: WorkflowAnalysis
 ): WorkflowAnalysis {
   const keyframes = session.media.filter((m) => m.kind === 'keyframe');
+  const allowedKeyframeUrls = new Set(keyframes.map((k) => k.url));
 
   const rawSteps = Array.isArray(raw.steps) && raw.steps.length > 0 ? raw.steps : [];
   const steps: ObservedStep[] =
     rawSteps.length > 0
       ? rawSteps.map((s, idx) => {
-          const tsMs = typeof s.timestampMs === 'number' ? Math.max(0, Math.round(s.timestampMs)) : idx * 10_000;
-          const actionType =
-            s.actionType && VALID_ACTION_TYPES.has(s.actionType) ? s.actionType : 'other';
+          const tsMs =
+            typeof s.timestampMs === 'number' ? Math.max(0, Math.round(s.timestampMs)) : idx * 10_000;
+          const actionType: StepActionType =
+            s.actionType && VALID_ACTION_TYPES.has(s.actionType as StepActionType)
+              ? (s.actionType as StepActionType)
+              : 'other';
+          const safeKeyframeUrl =
+            s.keyframeUrl && allowedKeyframeUrls.has(s.keyframeUrl)
+              ? s.keyframeUrl
+              : findClosestKeyframeUrl(tsMs, keyframes, idx, rawSteps.length);
           return {
             id: createId('stp'),
             index: idx + 1,
@@ -1524,9 +1644,7 @@ function normalizeCloudAnalysis(
               typeof s.confidence === 'number'
                 ? Math.max(0.5, Math.min(1, Number(s.confidence.toFixed(2))))
                 : 0.9,
-            keyframeUrl:
-              s.keyframeUrl ||
-              findClosestKeyframeUrl(tsMs, keyframes, idx, rawSteps.length),
+            keyframeUrl: safeKeyframeUrl,
           };
         })
       : localFallback.steps;
@@ -1534,17 +1652,30 @@ function normalizeCloudAnalysis(
   const detectedApps: DetectedApp[] =
     Array.isArray(raw.detectedApps) && raw.detectedApps.length > 0
       ? raw.detectedApps
-          .filter((a) => a?.name)
+          .filter((a) => a.name.trim().length > 0)
           .map((a) => ({
-            name: String(a.name),
-            category: (a.category ?? 'other') as AppCategory,
-            platform: (a.platform ?? session.platform) as PlatformType,
-            suggestedCapability: (a.suggestedCapability ?? 'desktop.action') as AgentCapability,
+            name: a.name.trim(),
+            category:
+              a.category && VALID_APP_CATEGORIES.has(a.category as AppCategory)
+                ? (a.category as AppCategory)
+                : 'other',
+            platform:
+              a.platform && VALID_PLATFORMS.has(a.platform as PlatformType)
+                ? (a.platform as PlatformType)
+                : session.platform,
+            suggestedCapability:
+              a.suggestedCapability &&
+              VALID_CAPABILITIES.has(a.suggestedCapability as AgentCapability)
+                ? (a.suggestedCapability as AgentCapability)
+                : 'desktop.action',
             isCustomApp: typeof a.isCustomApp === 'boolean' ? a.isCustomApp : undefined,
             executableHint: a.executableHint?.trim() || undefined,
             automationStrategy:
-              a.automationStrategy && VALID_AUTOMATION_STRATEGIES.has(a.automationStrategy)
-                ? a.automationStrategy
+              a.automationStrategy &&
+              VALID_AUTOMATION_STRATEGIES.has(
+                a.automationStrategy as NonNullable<DetectedApp['automationStrategy']>
+              )
+                ? (a.automationStrategy as NonNullable<DetectedApp['automationStrategy']>)
                 : undefined,
           }))
       : localFallback.detectedApps;
@@ -1552,33 +1683,56 @@ function normalizeCloudAnalysis(
   const detectedVariables: DetectedVariable[] =
     Array.isArray(raw.detectedVariables) && raw.detectedVariables.length > 0
       ? raw.detectedVariables
-          .filter((v) => v?.name)
+          .filter((v) => v.name.trim().length > 0)
           .map((v) => ({
-            name: String(v.name)
+            name: v.name
+              .trim()
               .toLowerCase()
               .replace(/[^a-z0-9_]+/g, '_'),
-            label: v.label?.trim() || String(v.name),
-            type: v.type ?? 'string',
+            label: v.label?.trim() || v.name.trim(),
+            type:
+              v.type && VALID_VAR_TYPES.has(v.type as DetectedVariable['type'])
+                ? (v.type as DetectedVariable['type'])
+                : 'string',
             description: v.description?.trim() || 'Extracted workflow variable.',
             exampleValue: v.exampleValue !== undefined ? String(v.exampleValue) : undefined,
             required: v.required ?? true,
-            source: v.source ?? 'voice',
+            source:
+              v.source && VALID_VAR_SOURCES.has(v.source as DetectedVariable['source'])
+                ? (v.source as DetectedVariable['source'])
+                : 'voice',
           }))
       : localFallback.detectedVariables;
 
   const ambiguities: AmbiguityItem[] =
     Array.isArray(raw.ambiguities) && raw.ambiguities.length > 0
       ? raw.ambiguities
-          .filter((a) => a?.summary)
+          .filter((a) => a.summary.trim().length > 0)
           .map((a) => ({
             id: createId('amb'),
             category:
-              a.category && VALID_AMBIGUITY_CATS.has(a.category) ? a.category : 'edge_case',
-            summary: String(a.summary),
-            severity: a.severity ?? 'medium',
+              a.category && VALID_AMBIGUITY_CATS.has(a.category as AmbiguityCategory)
+                ? (a.category as AmbiguityCategory)
+                : 'edge_case',
+            summary: a.summary.trim(),
+            severity:
+              a.severity && VALID_SEVERITIES.has(a.severity as AmbiguityItem['severity'])
+                ? (a.severity as AmbiguityItem['severity'])
+                : 'medium',
             resolved: false,
           }))
       : localFallback.ambiguities;
+
+  const detectedPlatform: PlatformType =
+    raw.detectedPlatform && VALID_PLATFORMS.has(raw.detectedPlatform as PlatformType)
+      ? (raw.detectedPlatform as PlatformType)
+      : localFallback.detectedPlatform;
+
+  const automationFeasibility: WorkflowAnalysis['automationFeasibility'] =
+    raw.automationFeasibility &&
+    VALID_FEASIBILITIES.has(raw.automationFeasibility as WorkflowAnalysis['automationFeasibility'])
+      ? (raw.automationFeasibility as WorkflowAnalysis['automationFeasibility'])
+      : localFallback.automationFeasibility;
 
   const ts = new Date().toISOString();
   return {
@@ -1586,7 +1740,7 @@ function normalizeCloudAnalysis(
     sessionId: session.id,
     summary: raw.summary?.trim() || localFallback.summary,
     goalStatement: raw.goalStatement?.trim() || localFallback.goalStatement,
-    detectedPlatform: raw.detectedPlatform ?? localFallback.detectedPlatform,
+    detectedPlatform,
     providerUsed,
     steps,
     detectedApps,
@@ -1596,7 +1750,7 @@ function normalizeCloudAnalysis(
       typeof raw.estimatedTimeSavedMinutes === 'number' && raw.estimatedTimeSavedMinutes > 0
         ? Math.round(raw.estimatedTimeSavedMinutes)
         : localFallback.estimatedTimeSavedMinutes,
-    automationFeasibility: raw.automationFeasibility ?? localFallback.automationFeasibility,
+    automationFeasibility,
     createdAt: ts,
     updatedAt: ts,
   };
@@ -1614,22 +1768,26 @@ export async function analyzeRecordingSession(
     return localAnalysis;
   }
 
-  // Load up to 10 raster keyframes for vision-capable providers
-  const keyframeAssets = session.media.filter((m) => m.kind === 'keyframe').slice(0, 10);
+  // Only load raw screen keyframes and voice audio when standard_cloud is explicitly selected.
+  // In redacted_cloud mode, only PII-redacted text prompts are sent.
+  const allowRawMedia = settings.privacyMode === 'standard_cloud';
   const images: MultimodalImageInput[] = [];
-  for (const kf of keyframeAssets) {
-    const img = readImageAssetForProvider(
-      uploadsDir,
-      kf.filename,
-      kf.mimeType,
-      `${kf.label ?? kf.originalName} @ ${Math.round((kf.timestampMs ?? 0) / 1000)}s`
-    );
-    if (img) images.push(img);
+  if (allowRawMedia) {
+    const keyframeAssets = session.media.filter((m) => m.kind === 'keyframe').slice(0, 10);
+    for (const kf of keyframeAssets) {
+      const img = readImageAssetForProvider(
+        uploadsDir,
+        kf.filename,
+        kf.mimeType,
+        `${kf.label ?? kf.originalName} @ ${Math.round((kf.timestampMs ?? 0) / 1000)}s`
+      );
+      if (img) images.push(img);
+    }
   }
 
-  // For Gemini, optionally include voice audio recording if available
+  // For Gemini, optionally include voice audio recording if available and standard_cloud is enabled
   let audioInput: { mimeType: string; base64Data: string } | undefined;
-  if (provider === 'gemini') {
+  if (allowRawMedia && provider === 'gemini') {
     const voiceAsset = session.media.find((m) => m.kind === 'voice_audio');
     if (voiceAsset) {
       const loaded = readAudioAssetForProvider(
@@ -1735,13 +1893,14 @@ ${session.media.map((m) => `- ${m.kind}: ${m.label ?? m.originalName} (${m.mimeT
 
 Extract every observable step across applications, all custom desktop executables/windows, Excel workbook/sheet/formula details, hotkeys, dynamic variables, and concrete ambiguities that must be clarified before building an executable AI Agent.`;
 
-  const aiResult = await callStructuredAI<RawCloudAnalysisPayload>({
+  const aiResult = await callStructuredAI<ValidatedCloudAnalysis>({
     settings,
     systemPrompt,
     userPrompt,
     images,
     audio: audioInput,
     maxTokens: 4096,
+    schema: cloudAnalysisPayloadSchema,
   });
 
   if (!aiResult) {

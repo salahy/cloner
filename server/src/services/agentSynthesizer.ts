@@ -1,3 +1,4 @@
+import { z } from 'zod';
 import type {
   AIProviderId,
   AgentBlueprintStep,
@@ -646,7 +647,7 @@ function synthesizeAgentLocally(
   overrides: { customName?: string; customNotes?: string } = {},
   connectors: EnterpriseConnector[] = [],
   actor?: ActorContext
-): AgentSpec {
+): AgentSpec & { createdById?: string } {
   const name = deriveAgentName(session, analysis, questions, overrides.customName);
   const codename = slugify(name);
   const avatarColor = pickAvatarColor(`${name}:${session.id}`);
@@ -699,10 +700,15 @@ function synthesizeAgentLocally(
 
   // Determine maker-checker approval strictness
   const lowerApproval = approvalAnswer.toLowerCase();
-  const isAutonomousNoPause =
-    /\b(no\s+pause|autonomously\s+with\s+full|never\s+pause|fully\s+autonomous)\b/.test(
+  const requestsAutonomous =
+    /\b(no\s+pause|never\s+pause|autonomously\s+with\s+full|fully\s+autonomous|execute\s+autonomously)\b/.test(
       lowerApproval
-    ) && !/\b(pause|dual-control|human\s+approval|draft-only)\b/.test(lowerApproval);
+    );
+  const requestsGate =
+    /\b(dual-control|human\s+approval|draft-only|always\s+pause|require\s+approval|pause\s+(?:before|for))\b/.test(
+      lowerApproval
+    );
+  const isAutonomousNoPause = requestsAutonomous && !requestsGate;
 
   const onErrorPolicy: AgentBlueprintStep['onError'] = /\babort\b/i.test(edgeCaseAnswer)
     ? 'abort'
@@ -891,6 +897,7 @@ Tone: ${persona.tone}. ${persona.communicationStyle}`;
     status: 'active',
     environment: 'draft',
     createdBy: actor?.name ?? 'Maya Chen',
+    createdById: actor?.id,
     targetPlatform: analysis.detectedPlatform,
     persona,
     systemPrompt,
@@ -907,16 +914,32 @@ Tone: ${persona.tone}. ${persona.communicationStyle}`;
   };
 }
 
-interface RawCloudAgentRefinement {
-  name?: string;
-  tagline?: string;
-  description?: string;
-  persona?: { role?: string; tone?: string; communicationStyle?: string };
-  systemPrompt?: string;
-  guardrails?: string[];
-  edgeCaseRules?: AgentEdgeCaseRule[];
-  successCriteria?: string[];
-}
+export const cloudAgentRefinementSchema = z.object({
+  name: z.string().max(120).optional(),
+  tagline: z.string().max(300).optional(),
+  description: z.string().max(4000).optional(),
+  persona: z
+    .object({
+      role: z.string().max(200).optional(),
+      tone: z.string().max(200).optional(),
+      communicationStyle: z.string().max(500).optional(),
+    })
+    .optional(),
+  systemPrompt: z.string().max(20_000).optional(),
+  guardrails: z.array(z.string().max(2000)).max(50).optional(),
+  edgeCaseRules: z
+    .array(
+      z.object({
+        condition: z.string().min(1).max(1000),
+        action: z.string().min(1).max(2000),
+      })
+    )
+    .max(50)
+    .optional(),
+  successCriteria: z.array(z.string().max(2000)).max(50).optional(),
+});
+
+type ValidatedCloudAgentRefinement = z.infer<typeof cloudAgentRefinementSchema>;
 
 export async function synthesizeAgentFromSession(
   session: RecordingSession,
@@ -926,7 +949,7 @@ export async function synthesizeAgentFromSession(
   overrides: { customName?: string; customNotes?: string } = {},
   connectors: EnterpriseConnector[] = [],
   actor?: ActorContext
-): Promise<AgentSpec> {
+): Promise<AgentSpec & { createdById?: string }> {
   const baseAgent = synthesizeAgentLocally(
     session,
     analysis,
@@ -967,11 +990,12 @@ ${baseAgent.blueprint.map((s) => `${s.order}. ${s.title} (${s.capability}, appro
 Interview Q&A:
 ${questions.map((q) => `- [${q.category}] ${q.question} => ${q.answer ?? '(skipped)'}`).join('\n')}`;
 
-  const aiResult = await callStructuredAI<RawCloudAgentRefinement>({
+  const aiResult = await callStructuredAI<ValidatedCloudAgentRefinement>({
     settings,
     systemPrompt,
     userPrompt,
     maxTokens: 3072,
+    schema: cloudAgentRefinementSchema,
   });
 
   if (!aiResult?.data) {
@@ -997,15 +1021,17 @@ ${questions.map((q) => `- [${q.category}] ${q.question} => ${q.answer ?? '(skipp
     systemPrompt: d.systemPrompt?.trim() || baseAgent.systemPrompt,
     guardrails:
       Array.isArray(d.guardrails) && d.guardrails.length > 0
-        ? d.guardrails.map(String)
+        ? d.guardrails.map((g) => g.trim()).filter(Boolean)
         : baseAgent.guardrails,
     edgeCaseRules:
       Array.isArray(d.edgeCaseRules) && d.edgeCaseRules.length > 0
-        ? d.edgeCaseRules.filter((r) => r?.condition && r?.action)
+        ? d.edgeCaseRules
+            .map((r) => ({ condition: r.condition.trim(), action: r.action.trim() }))
+            .filter((r) => r.condition.length > 0 && r.action.length > 0)
         : baseAgent.edgeCaseRules,
     successCriteria:
       Array.isArray(d.successCriteria) && d.successCriteria.length > 0
-        ? d.successCriteria.map(String)
+        ? d.successCriteria.map((s) => s.trim()).filter(Boolean)
         : baseAgent.successCriteria,
     providerUsed: aiResult.providerUsed as AIProviderId,
   };

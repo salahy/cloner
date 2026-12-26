@@ -19,7 +19,8 @@ COPY shared ./shared
 COPY server ./server
 COPY web ./web
 
-RUN npm run build
+RUN npm run build \
+  && rm -rf /app/server/dist/__tests__
 
 # Stage 2: Minimal hardened production runtime
 FROM node:22-alpine AS runner
@@ -27,7 +28,9 @@ FROM node:22-alpine AS runner
 ENV NODE_ENV=production
 ENV PORT=4100
 ENV HOST=0.0.0.0
-ENV ECHOFORM_AUTH_MODE=enforced
+# Auth defaults to enforced (and HOST=0.0.0.0 rejects demo_hybrid).
+# Supply ECHOFORM_MASTER_KEY (or ECHOFORM_MASTER_KEY_FILE) and, on initial boot,
+# ECHOFORM_BOOTSTRAP_ADMIN_EMAIL + ECHOFORM_BOOTSTRAP_ADMIN_PASSWORD at runtime.
 ENV CLONER_DB_PATH=/app/server/data/cloner.sqlite
 ENV CLONER_UPLOADS_DIR=/app/server/uploads
 
@@ -38,7 +41,7 @@ COPY shared/package.json ./shared/
 COPY server/package.json ./server/
 COPY web/package.json ./web/
 
-RUN npm ci --omit=dev --ignore-scripts \
+RUN npm ci --omit=dev --ignore-scripts --workspace=shared --workspace=server --include-workspace-root=false \
   && npm cache clean --force
 
 COPY --from=builder /app/shared/dist ./shared/dist

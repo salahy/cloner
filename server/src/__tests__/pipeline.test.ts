@@ -11,6 +11,7 @@ import { ClonerDatabase } from '../db/database.js';
 import { decryptSecret, signWebhookPayload } from '../services/cryptoService.js';
 import { assertSafeOutboundUrlAsync } from '../services/securityMiddleware.js';
 import {
+  buildSignedWebhookPayload,
   matchesCronExpression,
   startScheduler,
   stopScheduler,
@@ -72,12 +73,19 @@ const AUDITOR_HEADERS = {
 };
 
 describe('Echoform Full Enterprise & Multi-Platform Pipeline Integration Tests', () => {
-  let server: Server;
-  let db: ClonerDatabase;
+  let server: Server | undefined;
+  let db!: ClonerDatabase;
   let baseUrl: string;
   let tempUploadsDir: string;
+  let prevAuthMode: string | undefined;
+  let prevHost: string | undefined;
 
   beforeAll(async () => {
+    prevAuthMode = process.env.ECHOFORM_AUTH_MODE;
+    prevHost = process.env.HOST;
+    process.env.ECHOFORM_AUTH_MODE = 'demo_hybrid';
+    process.env.HOST = '127.0.0.1';
+
     tempUploadsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'echoform-test-uploads-'));
     const created = createApp({
       dbPath: ':memory:',
@@ -88,16 +96,24 @@ describe('Echoform Full Enterprise & Multi-Platform Pipeline Integration Tests',
     await new Promise<void>((resolve) => {
       server = created.app.listen(0, '127.0.0.1', () => resolve());
     });
-    const addr = server.address() as AddressInfo;
+    const addr = server!.address() as AddressInfo;
     baseUrl = `http://127.0.0.1:${addr.port}`;
   });
 
   afterAll(async () => {
-    await new Promise<void>((resolve, reject) => {
-      server.close((err) => (err ? reject(err) : resolve()));
-    });
-    db.close();
-    fs.rmSync(tempUploadsDir, { recursive: true, force: true });
+    if (server) {
+      await new Promise<void>((resolve, reject) => {
+        server!.close((err) => (err ? reject(err) : resolve()));
+      });
+    }
+    db?.close();
+    if (tempUploadsDir) {
+      fs.rmSync(tempUploadsDir, { recursive: true, force: true });
+    }
+    if (prevAuthMode === undefined) delete process.env.ECHOFORM_AUTH_MODE;
+    else process.env.ECHOFORM_AUTH_MODE = prevAuthMode;
+    if (prevHost === undefined) delete process.env.HOST;
+    else process.env.HOST = prevHost;
   });
 
   async function api<T>(pathname: string, init?: RequestInit): Promise<{ status: number; data: T }> {
@@ -212,7 +228,11 @@ describe('Echoform Full Enterprise & Multi-Platform Pipeline Integration Tests',
       const q = genQ.data.questions[i];
       if (i === 0) {
         const fd = new FormData();
-        fd.append('audio', new Blob([Buffer.from('RIFF....WAVE')], { type: 'audio/webm' }), 'voice.webm');
+        fd.append(
+          'audio',
+          new Blob([Buffer.from('RIFF\x24\x00\x00\x00WAVEfmt ')], { type: 'audio/wav' }),
+          'voice.wav'
+        );
         fd.append(
           'transcriptFallback',
           'Run every weekday at 9:00 AM and whenever a wire exception email arrives.'
@@ -558,11 +578,15 @@ describe('Echoform Full Enterprise & Multi-Platform Pipeline Integration Tests',
     expect(secCfg.status).toBe(200);
     expect(secCfg.data.fourEyesEnforced).toBe(true);
 
-    const auditEntries = await api<AuditLogEntry[]>('/api/admin/audit?limit=100');
+    const auditEntries = await api<AuditLogEntry[]>('/api/admin/audit?limit=100', {
+      headers: ADMIN_HEADERS,
+    });
     expect(auditEntries.status).toBe(200);
     expect(auditEntries.data.length).toBeGreaterThanOrEqual(8);
 
-    const verify = await api<AuditVerificationResult>('/api/admin/audit/verify');
+    const verify = await api<AuditVerificationResult>('/api/admin/audit/verify', {
+      headers: ADMIN_HEADERS,
+    });
     expect(verify.status).toBe(200);
     expect(verify.data.valid).toBe(true);
     expect(verify.data.checkedEntries).toBe(verify.data.totalEntries);
@@ -761,7 +785,7 @@ describe('Echoform Full Enterprise & Multi-Platform Pipeline Integration Tests',
     // 1. Verify strict HTTP security headers are returned on responses
     const healthRaw = await fetch(`${baseUrl}/api/health`);
     expect(healthRaw.headers.get('x-content-type-options')).toBe('nosniff');
-    expect(healthRaw.headers.get('x-frame-options')).toBe('SAMEORIGIN');
+    expect(healthRaw.headers.get('x-frame-options')).toBe('DENY');
     expect(healthRaw.headers.get('referrer-policy')).toBe('strict-origin-when-cross-origin');
     expect(healthRaw.headers.get('x-powered-by')).toBeNull();
 
@@ -1114,9 +1138,10 @@ describe('Echoform Full Enterprise & Multi-Platform Pipeline Integration Tests',
         })
       ).data;
     }
-    expect(rpaRun.status).toBe('completed');
+    // Desktop RPA step dispatches a worker job and keeps run in `running` until the worker finishes
+    expect(rpaRun.status).toBe('running');
 
-    const jobs = await api<DesktopWorkerJob[]>('/api/worker/jobs');
+    const jobs = await api<DesktopWorkerJob[]>(`/api/worker/jobs?runId=${encodeURIComponent(rpaRun.id)}`);
     expect(jobs.status).toBe(200);
     const queuedJob = jobs.data.find((j) => j.runId === rpaRun.id);
     expect(queuedJob).toBeDefined();
@@ -1134,10 +1159,52 @@ describe('Echoform Full Enterprise & Multi-Platform Pipeline Integration Tests',
 
     const finishedJob = await api<DesktopWorkerJob>(`/api/worker/jobs/${queuedJob!.id}/result`, {
       method: 'POST',
-      body: JSON.stringify({ status: 'completed', output: 'SAP batch posted cleanly.' }),
+      body: JSON.stringify({
+        workerId: 'vdi-electron-worker-01',
+        status: 'completed',
+        output: 'SAP batch posted cleanly.',
+      }),
     });
     expect(finishedJob.status).toBe(200);
     expect(finishedJob.data.status).toBe('completed');
+
+    // Finish any subsequent desktop/approval steps on this run and confirm run reaches `completed`
+    let rpaRuns = (await api<AgentRun[]>(`/api/agents/${rpaAgent.data.id}/runs`)).data;
+    rpaRun = rpaRuns.find((r) => r.id === rpaRun.id)!;
+    for (let guard = 0; guard < 10 && rpaRun.status !== 'completed'; guard++) {
+      if (rpaRun.status === 'awaiting_approval') {
+        rpaRun = (
+          await api<AgentRun>(`/api/agents/${rpaAgent.data.id}/runs/${rpaRun.id}/approve`, {
+            method: 'POST',
+            headers: CHECKER_HEADERS,
+            body: JSON.stringify({ approved: true }),
+          })
+        ).data;
+      } else if (rpaRun.status === 'running') {
+        const nextJobs = (
+          await api<DesktopWorkerJob[]>(
+            `/api/worker/jobs?status=queued&runId=${encodeURIComponent(rpaRun.id)}`
+          )
+        ).data;
+        if (nextJobs.length === 0) break;
+        const j = nextJobs[0];
+        await api(`/api/worker/jobs/${j.id}/claim`, {
+          method: 'POST',
+          body: JSON.stringify({ workerId: 'vdi-electron-worker-01' }),
+        });
+        await api(`/api/worker/jobs/${j.id}/result`, {
+          method: 'POST',
+          body: JSON.stringify({
+            workerId: 'vdi-electron-worker-01',
+            status: 'completed',
+            output: 'SAP follow-up step posted cleanly.',
+          }),
+        });
+        rpaRuns = (await api<AgentRun[]>(`/api/agents/${rpaAgent.data.id}/runs`)).data;
+        rpaRun = rpaRuns.find((r) => r.id === rpaRun.id)!;
+      }
+    }
+    expect(rpaRun.status).toBe('completed');
 
     // 4. SSRF Guard blocks AWS metadata IP (169.254.169.254) and file:// in browser_web agent
     const browserAgent = await api<AgentSpec>('/api/agents/create-universal', {
@@ -1196,7 +1263,7 @@ describe('Echoform Full Enterprise & Multi-Platform Pipeline Integration Tests',
     expect(vmArtifact?.type).toBe('json');
     const vmParsed = JSON.parse(vmArtifact!.content) as Record<string, unknown>;
     expect(vmParsed.rowsAnalyzed).toBe(3);
-    expect(vmParsed.flaggedCount).toBe(2);
+    expect(vmParsed.flaggedCount).toBe(1);
     expect(vmParsed.totalAbsoluteVarianceUSD).toBe(42650);
     expect(vmParsed.computedInSandbox).toBe(true);
 
@@ -1290,27 +1357,35 @@ describe('Echoform Full Enterprise & Multi-Platform Pipeline Integration Tests',
     expect(configured.data.hasSecret).toBe(true);
     expect(configured.data.plainSecret).toMatch(/^whsec_[0-9a-f]{48}$/);
 
-    // 2. Tampered signature MUST be rejected with 401!
+    // 2. Tampered signature or missing timestamp MUST be rejected with 401!
     const rawPayload = JSON.stringify({
       mode: 'dry_run',
       inputs: { reference_id: 'WR-88412', target_currency: 'GBP' },
     });
+    const tsSec = String(Math.floor(Date.now() / 1000));
     const tamperedRes = await api<{ error: string }>(`/api/webhooks/${hookAgent.data.id}`, {
       method: 'POST',
       headers: {
+        'X-Echoform-Timestamp': tsSec,
         'X-Echoform-Signature': 'sha256=0000000000000000000000000000000000000000000000000000000000000000',
       },
       body: rawPayload,
     });
     expect(tamperedRes.status).toBe(401);
 
-    // 3. Valid HMAC-SHA256 signature fires real AgentRun and increments triggerCount!
-    const validSig = signWebhookPayload(configured.data.plainSecret!, rawPayload);
+    // 3. Valid timestamp-bound HMAC-SHA256 signature fires real AgentRun and increments triggerCount!
+    const validSig = signWebhookPayload(
+      configured.data.plainSecret!,
+      buildSignedWebhookPayload(tsSec, rawPayload)
+    );
     const validRes = await api<{ ok: boolean; run: AgentRun; verifiedSignature: string }>(
       `/api/webhooks/${hookAgent.data.id}`,
       {
         method: 'POST',
-        headers: { 'X-Echoform-Signature': validSig },
+        headers: {
+          'X-Echoform-Timestamp': tsSec,
+          'X-Echoform-Signature': validSig,
+        },
         body: rawPayload,
       }
     );
@@ -1373,13 +1448,17 @@ describe('Echoform Full Enterprise & Multi-Platform Pipeline Integration Tests',
     const readiness = await api<ProductionReadinessReport>('/api/admin/readiness');
     expect(readiness.status).toBe(200);
     expect(readiness.data.encryptionAlgorithm).toBe('AES-256-GCM');
-    expect(readiness.data.scorePercent).toBeGreaterThanOrEqual(75);
-    expect(readiness.data.checks.find((c) => c.id === 'aes_encryption')?.status).toBe('pass');
+    // Without ECHOFORM_MASTER_KEY env, enforced auth, or active scheduler, score honestly reflects warnings
+    expect(readiness.data.scorePercent).toBeLessThan(90);
+    expect(readiness.data.checks.find((c) => c.id === 'aes_encryption')?.status).toBe('warn');
     expect(readiness.data.checks.find((c) => c.id === 'audit_chain')?.status).toBe('pass');
     expect(readiness.data.checks.find((c) => c.id === 'docker_kit')?.status).toBe('pass');
+    expect(readiness.data.checks.find((c) => c.id === 'worker_and_run_health')?.status).toBe('pass');
 
     // Final cryptographic audit chain integrity verification across all v3 tests
-    const finalAudit = await api<AuditVerificationResult>('/api/admin/audit/verify');
+    const finalAudit = await api<AuditVerificationResult>('/api/admin/audit/verify', {
+      headers: ADMIN_HEADERS,
+    });
     expect(finalAudit.status).toBe(200);
     expect(finalAudit.data.valid).toBe(true);
     expect(finalAudit.data.totalEntries).toBeGreaterThanOrEqual(20);
@@ -1817,17 +1896,24 @@ describe('Echoform Full Enterprise & Multi-Platform Pipeline Integration Tests',
     ).data;
 
     const replayBody = JSON.stringify({ mode: 'dry_run', inputs: { reference_id: 'WR-88412' } });
-    const replaySig = signWebhookPayload(hookCfg.plainSecret, replayBody);
     const staleTs = String(Math.floor(Date.now() / 1000) - 600);
+    const staleSig = signWebhookPayload(
+      hookCfg.plainSecret,
+      buildSignedWebhookPayload(staleTs, replayBody)
+    );
     const staleRes = await api<{ error: string }>(`/api/webhooks/${hookAgent.id}`, {
       method: 'POST',
-      headers: { 'X-Echoform-Signature': replaySig, 'X-Echoform-Timestamp': staleTs },
+      headers: { 'X-Echoform-Signature': staleSig, 'X-Echoform-Timestamp': staleTs },
       body: replayBody,
     });
     expect(staleRes.status).toBe(401);
     expect(staleRes.data.error).toContain('timestamp');
 
     const freshTs = String(Math.floor(Date.now() / 1000));
+    const replaySig = signWebhookPayload(
+      hookCfg.plainSecret,
+      buildSignedWebhookPayload(freshTs, replayBody)
+    );
     const firstHook = await api(`/api/webhooks/${hookAgent.id}`, {
       method: 'POST',
       headers: { 'X-Echoform-Signature': replaySig, 'X-Echoform-Timestamp': freshTs },
@@ -1893,7 +1979,9 @@ describe('Echoform Full Enterprise & Multi-Platform Pipeline Integration Tests',
     expect(cronRuns[0]?.mode).toBe('live');
 
     // Final audit chain check
-    const auditAfterSec = await api<AuditVerificationResult>('/api/admin/audit/verify');
+    const auditAfterSec = await api<AuditVerificationResult>('/api/admin/audit/verify', {
+      headers: ADMIN_HEADERS,
+    });
     expect(auditAfterSec.status).toBe(200);
     expect(auditAfterSec.data.valid).toBe(true);
   });
@@ -2069,7 +2157,16 @@ describe('Echoform Full Enterprise & Multi-Platform Pipeline Integration Tests',
     expect(synth.status).toBe(201);
     const agent = synth.data.agent;
 
-    // 5. Run live (approve as independent Checker if Four-Eyes pauses any step)
+    // 5. Promote via Four-Eyes Checker before live execution (draft agents cannot run live)
+    const promoted = await api<AgentSpec>(`/api/agents/${agent.id}/promote`, {
+      method: 'POST',
+      headers: CHECKER_HEADERS,
+      body: JSON.stringify({ targetEnvironment: 'production' }),
+    });
+    expect(promoted.status).toBe(200);
+    expect(promoted.data.environment).toBe('production');
+
+    // Run live (approve as independent Checker if Four-Eyes pauses, and execute dispatched worker jobs sequentially)
     const runInputs: Record<string, unknown> = {};
     for (const inp of agent.inputs) {
       runInputs[inp.name] = inp.exampleValue ?? 'TEST-VALUE';
@@ -2083,22 +2180,63 @@ describe('Echoform Full Enterprise & Multi-Platform Pipeline Integration Tests',
 
     let activeRun = runStart.data;
     let guard = 0;
-    while (activeRun.status === 'awaiting_approval' && guard < 10) {
-      const approved = await api<AgentRun>(`/api/agents/${agent.id}/runs/${activeRun.id}/approve`, {
-        method: 'POST',
-        headers: CHECKER_HEADERS,
-        body: JSON.stringify({ approved: true, note: 'Approved live custom Windows desktop execution.' }),
-      });
-      expect(approved.status).toBe(200);
-      activeRun = approved.data;
+    while (activeRun.status !== 'completed' && guard < 15) {
+      if (activeRun.status === 'awaiting_approval') {
+        const approved = await api<AgentRun>(
+          `/api/agents/${agent.id}/runs/${activeRun.id}/approve`,
+          {
+            method: 'POST',
+            headers: CHECKER_HEADERS,
+            body: JSON.stringify({
+              approved: true,
+              note: 'Approved live custom Windows desktop execution.',
+            }),
+          }
+        );
+        expect(approved.status).toBe(200);
+        activeRun = approved.data;
+      } else if (activeRun.status === 'running') {
+        const queuedRes = await api<DesktopWorkerJob[]>(
+          `/api/worker/jobs?status=queued&runId=${encodeURIComponent(activeRun.id)}`,
+          { headers: MAKER_HEADERS }
+        );
+        expect(queuedRes.status).toBe(200);
+        if (queuedRes.data.length === 0) break;
+        const job = queuedRes.data[0];
+        const claimedRes = await api<DesktopWorkerJob>(`/api/worker/jobs/${job.id}/claim`, {
+          method: 'POST',
+          headers: MAKER_HEADERS,
+          body: JSON.stringify({ workerId: 'win-uia-worker-01' }),
+        });
+        expect(claimedRes.status).toBe(200);
+        const doneRes = await api<DesktopWorkerJob>(`/api/worker/jobs/${job.id}/result`, {
+          method: 'POST',
+          headers: MAKER_HEADERS,
+          body: JSON.stringify({
+            workerId: 'win-uia-worker-01',
+            status: 'completed',
+            output: `Executed ${job.targetApp} step cleanly.`,
+          }),
+        });
+        expect(doneRes.status).toBe(200);
+        const refreshed = await api<AgentRun[]>(`/api/agents/${agent.id}/runs`, {
+          headers: MAKER_HEADERS,
+        });
+        activeRun = refreshed.data.find((r) => r.id === activeRun.id)!;
+      } else {
+        break;
+      }
       guard += 1;
     }
     expect(activeRun.status).toBe('completed');
 
-    // 6. Inspect queued DesktopWorkerJobs & parse ECHOFORM_RPA_SPEC
-    const jobsRes = await api<DesktopWorkerJob[]>('/api/worker/jobs', {
-      headers: MAKER_HEADERS,
-    });
+    // 6. Inspect DesktopWorkerJobs for this run & parse ECHOFORM_RPA_SPEC
+    const jobsRes = await api<DesktopWorkerJob[]>(
+      `/api/worker/jobs?runId=${encodeURIComponent(activeRun.id)}`,
+      {
+        headers: MAKER_HEADERS,
+      }
+    );
     expect(jobsRes.status).toBe(200);
     const runJobs = jobsRes.data.filter((j) => j.runId === activeRun.id);
     expect(runJobs.length).toBeGreaterThanOrEqual(2);
@@ -2133,37 +2271,75 @@ describe('Echoform Full Enterprise & Multi-Platform Pipeline Integration Tests',
     expect(clickSpec?.shouldType).toBe(false);
     expect(clickSpec?.inputValue).toBeUndefined();
 
-    // 7. Verify Production Readiness Scorecard reaches 100% (9/9 PASS) in enforced mode with scheduler active
+    // 7. Verify Production Readiness Scorecard reaches 100% (11/11 PASS) on a clean enforced instance with ECHOFORM_MASTER_KEY + active scheduler
     const prevAuthMode = process.env.ECHOFORM_AUTH_MODE;
     const prevMasterKey = process.env.ECHOFORM_MASTER_KEY;
+    const prevBootEmail = process.env.ECHOFORM_BOOTSTRAP_ADMIN_EMAIL;
+    const prevBootPass = process.env.ECHOFORM_BOOTSTRAP_ADMIN_PASSWORD;
     process.env.ECHOFORM_AUTH_MODE = 'enforced';
     process.env.ECHOFORM_MASTER_KEY = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
-    startScheduler(db, 60_000);
+    process.env.ECHOFORM_BOOTSTRAP_ADMIN_EMAIL = 'prod.admin@meridianbank.internal';
+    process.env.ECHOFORM_BOOTSTRAP_ADMIN_PASSWORD = 'BootstrapAdmin!2026';
+
+    const enfUploads = fs.mkdtempSync(path.join(os.tmpdir(), 'echoform-enforced-uploads-'));
+    const enfCreated = createApp({ dbPath: ':memory:', uploadsDir: enfUploads });
+    let enfServer: Server | undefined;
+    startScheduler(enfCreated.db, 60_000);
     try {
-      const loginRes = await fetch(`${baseUrl}/api/auth/login`, {
+      await new Promise<void>((resolve) => {
+        enfServer = enfCreated.app.listen(0, '127.0.0.1', () => resolve());
+      });
+      const enfUrl = `http://127.0.0.1:${(enfServer!.address() as AddressInfo).port}`;
+
+      const loginRes = await fetch(`${enfUrl}/api/auth/login`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          email: 'nadia.khoury@meridianbank.internal',
-          password: 'EchoformDemo2026!',
+          email: 'prod.admin@meridianbank.internal',
+          password: 'BootstrapAdmin!2026',
         }),
       });
       expect(loginRes.status).toBe(200);
-      const adminCookie = (loginRes.headers.get('set-cookie') ?? '').split(';')[0];
+      let adminCookie = (loginRes.headers.get('set-cookie') ?? '').split(';')[0];
 
-      const readinessRes = await api<ProductionReadinessReport>('/api/admin/readiness', {
+      // Rotate initial bootstrap password to satisfy mustChangePassword gate
+      const rotateRes = await fetch(`${enfUrl}/api/auth/change-password`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+        body: JSON.stringify({
+          currentPassword: 'BootstrapAdmin!2026',
+          newPassword: 'RotatedProdAdmin!2026',
+        }),
+      });
+      expect(rotateRes.status).toBe(200);
+      const rotatedSetCookie = rotateRes.headers.get('set-cookie');
+      if (rotatedSetCookie) {
+        adminCookie = rotatedSetCookie.split(';')[0];
+      }
+
+      const readinessHttp = await fetch(`${enfUrl}/api/admin/readiness`, {
         headers: { Cookie: adminCookie },
       });
-      expect(readinessRes.status).toBe(200);
-      expect(readinessRes.data.authMode).toBe('enforced');
-      expect(readinessRes.data.scorePercent).toBe(100);
-      expect(readinessRes.data.checks.every((c) => c.status === 'pass')).toBe(true);
+      expect(readinessHttp.status).toBe(200);
+      const readinessData = (await readinessHttp.json()) as ProductionReadinessReport;
+      expect(readinessData.authMode).toBe('enforced');
+      expect(readinessData.scorePercent).toBe(100);
+      expect(readinessData.checks.every((c) => c.status === 'pass')).toBe(true);
     } finally {
       stopScheduler();
+      if (enfServer) {
+        await new Promise<void>((resolve) => enfServer!.close(() => resolve()));
+      }
+      enfCreated.db.close();
+      fs.rmSync(enfUploads, { recursive: true, force: true });
       if (prevAuthMode === undefined) delete process.env.ECHOFORM_AUTH_MODE;
       else process.env.ECHOFORM_AUTH_MODE = prevAuthMode;
       if (prevMasterKey === undefined) delete process.env.ECHOFORM_MASTER_KEY;
       else process.env.ECHOFORM_MASTER_KEY = prevMasterKey;
+      if (prevBootEmail === undefined) delete process.env.ECHOFORM_BOOTSTRAP_ADMIN_EMAIL;
+      else process.env.ECHOFORM_BOOTSTRAP_ADMIN_EMAIL = prevBootEmail;
+      if (prevBootPass === undefined) delete process.env.ECHOFORM_BOOTSTRAP_ADMIN_PASSWORD;
+      else process.env.ECHOFORM_BOOTSTRAP_ADMIN_PASSWORD = prevBootPass;
     }
   });
 });

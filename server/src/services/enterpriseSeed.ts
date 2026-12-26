@@ -4,6 +4,7 @@ import type {
   SecurityGovernanceConfig,
 } from '@cloner/shared';
 import type { ClonerDatabase } from '../db/database.js';
+import { getAuthMode } from './actorContext.js';
 import { appendAudit } from './auditService.js';
 import { hashPassword } from './cryptoService.js';
 
@@ -426,49 +427,93 @@ export function ensureEnterpriseSeeded(db: ClonerDatabase): void {
     resetLiveSandbox(db);
   }
 
-  // 5. Seed 4 Enterprise Demo Users (scrypt password hashed) if empty
+  // 5. Provision users: demo personas ONLY in loopback demo_hybrid; bootstrap admin required in enforced mode
+  const authMode = getAuthMode();
+  let usersSeeded = 0;
   if (db.countUsers() === 0) {
-    const demoUsers = [
-      {
-        id: 'usr_maya_chen',
-        email: 'maya.chen@meridianbank.internal',
-        name: 'Maya Chen',
-        role: 'maker' as const,
-        title: 'Senior Wire Operations Analyst',
-        department: 'Global Treasury & Settlements',
-      },
-      {
-        id: 'usr_david_alvarez',
-        email: 'david.alvarez@meridianbank.internal',
-        name: 'David Alvarez',
-        role: 'checker' as const,
-        title: 'VP, Treasury Operations Control',
-        department: 'Operations Risk & Dual Control',
-      },
-      {
-        id: 'usr_nadia_khoury',
-        email: 'nadia.khoury@meridianbank.internal',
-        name: 'Nadia Khoury',
-        role: 'admin' as const,
-        title: 'Enterprise Automation & InfoSec Lead',
-        department: 'Platform Security & Connectors',
-      },
-      {
-        id: 'usr_robert_patel',
-        email: 'robert.patel@meridianbank.internal',
-        name: 'Robert Patel',
-        role: 'auditor' as const,
-        title: 'Internal Audit & Compliance Officer',
-        department: 'Enterprise Risk & Audit',
-      },
-    ];
+    if (authMode === 'demo_hybrid') {
+      const demoUsers = [
+        {
+          id: 'usr_maya_chen',
+          email: 'maya.chen@meridianbank.internal',
+          name: 'Maya Chen',
+          role: 'maker' as const,
+          title: 'Senior Wire Operations Analyst',
+          department: 'Global Treasury & Settlements',
+        },
+        {
+          id: 'usr_david_alvarez',
+          email: 'david.alvarez@meridianbank.internal',
+          name: 'David Alvarez',
+          role: 'checker' as const,
+          title: 'VP, Treasury Operations Control',
+          department: 'Operations Risk & Dual Control',
+        },
+        {
+          id: 'usr_nadia_khoury',
+          email: 'nadia.khoury@meridianbank.internal',
+          name: 'Nadia Khoury',
+          role: 'admin' as const,
+          title: 'Enterprise Automation & InfoSec Lead',
+          department: 'Platform Security & Connectors',
+        },
+        {
+          id: 'usr_robert_patel',
+          email: 'robert.patel@meridianbank.internal',
+          name: 'Robert Patel',
+          role: 'auditor' as const,
+          title: 'Internal Audit & Compliance Officer',
+          department: 'Enterprise Risk & Audit',
+        },
+      ];
 
-    for (const user of demoUsers) {
+      for (const user of demoUsers) {
+        db.createUser({
+          ...user,
+          passwordHash: hashPassword('EchoformDemo2026!'),
+          active: true,
+          mustChangePassword: false,
+        });
+      }
+      usersSeeded = demoUsers.length;
+    } else {
+      const bootstrapEmail = process.env.ECHOFORM_BOOTSTRAP_ADMIN_EMAIL?.trim().toLowerCase() ?? '';
+      const bootstrapPassword = process.env.ECHOFORM_BOOTSTRAP_ADMIN_PASSWORD ?? '';
+      if (!bootstrapEmail || !bootstrapPassword) {
+        throw new Error(
+          '[Echoform Security] FATAL: Cannot start in enforced auth mode with an empty users table. Set ECHOFORM_BOOTSTRAP_ADMIN_EMAIL and ECHOFORM_BOOTSTRAP_ADMIN_PASSWORD (min 12 characters) to provision the initial administrator account.'
+        );
+      }
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(bootstrapEmail)) {
+        throw new Error(
+          '[Echoform Security] FATAL: ECHOFORM_BOOTSTRAP_ADMIN_EMAIL must be a valid email address.'
+        );
+      }
+      if (bootstrapPassword.length < 12) {
+        throw new Error(
+          '[Echoform Security] FATAL: ECHOFORM_BOOTSTRAP_ADMIN_PASSWORD must be at least 12 characters long.'
+        );
+      }
+
       db.createUser({
-        ...user,
-        passwordHash: hashPassword('EchoformDemo2026!'),
+        id: 'usr_bootstrap_admin',
+        email: bootstrapEmail,
+        name: process.env.ECHOFORM_BOOTSTRAP_ADMIN_NAME?.trim() || 'Platform Administrator',
+        passwordHash: hashPassword(bootstrapPassword),
+        role: 'admin',
+        title: 'Initial Platform Administrator',
+        department: 'Platform Security',
         active: true,
+        mustChangePassword: true,
       });
+      usersSeeded = 1;
+    }
+  } else if (authMode === 'enforced') {
+    const demoAdmin = db.getUserByEmail('nadia.khoury@meridianbank.internal');
+    if (demoAdmin?.active && !process.env.VITEST && process.env.NODE_ENV !== 'test') {
+      console.warn(
+        '[Echoform Security] WARNING: Active demo admin account (nadia.khoury@meridianbank.internal) detected in enforced mode. Deactivate or rotate credentials immediately via Admin API.'
+      );
     }
   }
 
@@ -481,16 +526,18 @@ export function ensureEnterpriseSeeded(db: ClonerDatabase): void {
       appSource: 'admin',
       action: 'control_plane.initialized',
       resourceType: 'security',
-      resourceId: 'meridianbank.internal',
+      resourceId: authMode === 'demo_hybrid' ? 'meridianbank.internal' : 'enterprise_control_plane',
       summary:
-        'Echoform Control Plane Initialized — 7 enterprise connectors (including Live MCP JSON-RPC Server), 5 governance policies, 4 RBAC users, AES-256-GCM encryption, and live Meridian Bank sandbox provisioned.',
+        authMode === 'demo_hybrid'
+          ? 'Echoform Control Plane Initialized (demo_hybrid loopback) — 7 connectors, 5 governance policies, 4 demo RBAC users, AES-256-GCM encryption, and live sandbox provisioned.'
+          : 'Echoform Control Plane Initialized (enforced mode) — governance policies, AES-256-GCM encryption, and bootstrap administrator (mustChangePassword=true) provisioned.',
       outcome: 'success',
       metadata: {
-        tenant: 'meridianbank.internal',
+        authMode,
         connectorsSeeded: 7,
         policiesSeeded: 5,
-        usersSeeded: 4,
-        sandboxScenario: 'meridian_bank_wire_ops',
+        usersSeeded,
+        bootstrapMustChangePassword: authMode === 'enforced' && usersSeeded === 1,
       },
     });
   }

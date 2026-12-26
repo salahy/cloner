@@ -9,6 +9,9 @@ export interface IsolatedTransformParams {
   timeoutMs?: number;
 }
 
+const MAX_USER_CODE_BYTES = 64 * 1024;
+const MAX_PAYLOAD_JSON_BYTES = 5 * 1024 * 1024;
+
 const WORKER_SCRIPT = `
 'use strict';
 const { parentPort, workerData } = require('node:worker_threads');
@@ -20,13 +23,16 @@ try {
   });
   const wrappedSource = [
     '"use strict";',
-    'const input = JSON.parse(' + JSON.stringify(workerData.inputJson) + ');',
-    'const context = JSON.parse(' + JSON.stringify(workerData.contextJson) + ');',
-    'const params = JSON.parse(' + JSON.stringify(workerData.paramsJson) + ');',
-    'const __transformResult = (function() {',
+    '(function() {',
+    '  const __safeStringify = JSON.stringify;',
+    '  const input = JSON.parse(' + JSON.stringify(workerData.inputJson) + ');',
+    '  const context = JSON.parse(' + JSON.stringify(workerData.contextJson) + ');',
+    '  const params = JSON.parse(' + JSON.stringify(workerData.paramsJson) + ');',
+    '  const __transformResult = (function(input, context, params) {',
     workerData.userCode,
+    '  })(input, context, params);',
+    '  return __safeStringify(__transformResult === undefined ? null : __transformResult);',
     '})();',
-    'JSON.stringify(__transformResult === undefined ? null : __transformResult);',
   ].join('\\n');
 
   const script = new vm.Script(wrappedSource, {
@@ -53,11 +59,18 @@ const CODE_RANGE_MB = 16;
 
 /**
  * Runs untrusted code.transform JavaScript inside a short-lived Node Worker thread
- * with strict V8 heap caps (64 MB old gen) plus an inner zero-global node:vm context.
+ * with an empty environment (`env: {}`), strict V8 heap caps (64 MB old gen),
+ * and an inner zero-global node:vm context (`codeGeneration: { strings: false, wasm: false }`).
  * Memory bombs and infinite loops terminate the isolated worker without affecting
- * the Echoform control plane process.
+ * the Echoform control plane process or exposing host environment secrets.
  */
 export function runIsolatedTransform(params: IsolatedTransformParams): Promise<unknown> {
+  if (typeof params.userCode !== 'string' || Buffer.byteLength(params.userCode, 'utf8') > MAX_USER_CODE_BYTES) {
+    return Promise.reject(
+      new Error(`Transform code exceeds maximum allowed size (${MAX_USER_CODE_BYTES} bytes).`)
+    );
+  }
+
   const vmTimeoutMs = Math.max(100, Math.min(5_000, params.timeoutMs ?? 500));
   const watchdogMs = Math.max(750, vmTimeoutMs + 250);
 
@@ -68,6 +81,15 @@ export function runIsolatedTransform(params: IsolatedTransformParams): Promise<u
     inputJson = JSON.stringify(params.inputs ?? {});
     contextJson = JSON.stringify(params.stepOutputs ?? {});
     paramsJson = JSON.stringify(params.paramsData ?? {});
+    const totalPayloadBytes =
+      Buffer.byteLength(inputJson, 'utf8') +
+      Buffer.byteLength(contextJson, 'utf8') +
+      Buffer.byteLength(paramsJson, 'utf8');
+    if (totalPayloadBytes > MAX_PAYLOAD_JSON_BYTES) {
+      return Promise.reject(
+        new Error(`Transform inputs exceed maximum allowed size (${MAX_PAYLOAD_JSON_BYTES} bytes).`)
+      );
+    }
   } catch (err) {
     return Promise.reject(
       new Error(
@@ -80,6 +102,8 @@ export function runIsolatedTransform(params: IsolatedTransformParams): Promise<u
     let settled = false;
     const worker = new Worker(WORKER_SCRIPT, {
       eval: true,
+      env: {},
+      execArgv: [],
       workerData: {
         userCode: params.userCode,
         inputJson,

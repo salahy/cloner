@@ -12,14 +12,14 @@ import {
   XCircle,
 } from 'lucide-react';
 import type { ActiveOperator, PendingApprovalItem } from '@cloner/shared';
-import { api } from '../api/client';
+import { api, isDemoAuthMode } from '../api/client';
 
 export interface ApprovalQueueViewProps {
   pendingApprovals: PendingApprovalItem[];
   loading: boolean;
   activeOperator: ActiveOperator;
   fourEyesEnforced: boolean;
-  onSwitchToChecker: () => void;
+  onSwitchToChecker?: () => void;
   onDecisionCompleted: () => Promise<void> | void;
   onRefresh: () => Promise<void> | void;
   onOpenAgent: (agentId: string) => void;
@@ -69,12 +69,18 @@ export function ApprovalQueueView({
     setDecidingRunId(item.runId);
     try {
       const note = notesByRunId[item.runId]?.trim() || undefined;
-      const updatedRun = await api.decideApproval(item.agentId, item.runId, {
-        approved,
-        note,
-        approverRole: activeOperator.role,
-        approverName: activeOperator.name,
-      });
+      const updatedRun = await api.decideApproval(
+        item.agentId,
+        item.runId,
+        isDemoAuthMode()
+          ? {
+              approved,
+              note,
+              approverRole: activeOperator.role,
+              approverName: activeOperator.name,
+            }
+          : { approved, note }
+      );
 
       setNotesByRunId((prev) => {
         const next = { ...prev };
@@ -183,15 +189,17 @@ export function ApprovalQueueView({
             </div>
           </div>
 
-          <button
-            id="btn-switch-to-checker-queue"
-            type="button"
-            className="btn btn-primary"
-            onClick={onSwitchToChecker}
-          >
-            <UserCheck size={15} />
-            Switch to VP Checker (David Alvarez)
-          </button>
+          {onSwitchToChecker && (
+            <button
+              id="btn-switch-to-checker-queue"
+              type="button"
+              className="btn btn-primary"
+              onClick={onSwitchToChecker}
+            >
+              <UserCheck size={15} />
+              Switch to VP Checker (Demo)
+            </button>
+          )}
         </div>
       )}
 
@@ -424,7 +432,7 @@ export function ApprovalQueueView({
                   </div>
 
                   <div className="stage-actions">
-                    {sameOperatorViolation && (
+                    {sameOperatorViolation && onSwitchToChecker && (
                       <button
                         type="button"
                         className="btn btn-sm"

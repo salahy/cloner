@@ -247,7 +247,14 @@ pre,
 .input:focus,
 .textarea:focus,
 .select:focus {
-  outline: none;
+  border-color: var(--ink-primary);
+}
+
+.input:focus-visible,
+.textarea:focus-visible,
+.select:focus-visible {
+  outline: 2px solid var(--ink-primary);
+  outline-offset: 2px;
   border-color: var(--ink-primary);
 }
 
@@ -389,5 +396,16 @@ pre,
     left: 16px;
     right: 16px;
     bottom: 80px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
   }
 }

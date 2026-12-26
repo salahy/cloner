@@ -41,16 +41,50 @@
     ],
     "extraResources": [
       {
+        "from": "../shared/package.json",
+        "to": "shared/package.json"
+      },
+      {
         "from": "../shared/dist",
         "to": "shared/dist"
       },
       {
+        "from": "../server/package.json",
+        "to": "server/package.json"
+      },
+      {
         "from": "../server/dist",
-        "to": "server/dist"
+        "to": "server/dist",
+        "filter": [
+          "**/*",
+          "!__tests__/**",
+          "!.echoform-build-head"
+        ]
       },
       {
         "from": "../web/dist",
         "to": "web/dist"
+      },
+      {
+        "from": "../node_modules",
+        "to": "node_modules",
+        "filter": [
+          "**/*",
+          "!**/.cache/**",
+          "!typescript/**",
+          "!vite/**",
+          "!vitest/**",
+          "!@vitest/**",
+          "!esbuild/**",
+          "!@esbuild/**",
+          "!oxlint/**",
+          "!@oxlint/**",
+          "!react/**",
+          "!react-dom/**",
+          "!@types/**",
+          "!tsx/**",
+          "!concurrently/**"
+        ]
       }
     ],
     "mac": {

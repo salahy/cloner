@@ -11,6 +11,7 @@ import { generateWebhookSecret, signWebhookPayload } from '../services/cryptoSer
 import { exportAgentSpec } from '../services/exporter.js';
 import { addKnowledgeDocument, chatWithAgent } from '../services/knowledgeService.js';
 import {
+  buildSignedWebhookPayload,
   fireScheduledAgentNow,
   verifyAndTriggerWebhook,
 } from '../services/triggerEngine.js';
@@ -22,6 +23,69 @@ import {
 function paramStr(val: string | string[] | undefined): string {
   return Array.isArray(val) ? (val[0] ?? '') : (val ?? '');
 }
+
+const agentCapabilityEnum = z.enum([
+  'email.read',
+  'email.send',
+  'browser.automate',
+  'spreadsheet.ops',
+  'http.request',
+  'fs.read_write',
+  'desktop.action',
+  'mobile.action',
+  'llm.reason',
+  'notify.user',
+  'schedule.cron',
+  'mcp.call',
+  'agent.delegate',
+  'knowledge.search',
+  'memory.ops',
+  'code.transform',
+]);
+
+const blueprintStepSchema = z
+  .object({
+    id: z.string().trim().min(1).max(120),
+    order: z.number().int().min(1).max(200),
+    title: z.string().trim().min(1).max(240),
+    description: z.string().max(4000).default(''),
+    capability: agentCapabilityEnum,
+    actionParams: z.record(z.string(), z.unknown()).default({}),
+    condition: z.string().max(1000).optional(),
+    requiresHumanApproval: z.boolean().default(false),
+    approvalPrompt: z.string().max(1000).optional(),
+    onError: z.enum(['retry', 'ask_human', 'skip', 'abort']).default('abort'),
+    maxRetries: z.number().int().min(0).max(5).default(1),
+    connectorId: z.string().max(120).optional(),
+  })
+  .strict();
+
+const detectedVariableSchema = z
+  .object({
+    name: z.string().trim().min(1).max(120),
+    label: z.string().trim().min(1).max(200),
+    type: z.enum(['string', 'email', 'url', 'number', 'boolean', 'secret', 'file', 'list']),
+    description: z.string().max(2000).default(''),
+    exampleValue: z.string().max(2000).optional(),
+    required: z.boolean().default(true),
+    source: z.enum(['visual', 'voice', 'interview', 'inferred']).default('inferred'),
+  })
+  .strict();
+
+const toolBindingSchema = z
+  .object({
+    id: z.string().trim().min(1).max(120),
+    name: z.string().trim().min(1).max(200),
+    capability: agentCapabilityEnum,
+    description: z.string().max(2000).default(''),
+    configSchema: z.record(z.string(), z.string()).default({}),
+    requiresApproval: z.boolean().default(false),
+    status: z
+      .enum(['ready', 'needs_config', 'simulated', 'connector_bound', 'sandbox_live'])
+      .default('ready'),
+    connectorId: z.string().max(120).optional(),
+  })
+  .strict();
 
 const synthesizeSchema = z.object({
   customName: z.string().trim().max(120).optional(),
@@ -71,10 +135,10 @@ const updateAgentSchema = z
       })
       .strict()
       .optional(),
-    inputs: z.array(z.record(z.string(), z.unknown())).optional(),
-    tools: z.array(z.record(z.string(), z.unknown())).optional(),
-    blueprint: z.array(z.record(z.string(), z.unknown())).optional(),
-    guardrails: z.array(z.string().max(2000)).optional(),
+    inputs: z.array(detectedVariableSchema).max(50).optional(),
+    tools: z.array(toolBindingSchema).max(50).optional(),
+    blueprint: z.array(blueprintStepSchema).min(1).max(100).optional(),
+    guardrails: z.array(z.string().max(2000)).max(50).optional(),
     edgeCaseRules: z
       .array(
         z
@@ -84,10 +148,21 @@ const updateAgentSchema = z
           })
           .strict()
       )
+      .max(50)
       .optional(),
-    successCriteria: z.array(z.string().max(2000)).optional(),
+    successCriteria: z.array(z.string().max(2000)).max(50).optional(),
   })
   .strict();
+
+const MATERIAL_PATCH_KEYS = [
+  'blueprint',
+  'tools',
+  'inputs',
+  'systemPrompt',
+  'guardrails',
+  'edgeCaseRules',
+  'trigger',
+] as const;
 
 const promoteAgentSchema = z.object({
   targetEnvironment: z.enum(['draft', 'staging', 'production']),
@@ -174,6 +249,7 @@ export function createAgentsRouter(db: ClonerDatabase): Router {
       }
 
       const created = createUniversalAgent(db, parsed.data, actor);
+      db.setAgentCreatorId(created.id, actor.id);
       res.status(201).json(created);
     } catch (err) {
       next(err);
@@ -276,13 +352,20 @@ export function createAgentsRouter(db: ClonerDatabase): Router {
     }
   });
 
-  // PATCH /api/agents/:agentId (strictly excludes environment/approvedBy/createdBy/id)
+  // PATCH /api/agents/:agentId (strictly excludes environment/approvedBy/createdBy/id;
+  // material edits demote staging/production agents back to draft and clear approvedBy)
   router.patch('/:agentId', (req, res, next) => {
     try {
       const actor = resolveVerifiedActor(req, db);
       forbidAuditorRole(actor, db, 'update agent definitions');
 
       const agentId = paramStr(req.params.agentId);
+      const existing = db.getAgent(agentId);
+      if (!existing) {
+        res.status(404).json({ error: 'Agent not found' });
+        return;
+      }
+
       const parsed = updateAgentSchema.safeParse(req.body ?? {});
       if (!parsed.success) {
         res.status(400).json({
@@ -293,14 +376,50 @@ export function createAgentsRouter(db: ClonerDatabase): Router {
         return;
       }
 
-      const updated = db.updateAgent(
-        agentId,
-        parsed.data as unknown as Partial<import('@cloner/shared').AgentSpec>
+      const changedMaterialFields = MATERIAL_PATCH_KEYS.filter(
+        (k) => parsed.data[k] !== undefined
       );
+      const shouldDemote =
+        changedMaterialFields.length > 0 && existing.environment !== 'draft';
+
+      const patchPayload: Partial<import('@cloner/shared').AgentSpec> & { createdById?: string } = {
+        ...(parsed.data as unknown as Partial<import('@cloner/shared').AgentSpec>),
+        ...(shouldDemote
+          ? {
+              environment: 'draft',
+              approvedBy: undefined,
+              createdBy: actor.name,
+              createdById: actor.id,
+            }
+          : {}),
+      };
+
+      const updated = db.updateAgent(agentId, patchPayload);
       if (!updated) {
         res.status(404).json({ error: 'Agent not found' });
         return;
       }
+
+      if (shouldDemote) {
+        appendAudit(db, {
+          actorId: actor.id,
+          actorName: actor.name,
+          actorRole: actor.role,
+          appSource: 'workforce',
+          action: 'agent.demoted_on_edit',
+          resourceType: 'agent',
+          resourceId: updated.id,
+          summary: `Material edit (${changedMaterialFields.join(', ')}) by ${actor.name} reset "${updated.name}" from ${existing.environment.toUpperCase()} → DRAFT and cleared prior production approval.`,
+          outcome: 'warning',
+          metadata: {
+            previousEnvironment: existing.environment,
+            previousApprovedBy: existing.approvedBy,
+            changedMaterialFields,
+            version: updated.version,
+          },
+        });
+      }
+
       res.json(updated);
     } catch (err) {
       next(err);
@@ -331,15 +450,17 @@ export function createAgentsRouter(db: ClonerDatabase): Router {
       const targetEnv = parsed.data.targetEnvironment;
       const securityConfig = db.getSecurityConfig();
       const promoPolicy = db.getPolicy('pol_prod_promotion');
+      const requireFourEyes =
+        securityConfig.fourEyesEnforced ||
+        Boolean(promoPolicy?.enabled && promoPolicy.requireFourEyes);
 
-      // Enforce Four-Eyes Separation of Duties when promoting to Production
-      if (
-        targetEnv === 'production' &&
-        (securityConfig.fourEyesEnforced || promoPolicy?.requireFourEyes)
-      ) {
+      // Enforce Four-Eyes Separation of Duties when promoting to Production (ID-based, NO admin self-promotion exemption)
+      if (targetEnv === 'production' && requireFourEyes) {
         const forbiddenRole = actor.role === 'maker' || actor.role === 'auditor';
-        const isSelfPromotion =
-          Boolean(agent.createdBy) && actor.name === agent.createdBy && actor.role !== 'admin';
+        const createdById = db.getAgentCreatedById(agentId);
+        const isSelfPromotion = createdById
+          ? actor.id === createdById
+          : Boolean(agent.createdBy) && actor.name === agent.createdBy;
 
         if (forbiddenRole || isSelfPromotion) {
           const msg = `Four-Eyes Promotion Gate: ${actor.name} (${actor.role}) cannot promote "${agent.name}" to Production. Switch to an independent Checker or Admin to approve production release.`;
@@ -357,6 +478,8 @@ export function createAgentsRouter(db: ClonerDatabase): Router {
               fromEnvironment: agent.environment,
               targetEnvironment: targetEnv,
               createdBy: agent.createdBy,
+              createdById,
+              attemptedById: actor.id,
             },
           });
           res.status(403).json({ error: msg });
@@ -477,9 +600,7 @@ export function createAgentsRouter(db: ClonerDatabase): Router {
           res.status(err.status).json({ error: err.message });
           return;
         }
-        const message = err instanceof Error ? err.message : 'Unable to process approval';
-        const status = message.includes('not found') ? 404 : 400;
-        res.status(status).json({ error: message });
+        next(err);
       }
     } catch (err) {
       next(err);
@@ -816,13 +937,15 @@ export function createAgentsRouter(db: ClonerDatabase): Router {
       }
 
       const tsSec = String(Math.floor(Date.now() / 1000));
+      // Test endpoint is strictly dry_run only (never honors mode='live' from caller)
       const payloadObj: Record<string, unknown> = {
-        mode: parsed.data.mode ?? 'dry_run',
+        mode: 'dry_run',
         inputs: parsed.data.body ?? {},
         testTimestamp: Date.now(),
+        testNonce: `${Date.now()}_${Math.random().toString(36).slice(2, 10)}`,
       };
       const rawJson = JSON.stringify(payloadObj);
-      const signature = signWebhookPayload(secret, rawJson);
+      const signature = signWebhookPayload(secret, buildSignedWebhookPayload(tsSec, rawJson));
 
       try {
         const result = await verifyAndTriggerWebhook(
@@ -831,7 +954,8 @@ export function createAgentsRouter(db: ClonerDatabase): Router {
           rawJson,
           payloadObj,
           signature,
-          tsSec
+          tsSec,
+          { forceDryRun: true, initiatorActor: actor }
         );
         res.json(result);
       } catch (err) {
