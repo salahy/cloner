@@ -1,12 +1,14 @@
+import { spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import dns from 'node:dns';
 import fs from 'node:fs';
 import type { Server } from 'node:http';
-import type { AddressInfo } from 'node:net';
+import net, { type AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import type { DatabaseSync } from 'node:sqlite';
+import express from 'express';
 import { afterAll, afterEach, describe, expect, it } from 'vitest';
+import type { ProductionReadinessReport, WorkerTokenSummary } from '@cloner/shared';
 import { createApp } from '../app.js';
 import { ClonerDatabase } from '../db/database.js';
 import { verifyOidcIdToken, type JwkKey } from '../routes/auth.js';
@@ -26,12 +28,22 @@ import {
   verifyPassword,
   verifySessionToken,
 } from '../services/cryptoService.js';
-import { runIsolatedTransform } from '../services/sandboxWorker.js';
+import {
+  RedisStore,
+  disconnectSharedRedisStore,
+  getRedisStoreHealth,
+} from '../services/redisStore.js';
+import {
+  getSandboxPermissionFlag,
+  runIsolatedTransform,
+} from '../services/sandboxWorker.js';
 import {
   LoginLockoutTracker,
   assertSafeOutboundUrl,
   assertSafeOutboundUrlAsync,
+  createRateLimiter,
 } from '../services/securityMiddleware.js';
+import { buildProductionReadinessReport } from '../services/triggerEngine.js';
 
 interface EnvSnapshot {
   ECHOFORM_AUTH_MODE?: string;
@@ -43,6 +55,9 @@ interface EnvSnapshot {
   ECHOFORM_BOOTSTRAP_ADMIN_EMAIL?: string;
   ECHOFORM_BOOTSTRAP_ADMIN_PASSWORD?: string;
   ECHOFORM_AUDIT_HMAC_KEY?: string;
+  ECHOFORM_ALLOW_COOKIE_WORKER_AUTH?: string;
+  ECHOFORM_TRUST_PROXY?: string;
+  REDIS_URL?: string;
 }
 
 function captureEnv(): EnvSnapshot {
@@ -56,10 +71,14 @@ function captureEnv(): EnvSnapshot {
     ECHOFORM_BOOTSTRAP_ADMIN_EMAIL: process.env.ECHOFORM_BOOTSTRAP_ADMIN_EMAIL,
     ECHOFORM_BOOTSTRAP_ADMIN_PASSWORD: process.env.ECHOFORM_BOOTSTRAP_ADMIN_PASSWORD,
     ECHOFORM_AUDIT_HMAC_KEY: process.env.ECHOFORM_AUDIT_HMAC_KEY,
+    ECHOFORM_ALLOW_COOKIE_WORKER_AUTH: process.env.ECHOFORM_ALLOW_COOKIE_WORKER_AUTH,
+    ECHOFORM_TRUST_PROXY: process.env.ECHOFORM_TRUST_PROXY,
+    REDIS_URL: process.env.REDIS_URL,
   };
 }
 
-function restoreEnv(snap: EnvSnapshot): void {
+async function restoreEnv(snap: EnvSnapshot): Promise<void> {
+  await disconnectSharedRedisStore();
   for (const [key, value] of Object.entries(snap)) {
     if (value === undefined) {
       delete process.env[key];
@@ -90,12 +109,12 @@ function makeJwt(
 describe('Echoform Security Hardening Verification Suite', () => {
   const baseEnv = captureEnv();
 
-  afterEach(() => {
-    restoreEnv(baseEnv);
+  afterEach(async () => {
+    await restoreEnv(baseEnv);
   });
 
-  afterAll(() => {
-    restoreEnv(baseEnv);
+  afterAll(async () => {
+    await restoreEnv(baseEnv);
   });
 
   // =========================================================================
@@ -147,26 +166,26 @@ describe('Echoform Security Hardening Verification Suite', () => {
 
     try {
       // Must refuse to start in enforced mode with empty users table & no bootstrap env vars
-      expect(() =>
+      await expect(
         createApp({ dbPath: ':memory:', uploadsDir: tempUploads })
-      ).toThrow(/ECHOFORM_BOOTSTRAP_ADMIN_EMAIL/);
+      ).rejects.toThrow(/ECHOFORM_BOOTSTRAP_ADMIN_EMAIL/);
 
       // Weak bootstrap password (< 12 chars) must also fail
       process.env.ECHOFORM_BOOTSTRAP_ADMIN_EMAIL = 'secadmin@bank.example';
       process.env.ECHOFORM_BOOTSTRAP_ADMIN_PASSWORD = 'short';
-      expect(() =>
+      await expect(
         createApp({ dbPath: ':memory:', uploadsDir: tempUploads })
-      ).toThrow(/at least 12 characters/);
+      ).rejects.toThrow(/at least 12 characters/);
 
       // Valid bootstrap admin credentials succeed
       process.env.ECHOFORM_BOOTSTRAP_ADMIN_PASSWORD = 'InitBootstrap#2026!';
-      const created = createApp({ dbPath: ':memory:', uploadsDir: tempUploads });
+      const created = await createApp({ dbPath: ':memory:', uploadsDir: tempUploads });
       db = created.db;
 
       // Demo accounts MUST NOT exist in enforced mode
-      expect(db.getUserByEmail('nadia.khoury@meridianbank.internal')).toBeNull();
-      expect(db.getUserByEmail('maya.chen@meridianbank.internal')).toBeNull();
-      const bootstrapRecord = db.getUserByEmail('secadmin@bank.example');
+      expect(await db.getUserByEmail('nadia.khoury@meridianbank.internal')).toBeNull();
+      expect(await db.getUserByEmail('maya.chen@meridianbank.internal')).toBeNull();
+      const bootstrapRecord = await db.getUserByEmail('secadmin@bank.example');
       expect(bootstrapRecord).not.toBeNull();
       expect(bootstrapRecord?.role).toBe('admin');
       expect(bootstrapRecord?.mustChangePassword).toBe(true);
@@ -297,7 +316,7 @@ describe('Echoform Security Hardening Verification Suite', () => {
         }),
       });
       expect(settingsRes.status).toBe(200);
-      const latestAudits = db.listAuditLogs(10);
+      const latestAudits = await db.listAuditLogs(10);
       const settingsAudit = latestAudits.find((a) => a.action === 'settings.updated');
       expect(settingsAudit).toBeDefined();
       expect(JSON.stringify(settingsAudit)).not.toContain('AIzaSySuperSecretValueShouldNeverAudit123');
@@ -404,7 +423,7 @@ describe('Echoform Security Hardening Verification Suite', () => {
       if (server) {
         await new Promise<void>((resolve) => server!.close(() => resolve()));
       }
-      db?.close();
+      await db?.close();
       fs.rmSync(tempUploads, { recursive: true, force: true });
     }
   });
@@ -422,7 +441,7 @@ describe('Echoform Security Hardening Verification Suite', () => {
     fs.mkdirSync(uploadsDir, { recursive: true });
     fs.mkdirSync(escapedDir, { recursive: true });
 
-    const created = createApp({ dbPath: ':memory:', uploadsDir });
+    const created = await createApp({ dbPath: ':memory:', uploadsDir });
     let server: Server | undefined;
 
     try {
@@ -560,7 +579,7 @@ describe('Echoform Security Hardening Verification Suite', () => {
       if (server) {
         await new Promise<void>((resolve) => server!.close(() => resolve()));
       }
-      created.db.close();
+      await created.db.close();
       fs.rmSync(tempRoot, { recursive: true, force: true });
     }
   });
@@ -682,14 +701,14 @@ describe('Echoform Security Hardening Verification Suite', () => {
   // 6. Audit Chain v2 (Keyed HMAC over ALL fields incl. actorName & metadata)
   //    + SQLite append-only triggers
   // =========================================================================
-  it('signs audit logs with keyed HMAC-SHA256 v2 covering actorName & metadata and blocks SQLite UPDATE/DELETE via triggers', () => {
+  it('signs audit logs with keyed HMAC-SHA256 v2 covering actorName & metadata and blocks SQLite UPDATE/DELETE via triggers', async () => {
     process.env.ECHOFORM_AUTH_MODE = 'demo_hybrid';
     process.env.HOST = '127.0.0.1';
     process.env.ECHOFORM_AUDIT_HMAC_KEY = 'audit-key-one-secret';
 
-    const db = new ClonerDatabase({ dbPath: ':memory:' });
+    const db = await ClonerDatabase.open({ dbPath: ':memory:' });
     try {
-      const entry = appendAudit(db, {
+      const entry = await appendAudit(db, {
         actorId: 'usr_maya_chen',
         actorName: 'Maya Chen',
         actorRole: 'maker',
@@ -702,7 +721,7 @@ describe('Echoform Security Hardening Verification Suite', () => {
         metadata: { amount: 50000, nested: { b: 2, a: 1 } },
       });
 
-      expect(verifyAuditChain(db).valid).toBe(true);
+      expect((await verifyAuditChain(db)).valid).toBe(true);
 
       // Changing actorName or metadata changes HMAC digest
       const mutatedNameHash = computeAuditEntryHash({
@@ -718,19 +737,18 @@ describe('Echoform Security Hardening Verification Suite', () => {
       expect(mutatedMetaHash).not.toBe(entry.entryHash);
 
       // SQLite append-only triggers block UPDATE and DELETE directly on audit_logs
-      const rawDb = (db as unknown as { db: DatabaseSync }).db;
-      expect(() =>
-        rawDb.prepare("UPDATE audit_logs SET actor_name = 'Tampered' WHERE seq = ?").run(entry.seq)
-      ).toThrow();
-      expect(() =>
-        rawDb.prepare('DELETE FROM audit_logs WHERE seq = ?').run(entry.seq)
-      ).toThrow();
+      await expect(
+        db.sql.execute("UPDATE audit_logs SET actor_name = 'Tampered' WHERE seq = ?", [entry.seq])
+      ).rejects.toThrow();
+      await expect(
+        db.sql.execute('DELETE FROM audit_logs WHERE seq = ?', [entry.seq])
+      ).rejects.toThrow();
 
       // Different HMAC key fails verification (cannot forge without key)
       process.env.ECHOFORM_AUDIT_HMAC_KEY = 'different-key';
-      expect(verifyAuditChain(db).valid).toBe(false);
+      expect((await verifyAuditChain(db)).valid).toBe(false);
     } finally {
-      db.close();
+      await db.close();
     }
   });
 
@@ -874,7 +892,7 @@ describe('Echoform Security Hardening Verification Suite', () => {
     delete process.env.ECHOFORM_TRUST_PROXY;
 
     const tempUploads = fs.mkdtempSync(path.join(os.tmpdir(), 'echoform-sec-extra-'));
-    const created = createApp({ dbPath: ':memory:', uploadsDir: tempUploads });
+    const created = await createApp({ dbPath: ':memory:', uploadsDir: tempUploads });
     // Mount a deliberate 500 route BEFORE error handler isn't possible post-create,
     // so verify trust proxy + malformed JSON + interview upload + admin reset directly.
     expect(created.app.get('trust proxy')).toBe(false);
@@ -988,15 +1006,679 @@ describe('Echoform Security Hardening Verification Suite', () => {
       // ECHOFORM_TRUST_PROXY=1 enables Express trust proxy
       process.env.ECHOFORM_TRUST_PROXY = '1';
       process.env.ECHOFORM_AUTH_MODE = 'demo_hybrid';
-      const proxied = createApp({ dbPath: ':memory:', uploadsDir: tempUploads });
+      const proxied = await createApp({ dbPath: ':memory:', uploadsDir: tempUploads });
       expect(proxied.app.get('trust proxy')).toBe(1);
-      proxied.db.close();
+      await proxied.db.close();
     } finally {
       if (server) {
         await new Promise<void>((resolve) => server!.close(() => resolve()));
       }
-      created.db.close();
+      await created.db.close();
       fs.rmSync(tempUploads, { recursive: true, force: true });
+    }
+  });
+
+  // =========================================================================
+  // 10. Dedicated Worker API Tokens (RBAC, Bearer/Header Auth, Prefix Scope,
+  //     Enforced-Mode Cookie Restriction, Revocation, Expiry)
+  // =========================================================================
+  it('issues, enforces, scopes by workerIdPrefix, and revokes dedicated efw_* worker API tokens in enforced mode', async () => {
+    process.env.ECHOFORM_AUTH_MODE = 'enforced';
+    process.env.ECHOFORM_MASTER_KEY = 'a'.repeat(64);
+    process.env.ECHOFORM_BOOTSTRAP_ADMIN_EMAIL = 'admin.wt@bank.internal';
+    process.env.ECHOFORM_BOOTSTRAP_ADMIN_PASSWORD = 'BootstrapAdmin!2026';
+
+    const tempUploads = fs.mkdtempSync(path.join(os.tmpdir(), 'echoform-sec-wktok-'));
+    const created = await createApp({ dbPath: ':memory:', uploadsDir: tempUploads });
+    let server: Server | undefined;
+
+    try {
+      await new Promise<void>((resolve) => {
+        server = created.app.listen(0, '127.0.0.1', () => resolve());
+      });
+      const baseUrl = `http://127.0.0.1:${(server!.address() as AddressInfo).port}`;
+
+      // Sign in & rotate bootstrap admin password
+      const adminLogin = await fetch(`${baseUrl}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: 'admin.wt@bank.internal',
+          password: 'BootstrapAdmin!2026',
+        }),
+      });
+      expect(adminLogin.status).toBe(200);
+      let adminCookie = extractCookiePair(adminLogin);
+      const rotateRes = await fetch(`${baseUrl}/api/auth/change-password`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+        body: JSON.stringify({
+          currentPassword: 'BootstrapAdmin!2026',
+          newPassword: 'RotatedAdminPass#2026!',
+        }),
+      });
+      expect(rotateRes.status).toBe(200);
+      adminCookie = extractCookiePair(rotateRes) || adminCookie;
+
+      // Provision a Maker and an Auditor user
+      for (const u of [
+        { email: 'maker.wt@bank.internal', name: 'Maker WT', role: 'maker' },
+        { email: 'auditor.wt@bank.internal', name: 'Auditor WT', role: 'auditor' },
+      ]) {
+        const res = await fetch(`${baseUrl}/api/admin/users`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+          body: JSON.stringify({
+            ...u,
+            password: 'UserPassword#2026!',
+            mustChangePassword: false,
+          }),
+        });
+        expect(res.status).toBe(201);
+      }
+
+      const makerCookie = extractCookiePair(
+        await fetch(`${baseUrl}/api/auth/login`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ email: 'maker.wt@bank.internal', password: 'UserPassword#2026!' }),
+        })
+      );
+      const auditorCookie = extractCookiePair(
+        await fetch(`${baseUrl}/api/auth/login`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ email: 'auditor.wt@bank.internal', password: 'UserPassword#2026!' }),
+        })
+      );
+
+      // RBAC: Maker blocked from GET/POST; Auditor allowed GET, blocked from POST
+      expect(
+        (await fetch(`${baseUrl}/api/admin/worker-tokens`, { headers: { Cookie: makerCookie } })).status
+      ).toBe(403);
+      expect(
+        (
+          await fetch(`${baseUrl}/api/admin/worker-tokens`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Cookie: auditorCookie },
+            body: JSON.stringify({ name: 'Auditor Attempt' }),
+          })
+        ).status
+      ).toBe(403);
+      expect(
+        (await fetch(`${baseUrl}/api/admin/worker-tokens`, { headers: { Cookie: auditorCookie } })).status
+      ).toBe(200);
+
+      // Admin issues a prefix-scoped worker token
+      const issueRes = await fetch(`${baseUrl}/api/admin/worker-tokens`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+        body: JSON.stringify({
+          name: 'Windows VDI Pool A',
+          workerIdPrefix: 'vdi-pool-a-',
+          expiresInDays: 30,
+        }),
+      });
+      expect(issueRes.status).toBe(201);
+      const issued = (await issueRes.json()) as {
+        token: WorkerTokenSummary & { tokenHash?: string };
+        plaintextToken: string;
+      };
+      expect(issued.plaintextToken).toMatch(/^efw_[0-9a-f]{48}$/);
+      expect(issued.token.tokenPrefix).toBe(issued.plaintextToken.slice(0, 12));
+      expect(issued.token.workerIdPrefix).toBe('vdi-pool-a-');
+      expect(issued.token.tokenHash).toBeUndefined();
+
+      // List endpoint never exposes tokenHash or plaintextToken
+      const listRes = await fetch(`${baseUrl}/api/admin/worker-tokens`, {
+        headers: { Cookie: adminCookie },
+      });
+      expect(listRes.status).toBe(200);
+      const listBody = (await listRes.json()) as { tokens: Array<Record<string, unknown>> };
+      expect(listBody.tokens).toHaveLength(1);
+      expect(listBody.tokens[0].tokenHash).toBeUndefined();
+      expect(JSON.stringify(listBody)).not.toContain(issued.plaintextToken);
+
+      // Enqueue a real worker job directly
+      const job = await created.db.createWorkerJob({
+        agentId: 'agt_wt_test',
+        runId: 'run_wt_test',
+        stepId: 'step_wt_1',
+        platform: 'desktop',
+        targetApp: 'MyBankLedger.exe',
+        actionScript: '# ECHOFORM_RPA_SPEC: {"executionMode":"live"}',
+      });
+
+      // Worker token authenticates GET /api/worker/jobs WITHOUT a session cookie (Bearer & X-Echoform-Worker-Token)
+      const bearerList = await fetch(`${baseUrl}/api/worker/jobs?status=queued`, {
+        headers: { Authorization: `Bearer ${issued.plaintextToken}` },
+      });
+      expect(bearerList.status).toBe(200);
+      expect(((await bearerList.json()) as Array<{ id: string }>).some((j) => j.id === job.id)).toBe(true);
+
+      const xHeaderList = await fetch(`${baseUrl}/api/worker/jobs?status=queued`, {
+        headers: { 'X-Echoform-Worker-Token': issued.plaintextToken },
+      });
+      expect(xHeaderList.status).toBe(200);
+
+      // Verify lastUsedAt was touched
+      const refreshedToken = await created.db.getWorkerToken(issued.token.id);
+      expect(refreshedToken?.lastUsedAt).toBeDefined();
+
+      // Worker token MUST NOT grant access to non-worker API routes
+      const adminDenied = await fetch(`${baseUrl}/api/admin/users`, {
+        headers: { Authorization: `Bearer ${issued.plaintextToken}` },
+      });
+      expect(adminDenied.status).toBe(401);
+      const sessionsDenied = await fetch(`${baseUrl}/api/sessions`, {
+        headers: { Authorization: `Bearer ${issued.plaintextToken}` },
+      });
+      expect(sessionsDenied.status).toBe(401);
+
+      // Authenticated browser user (Replay UI) CAN read GET /api/worker/jobs,
+      // but CANNOT mutate /claim without a worker token in enforced mode
+      const cookieRead = await fetch(`${baseUrl}/api/worker/jobs`, {
+        headers: { Cookie: makerCookie },
+      });
+      expect(cookieRead.status).toBe(200);
+
+      const cookieClaimBlocked = await fetch(`${baseUrl}/api/worker/jobs/${job.id}/claim`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: makerCookie },
+        body: JSON.stringify({ workerId: 'vdi-pool-a-01' }),
+      });
+      expect(cookieClaimBlocked.status).toBe(403);
+
+      // Wrong workerIdPrefix is blocked with 403
+      const prefixMismatch = await fetch(`${baseUrl}/api/worker/jobs/${job.id}/claim`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${issued.plaintextToken}`,
+        },
+        body: JSON.stringify({ workerId: 'vdi-pool-b-99' }),
+      });
+      expect(prefixMismatch.status).toBe(403);
+
+      // Matching workerIdPrefix succeeds on claim -> heartbeat -> result without cookies
+      const claimOk = await fetch(`${baseUrl}/api/worker/jobs/${job.id}/claim`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${issued.plaintextToken}`,
+        },
+        body: JSON.stringify({ workerId: 'vdi-pool-a-01', leaseMs: 30_000 }),
+      });
+      expect(claimOk.status).toBe(200);
+
+      const hbOk = await fetch(`${baseUrl}/api/worker/jobs/${job.id}/heartbeat`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Echoform-Worker-Token': issued.plaintextToken,
+        },
+        body: JSON.stringify({ workerId: 'vdi-pool-a-01', leaseMs: 30_000 }),
+      });
+      expect(hbOk.status).toBe(200);
+
+      const resOk = await fetch(`${baseUrl}/api/worker/jobs/${job.id}/result`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${issued.plaintextToken}`,
+        },
+        body: JSON.stringify({
+          workerId: 'vdi-pool-a-01',
+          status: 'completed',
+          output: 'Ledger posted cleanly',
+        }),
+      });
+      expect(resOk.status).toBe(200);
+
+      // Explicit opt-in ECHOFORM_ALLOW_COOKIE_WORKER_AUTH=true permits cookie mutation when desired
+      const job2 = await created.db.createWorkerJob({
+        agentId: 'agt_wt_test',
+        runId: 'run_wt_test_2',
+        stepId: 'step_wt_2',
+        platform: 'desktop',
+        targetApp: 'MyBankLedger.exe',
+        actionScript: '# test',
+      });
+      process.env.ECHOFORM_ALLOW_COOKIE_WORKER_AUTH = 'true';
+      const cookieClaimAllowed = await fetch(`${baseUrl}/api/worker/jobs/${job2.id}/claim`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: makerCookie },
+        body: JSON.stringify({ workerId: 'local-win-dev' }),
+      });
+      expect(cookieClaimAllowed.status).toBe(200);
+      delete process.env.ECHOFORM_ALLOW_COOKIE_WORKER_AUTH;
+
+      // Revoking token immediately invalidates it (401)
+      const revokeRes = await fetch(`${baseUrl}/api/admin/worker-tokens/${issued.token.id}`, {
+        method: 'DELETE',
+        headers: { Cookie: adminCookie },
+      });
+      expect(revokeRes.status).toBe(200);
+      const revokedBody = (await revokeRes.json()) as { ok: boolean; token: WorkerTokenSummary };
+      expect(revokedBody.ok).toBe(true);
+      expect(revokedBody.token.revokedAt).toBeDefined();
+
+      const afterRevoke = await fetch(`${baseUrl}/api/worker/jobs`, {
+        headers: { Authorization: `Bearer ${issued.plaintextToken}` },
+      });
+      expect(afterRevoke.status).toBe(401);
+
+      // Expired token is rejected cleanly
+      const expPlain = `efw_${crypto.randomBytes(24).toString('hex')}`;
+      await created.db.createWorkerToken({
+        name: 'Already Expired',
+        tokenHash: crypto.createHash('sha256').update(expPlain, 'utf8').digest('hex'),
+        tokenPrefix: expPlain.slice(0, 12),
+        createdBy: 'Admin',
+        expiresAt: new Date(Date.now() - 60_000).toISOString(),
+      });
+      const expiredRes = await fetch(`${baseUrl}/api/worker/jobs`, {
+        headers: { Authorization: `Bearer ${expPlain}` },
+      });
+      expect(expiredRes.status).toBe(401);
+    } finally {
+      if (server) {
+        await new Promise<void>((resolve) => server!.close(() => resolve()));
+      }
+      await created.db.close();
+      fs.rmSync(tempUploads, { recursive: true, force: true });
+    }
+  });
+
+  // =========================================================================
+  // 11. Isolated Node --permission Child-Process Sandbox
+  // =========================================================================
+  it('enforces Node --permission child-process isolation (ERR_ACCESS_DENIED on fs/child_process/worker_threads, empty env, timeout, and output cap)', async () => {
+    const permFlag = getSandboxPermissionFlag();
+    expect(['--permission', '--experimental-permission']).toContain(permFlag);
+
+    // Direct verification that ZERO --allow-* flags deny fs, child_process, and worker_threads
+    const probe = spawnSync(
+      process.execPath,
+      [
+        permFlag,
+        '--max-old-space-size=64',
+        '-e',
+        `
+          const out = {};
+          try { require('node:fs').readFileSync('/etc/passwd'); out.fs = 'ALLOWED'; } catch (e) { out.fs = e.code; }
+          try { require('node:child_process').spawnSync('echo', ['x']); out.cp = 'ALLOWED'; } catch (e) { out.cp = e.code; }
+          try { new (require('node:worker_threads').Worker)('1', { eval: true }); out.wt = 'ALLOWED'; } catch (e) { out.wt = e.code; }
+          out.envCount = Object.keys(process.env).length;
+          process.stdout.write(JSON.stringify(out));
+        `,
+      ],
+      { env: {}, encoding: 'utf8', timeout: 5_000 }
+    );
+    expect(probe.status).toBe(0);
+    const parsedProbe = JSON.parse(probe.stdout) as {
+      fs: string;
+      cp: string;
+      wt: string;
+      envCount: number;
+    };
+    expect(parsedProbe).toEqual({
+      fs: 'ERR_ACCESS_DENIED',
+      cp: 'ERR_ACCESS_DENIED',
+      wt: 'ERR_ACCESS_DENIED',
+      envCount: 0,
+    });
+
+    // Infinite loop hits strict timeout cleanly
+    await expect(
+      runIsolatedTransform({
+        userCode: 'while (true) {}',
+        inputs: {},
+        stepOutputs: {},
+        paramsData: {},
+        stepId: 'step_inf_loop',
+        timeoutMs: 150,
+      })
+    ).rejects.toThrow(/timed out|Script execution timed out/i);
+
+    // Oversized output (>2MB) is blocked cleanly
+    await expect(
+      runIsolatedTransform({
+        userCode: 'return "A".repeat(3 * 1024 * 1024);',
+        inputs: {},
+        stepOutputs: {},
+        paramsData: {},
+        stepId: 'step_big_output',
+      })
+    ).rejects.toThrow(/exceeded maximum allowed size/i);
+  });
+
+  // =========================================================================
+  // 12. Zero-Dependency Distributed Redis Store (Live Local TCP Mock RESP2
+  //     Server + Shared Rate-Limit/Lockout + Graceful In-Memory Fallback)
+  // =========================================================================
+  it('speaks RESP2 over TCP to a live local mock Redis server for shared rate limits & login lockouts and falls back gracefully when unreachable', async () => {
+    const authCommands: string[][] = [];
+    const selectedDbs: number[] = [];
+    const kvByDb = new Map<number, Map<string, { value: string; expiresAtMs?: number }>>();
+
+    const getDbMap = (dbIdx: number) => {
+      let map = kvByDb.get(dbIdx);
+      if (!map) {
+        map = new Map();
+        kvByDb.set(dbIdx, map);
+      }
+      return map;
+    };
+
+    const parseMockRespCommands = (buf: Buffer): { cmds: string[][]; remaining: Buffer } => {
+      const cmds: string[][] = [];
+      let offset = 0;
+      while (offset < buf.length) {
+        if (buf[offset] !== 0x2a) break; // '*'
+        const firstCrlf = buf.indexOf('\r\n', offset);
+        if (firstCrlf === -1) break;
+        const argc = Number(buf.subarray(offset + 1, firstCrlf).toString('utf8'));
+        let cursor = firstCrlf + 2;
+        const args: string[] = [];
+        let incomplete = false;
+        for (let i = 0; i < argc; i++) {
+          if (cursor >= buf.length || buf[cursor] !== 0x24) {
+            incomplete = true;
+            break;
+          }
+          const lenEnd = buf.indexOf('\r\n', cursor);
+          if (lenEnd === -1) {
+            incomplete = true;
+            break;
+          }
+          const len = Number(buf.subarray(cursor + 1, lenEnd).toString('utf8'));
+          const dataStart = lenEnd + 2;
+          if (dataStart + len + 2 > buf.length) {
+            incomplete = true;
+            break;
+          }
+          args.push(buf.subarray(dataStart, dataStart + len).toString('utf8'));
+          cursor = dataStart + len + 2;
+        }
+        if (incomplete) break;
+        cmds.push(args);
+        offset = cursor;
+      }
+      return { cmds, remaining: buf.subarray(offset) };
+    };
+
+    const mockServer = net.createServer((socket) => {
+      let recv: Buffer = Buffer.alloc(0);
+      let activeDb = 0;
+      let authed = false;
+
+      socket.on('data', (chunk: Buffer) => {
+        recv = Buffer.concat([recv, chunk]);
+        const { cmds, remaining } = parseMockRespCommands(recv);
+        recv = Buffer.from(remaining);
+
+        for (const cmd of cmds) {
+          const op = (cmd[0] ?? '').toUpperCase();
+          if (op === 'AUTH') {
+            authCommands.push(cmd);
+            const pass = cmd.length === 3 ? cmd[2] : cmd[1];
+            if (pass === 'super-secret-redis-pass') {
+              authed = true;
+              socket.write('+OK\r\n');
+            } else {
+              socket.write('-WRONGPASS invalid credentials\r\n');
+            }
+            continue;
+          }
+          if (!authed) {
+            socket.write('-NOAUTH Authentication required.\r\n');
+            continue;
+          }
+          if (op === 'SELECT') {
+            activeDb = Number(cmd[1] ?? 0);
+            selectedDbs.push(activeDb);
+            socket.write('+OK\r\n');
+          } else if (op === 'PING') {
+            socket.write('+PONG\r\n');
+          } else if (op === 'INCR') {
+            const store = getDbMap(activeDb);
+            const key = cmd[1];
+            const existing = store.get(key);
+            const now = Date.now();
+            const expired = existing?.expiresAtMs !== undefined && existing.expiresAtMs <= now;
+            const nextVal = expired || !existing ? 1 : Number(existing.value) + 1;
+            store.set(key, {
+              value: String(nextVal),
+              expiresAtMs: expired ? undefined : existing?.expiresAtMs,
+            });
+            socket.write(`:${nextVal}\r\n`);
+          } else if (op === 'PEXPIRE') {
+            const store = getDbMap(activeDb);
+            const existing = store.get(cmd[1]);
+            if (!existing) {
+              socket.write(':0\r\n');
+            } else {
+              existing.expiresAtMs = Date.now() + Number(cmd[2]);
+              socket.write(':1\r\n');
+            }
+          } else if (op === 'PTTL') {
+            const store = getDbMap(activeDb);
+            const existing = store.get(cmd[1]);
+            if (!existing) {
+              socket.write(':-2\r\n');
+            } else if (existing.expiresAtMs === undefined) {
+              socket.write(':-1\r\n');
+            } else {
+              socket.write(`:${Math.max(1, existing.expiresAtMs - Date.now())}\r\n`);
+            }
+          } else if (op === 'GET') {
+            const store = getDbMap(activeDb);
+            const existing = store.get(cmd[1]);
+            if (!existing || (existing.expiresAtMs !== undefined && existing.expiresAtMs <= Date.now())) {
+              store.delete(cmd[1]);
+              socket.write('$-1\r\n');
+            } else {
+              const valBuf = Buffer.from(existing.value, 'utf8');
+              socket.write(`$${valBuf.length}\r\n${existing.value}\r\n`);
+            }
+          } else if (op === 'SET') {
+            const store = getDbMap(activeDb);
+            const pxIdx = cmd.findIndex((c) => c.toUpperCase() === 'PX');
+            const ttlMs = pxIdx !== -1 ? Number(cmd[pxIdx + 1]) : undefined;
+            store.set(cmd[1], {
+              value: cmd[2],
+              expiresAtMs: ttlMs ? Date.now() + ttlMs : undefined,
+            });
+            socket.write('+OK\r\n');
+          } else if (op === 'DEL') {
+            const store = getDbMap(activeDb);
+            const existed = store.delete(cmd[1]) ? 1 : 0;
+            socket.write(`:${existed}\r\n`);
+          } else {
+            socket.write(`-ERR unknown command '${op}'\r\n`);
+          }
+        }
+      });
+    });
+
+    await new Promise<void>((resolve) => mockServer.listen(0, '127.0.0.1', () => resolve()));
+    const redisPort = (mockServer.address() as AddressInfo).port;
+    const redisUrl = `redis://default:super-secret-redis-pass@127.0.0.1:${redisPort}/2`;
+
+    process.env.REDIS_URL = redisUrl;
+    const storeA = new RedisStore(redisUrl, {
+      connectTimeoutMs: 500,
+      commandTimeoutMs: 500,
+      retryCooldownMs: 100,
+    });
+    const storeB = new RedisStore(redisUrl, {
+      connectTimeoutMs: 500,
+      commandTimeoutMs: 500,
+      retryCooldownMs: 100,
+    });
+
+    let httpServerA: Server | undefined;
+    let httpServerB: Server | undefined;
+    try {
+      // 1. Direct RESP2 handshake (AUTH + SELECT 2 + PING + SET PX / GET / DEL)
+      expect(await storeA.ping()).toBe('PONG');
+      expect(authCommands.length).toBeGreaterThanOrEqual(1);
+      expect(selectedDbs).toContain(2);
+
+      await storeA.setPx('test:key', 'hello-redis', 5_000);
+      expect(await storeB.get('test:key')).toBe('hello-redis');
+      expect(await storeB.del('test:key')).toBe(1);
+      expect(await storeA.get('test:key')).toBeNull();
+
+      // Health never leaks credentials
+      const healthA = storeA.getHealth();
+      expect(healthA.status).toBe('connected');
+      expect(healthA.endpoint).toBe(`redis://127.0.0.1:${redisPort}/2`);
+      expect(JSON.stringify(healthA)).not.toContain('super-secret-redis-pass');
+
+      // 2. Two independent rate limiters share counters via live Redis
+      const appA = express();
+      appA.get(
+        '/ping',
+        createRateLimiter({
+          windowMs: 10_000,
+          maxRequests: 2,
+          keyPrefix: 'shared-rl',
+          enforceInTest: true,
+          keyGenerator: () => 'client-42',
+          redisStore: storeA,
+        }),
+        (_req, res) => res.json({ ok: true })
+      );
+      const appB = express();
+      appB.get(
+        '/ping',
+        createRateLimiter({
+          windowMs: 10_000,
+          maxRequests: 2,
+          keyPrefix: 'shared-rl',
+          enforceInTest: true,
+          keyGenerator: () => 'client-42',
+          redisStore: storeB,
+        }),
+        (_req, res) => res.json({ ok: true })
+      );
+      await new Promise<void>((r) => {
+        httpServerA = appA.listen(0, '127.0.0.1', () => r());
+      });
+      await new Promise<void>((r) => {
+        httpServerB = appB.listen(0, '127.0.0.1', () => r());
+      });
+      const urlA = `http://127.0.0.1:${(httpServerA!.address() as AddressInfo).port}`;
+      const urlB = `http://127.0.0.1:${(httpServerB!.address() as AddressInfo).port}`;
+
+      expect((await fetch(`${urlA}/ping`)).status).toBe(200);
+      expect((await fetch(`${urlB}/ping`)).status).toBe(200);
+      const third = await fetch(`${urlA}/ping`);
+      expect(third.status).toBe(429);
+      expect(Number(third.headers.get('retry-after'))).toBeGreaterThanOrEqual(1);
+
+      // 3. Two independent LoginLockoutTrackers share failure & lockout state via Redis
+      const lockoutA = new LoginLockoutTracker({
+        maxFailures: 3,
+        baseLockoutMs: 30_000,
+        enforceInTest: true,
+        keyPrefix: 'shared-lock',
+        redisStore: storeA,
+      });
+      const lockoutB = new LoginLockoutTracker({
+        maxFailures: 3,
+        baseLockoutMs: 30_000,
+        enforceInTest: true,
+        keyPrefix: 'shared-lock',
+        redisStore: storeB,
+      });
+
+      const now = Date.now();
+      await lockoutA.recordFailureAsync('distributed@bank.internal', now);
+      await lockoutB.recordFailureAsync('distributed@bank.internal', now + 100);
+      expect((await lockoutA.checkAsync('distributed@bank.internal', now + 200)).locked).toBe(false);
+      await lockoutB.recordFailureAsync('distributed@bank.internal', now + 300);
+      const lockedState = await lockoutA.checkAsync('distributed@bank.internal', now + 400);
+      expect(lockedState.locked).toBe(true);
+      expect(lockedState.retryAfterSec).toBeGreaterThan(0);
+
+      await lockoutB.recordSuccessAsync('distributed@bank.internal');
+      expect((await lockoutA.checkAsync('distributed@bank.internal', now + 500)).locked).toBe(false);
+
+      // 4. Shut down mock Redis -> verify graceful fallback to in-memory Maps & degraded readiness
+      await storeA.disconnect();
+      await storeB.disconnect();
+      await new Promise<void>((resolve) => mockServer.close(() => resolve()));
+
+      const deadStore = new RedisStore(`redis://127.0.0.1:${redisPort}/0`, {
+        connectTimeoutMs: 200,
+        commandTimeoutMs: 200,
+        retryCooldownMs: 5_000,
+      });
+      const fallbackLockout = new LoginLockoutTracker({
+        maxFailures: 2,
+        baseLockoutMs: 10_000,
+        enforceInTest: true,
+        redisStore: deadStore,
+      });
+
+      await fallbackLockout.recordFailureAsync('fallback@bank.internal', now);
+      await fallbackLockout.recordFailureAsync('fallback@bank.internal', now + 100);
+      const fallbackCheck = await fallbackLockout.checkAsync('fallback@bank.internal', now + 200);
+      expect(fallbackCheck.locked).toBe(true);
+      expect(deadStore.getHealth().status).toBe('degraded');
+      expect(deadStore.getHealth().fallbackCount).toBeGreaterThanOrEqual(1);
+      await deadStore.disconnect();
+
+      // Readiness report honestly flags degraded shared REDIS_URL
+      process.env.REDIS_URL = `redis://127.0.0.1:${redisPort}/0`;
+      await disconnectSharedRedisStore();
+      const sharedLimiter = createRateLimiter({
+        windowMs: 10_000,
+        maxRequests: 5,
+        keyPrefix: 'dead-shared',
+        enforceInTest: true,
+      });
+      const probeApp = express();
+      probeApp.get('/probe', sharedLimiter, (_req, res) => res.json({ ok: true }));
+      const probeSrv = await new Promise<Server>((resolve) => {
+        const s = probeApp.listen(0, '127.0.0.1', () => resolve(s));
+      });
+      try {
+        const probeRes = await fetch(
+          `http://127.0.0.1:${(probeSrv.address() as AddressInfo).port}/probe`
+        );
+        expect(probeRes.status).toBe(200); // Never crashes requests!
+      } finally {
+        await new Promise<void>((resolve) => probeSrv.close(() => resolve()));
+      }
+
+      expect(getRedisStoreHealth().status).toBe('degraded');
+      process.env.ECHOFORM_AUTH_MODE = 'demo_hybrid';
+      process.env.HOST = '127.0.0.1';
+      const reportDb = await ClonerDatabase.open({ dbPath: ':memory:' });
+      try {
+        const report: ProductionReadinessReport = await buildProductionReadinessReport(reportDb);
+        const redisCheck = report.checks.find((c) => c.id === 'distributed_redis_store');
+        expect(redisCheck?.status).toBe('warn');
+        expect(redisCheck?.detail).toContain('fallback');
+      } finally {
+        await reportDb.close();
+      }
+    } finally {
+      if (httpServerA) {
+        await new Promise<void>((resolve) => httpServerA!.close(() => resolve()));
+      }
+      if (httpServerB) {
+        await new Promise<void>((resolve) => httpServerB!.close(() => resolve()));
+      }
+      await storeA.disconnect();
+      await storeB.disconnect();
+      if (mockServer.listening) {
+        await new Promise<void>((resolve) => mockServer.close(() => resolve()));
+      }
     }
   });
 });

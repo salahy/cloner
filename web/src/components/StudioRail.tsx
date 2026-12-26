@@ -16,7 +16,6 @@ import {
   SlidersHorizontal,
   UserCheck,
 } from 'lucide-react';
-import '../styles/studio.css';
 
 export type CaptureNavSection = 'capture' | 'sessions' | 'capture_settings';
 export type WorkforceNavSection =

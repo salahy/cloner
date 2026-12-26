@@ -39,11 +39,11 @@ export function buildDefaultSecurityConfig(): SecurityGovernanceConfig {
   };
 }
 
-export function resetLiveSandbox(db: ClonerDatabase): LiveSandboxState {
-  db.clearLiveSandbox();
+export async function resetLiveSandbox(db: ClonerDatabase): Promise<LiveSandboxState> {
+  await db.clearLiveSandbox();
 
   // 1. Seed 2 incoming SWIFT MT103 settlement alert emails in Inbox
-  db.insertSandboxMail({
+  await db.insertSandboxMail({
     id: 'mail_wr88412',
     folder: 'inbox',
     from: 'swift-gateway@treasury-ops.example',
@@ -73,7 +73,7 @@ export function resetLiveSandbox(db: ClonerDatabase): LiveSandboxState {
     read: false,
   });
 
-  db.insertSandboxMail({
+  await db.insertSandboxMail({
     id: 'mail_wr88415',
     folder: 'inbox',
     from: 'swift-gateway@treasury-ops.example',
@@ -97,7 +97,7 @@ export function resetLiveSandbox(db: ClonerDatabase): LiveSandboxState {
   });
 
   // 2. Seed 3 CoreBank Nostro Ledger Wire Records
-  db.upsertSandboxWire({
+  await db.upsertSandboxWire({
     wireRef: 'WR-88412',
     accountNumber: 'NOSTRO-USD-8810',
     counterparty: 'Apex Industrial GmbH',
@@ -112,7 +112,7 @@ export function resetLiveSandbox(db: ClonerDatabase): LiveSandboxState {
       'Unexplained -$42,500.00 shortfall on Deutsche Nostro correspondent credit; no FX fee code attached to MT103.',
   });
 
-  db.upsertSandboxWire({
+  await db.upsertSandboxWire({
     wireRef: 'WR-88415',
     accountNumber: 'NOSTRO-USD-8810',
     counterparty: 'Nordic Freight AB',
@@ -126,7 +126,7 @@ export function resetLiveSandbox(db: ClonerDatabase): LiveSandboxState {
     notes: 'Minor -$150.00 intermediary lifting fee variance (below $25,000 escalation threshold).',
   });
 
-  db.upsertSandboxWire({
+  await db.upsertSandboxWire({
     wireRef: 'WR-88409',
     accountNumber: 'NOSTRO-USD-8810',
     counterparty: 'Helvetia Precision AG',
@@ -141,7 +141,7 @@ export function resetLiveSandbox(db: ClonerDatabase): LiveSandboxState {
   });
 
   // 3. Seed 1 baseline reconciliation entry (0 compliance cases initially so live runs visibly create them!)
-  db.insertReconEntry({
+  await db.insertReconEntry({
     id: 'rec_baseline_wr88409',
     batchId: 'BATCH-2026-1225',
     wireRef: 'WR-88409',
@@ -157,12 +157,12 @@ export function resetLiveSandbox(db: ClonerDatabase): LiveSandboxState {
   return db.getLiveSandboxState();
 }
 
-export function ensureEnterpriseSeeded(db: ClonerDatabase): void {
+export async function ensureEnterpriseSeeded(db: ClonerDatabase): Promise<void> {
   const ts = new Date().toISOString();
 
   // 1. Seed 7 Enterprise Connectors
-  if (db.countConnectors() === 0) {
-    db.createConnector({
+  if ((await db.countConnectors()) === 0) {
+    await db.createConnector({
       id: 'conn_ms_graph',
       slug: 'ms-graph-outlook-exchange',
       name: 'Microsoft Graph — Outlook & Exchange',
@@ -189,7 +189,7 @@ export function ensureEnterpriseSeeded(db: ClonerDatabase): void {
       },
     });
 
-    db.createConnector({
+    await db.createConnector({
       id: 'conn_corebank_ledger',
       slug: 'corebank-iso20022-nostro',
       name: 'CoreBank ISO 20022 Nostro Ledger API',
@@ -212,11 +212,11 @@ export function ensureEnterpriseSeeded(db: ClonerDatabase): void {
       config: {
         messageStandard: 'ISO 20022 pacs.008 / camt.053',
         ledgerAccount: 'NOSTRO-USD-8810',
-        runtimeMode: 'Stateful SQLite Sandbox',
+        runtimeMode: 'Stateful Sandbox',
       },
     });
 
-    db.createConnector({
+    await db.createConnector({
       id: 'conn_excel_recon',
       slug: 'treasury-excel-recon',
       name: 'Treasury Excel & CSV Recon Engine',
@@ -243,7 +243,7 @@ export function ensureEnterpriseSeeded(db: ClonerDatabase): void {
       },
     });
 
-    db.createConnector({
+    await db.createConnector({
       id: 'conn_compliance_portal',
       slug: 'compliance-sanctions-portal',
       name: 'Compliance & Sanctions Portal (Playwright)',
@@ -270,7 +270,7 @@ export function ensureEnterpriseSeeded(db: ClonerDatabase): void {
       },
     });
 
-    db.createConnector({
+    await db.createConnector({
       id: 'conn_windows_vdi',
       slug: 'windows-uia-vdi-pool',
       name: 'Windows UIA / Robot VDI Pool',
@@ -297,7 +297,7 @@ export function ensureEnterpriseSeeded(db: ClonerDatabase): void {
       },
     });
 
-    db.createConnector({
+    await db.createConnector({
       id: 'conn_teams_mobile',
       slug: 'teams-biometric-checker-push',
       name: 'Teams & Biometric Mobile Checker Push',
@@ -323,7 +323,7 @@ export function ensureEnterpriseSeeded(db: ClonerDatabase): void {
       },
     });
 
-    db.createConnector({
+    await db.createConnector({
       id: 'conn_mcp_swift',
       slug: 'swift-mt103-parser-mcp',
       name: 'SWIFT MT103 Parser MCP Server',
@@ -353,7 +353,7 @@ export function ensureEnterpriseSeeded(db: ClonerDatabase): void {
   }
 
   // 2. Seed 5 Deterministic Governance Policies
-  if (db.countPolicies() === 0) {
+  if ((await db.countPolicies()) === 0) {
     const policies: GovernancePolicy[] = [
       {
         id: 'pol_maker_checker_wire',
@@ -413,24 +413,24 @@ export function ensureEnterpriseSeeded(db: ClonerDatabase): void {
     ];
 
     for (const pol of policies) {
-      db.upsertPolicy(pol);
+      await db.upsertPolicy(pol);
     }
   }
 
   // 3. Seed Security Governance Config if missing
-  if (!db.hasSecurityConfig()) {
-    db.saveSecurityConfig(buildDefaultSecurityConfig());
+  if (!(await db.hasSecurityConfig())) {
+    await db.saveSecurityConfig(buildDefaultSecurityConfig());
   }
 
   // 4. Seed Live Meridian Bank Sandbox Systems if empty
-  if (db.countSandboxWires() === 0) {
-    resetLiveSandbox(db);
+  if ((await db.countSandboxWires()) === 0) {
+    await resetLiveSandbox(db);
   }
 
   // 5. Provision users: demo personas ONLY in loopback demo_hybrid; bootstrap admin required in enforced mode
   const authMode = getAuthMode();
   let usersSeeded = 0;
-  if (db.countUsers() === 0) {
+  if ((await db.countUsers()) === 0) {
     if (authMode === 'demo_hybrid') {
       const demoUsers = [
         {
@@ -468,7 +468,7 @@ export function ensureEnterpriseSeeded(db: ClonerDatabase): void {
       ];
 
       for (const user of demoUsers) {
-        db.createUser({
+        await db.createUser({
           ...user,
           passwordHash: hashPassword('EchoformDemo2026!'),
           active: true,
@@ -495,7 +495,7 @@ export function ensureEnterpriseSeeded(db: ClonerDatabase): void {
         );
       }
 
-      db.createUser({
+      await db.createUser({
         id: 'usr_bootstrap_admin',
         email: bootstrapEmail,
         name: process.env.ECHOFORM_BOOTSTRAP_ADMIN_NAME?.trim() || 'Platform Administrator',
@@ -509,7 +509,7 @@ export function ensureEnterpriseSeeded(db: ClonerDatabase): void {
       usersSeeded = 1;
     }
   } else if (authMode === 'enforced') {
-    const demoAdmin = db.getUserByEmail('nadia.khoury@meridianbank.internal');
+    const demoAdmin = await db.getUserByEmail('nadia.khoury@meridianbank.internal');
     if (demoAdmin?.active && !process.env.VITEST && process.env.NODE_ENV !== 'test') {
       console.warn(
         '[Echoform Security] WARNING: Active demo admin account (nadia.khoury@meridianbank.internal) detected in enforced mode. Deactivate or rotate credentials immediately via Admin API.'
@@ -518,8 +518,8 @@ export function ensureEnterpriseSeeded(db: ClonerDatabase): void {
   }
 
   // 6. Seed initial genesis audit entry if audit log is empty
-  if (db.countAuditLogs() === 0) {
-    appendAudit(db, {
+  if ((await db.countAuditLogs()) === 0) {
+    await appendAudit(db, {
       actorId: 'sys_echoform',
       actorName: 'Echoform Control Plane',
       actorRole: 'admin',

@@ -53,7 +53,11 @@ const ALLOWED_AUDIO_EXTENSIONS = new Set([
 
 function unlinkQuietly(filePath: string | undefined): void {
   if (!filePath) return;
-  void fs.promises.unlink(filePath).catch(() => undefined);
+  try {
+    fs.unlinkSync(filePath);
+  } catch {
+    // ignore missing/already-removed file
+  }
 }
 
 export function createInterviewRouter(db: ClonerDatabase): Router {
@@ -93,11 +97,11 @@ export function createInterviewRouter(db: ClonerDatabase): Router {
   // POST /api/sessions/:id/interview/generate
   router.post('/:id/interview/generate', async (req, res, next) => {
     try {
-      const actor = resolveVerifiedActor(req, db);
-      forbidAuditorRole(actor, db, 'generate interview clarification questions');
+      const actor = await resolveVerifiedActor(req, db);
+      await forbidAuditorRole(actor, db, 'generate interview clarification questions');
 
       const sessionId = paramStr(req.params.id);
-      const session = db.getSession(sessionId);
+      const session = await db.getSession(sessionId);
       if (!session) {
         res.status(404).json({ error: 'Session not found' });
         return;
@@ -109,15 +113,15 @@ export function createInterviewRouter(db: ClonerDatabase): Router {
         return;
       }
 
-      const settings = db.getInternalSettings();
+      const settings = await db.getInternalSettings();
       let analysis = session.analysis;
       if (!analysis) {
-        analysis = db.saveAnalysis(
+        analysis = await db.saveAnalysis(
           await analyzeRecordingSession(session, settings, db.uploadsDir)
         );
       }
 
-      const existing = db.listQuestions(sessionId);
+      const existing = await db.listQuestions(sessionId);
       const isFollowUp = Boolean(parsed.data.followUp && existing.length > 0);
 
       const generated = await generateInterviewQuestions(
@@ -129,11 +133,11 @@ export function createInterviewRouter(db: ClonerDatabase): Router {
       );
 
       const allQuestions = isFollowUp
-        ? db.appendQuestions(sessionId, generated)
-        : db.replaceQuestions(sessionId, generated);
+        ? await db.appendQuestions(sessionId, generated)
+        : await db.replaceQuestions(sessionId, generated);
 
       const readinessPercent = calculateReadinessPercent(allQuestions);
-      db.updateSession(sessionId, {
+      await db.updateSession(sessionId, {
         stage: 'interview',
         status: readinessPercent >= 80 ? 'ready_to_build' : 'interviewing',
       });
@@ -148,14 +152,14 @@ export function createInterviewRouter(db: ClonerDatabase): Router {
   });
 
   // POST /api/sessions/:id/interview/:questionId/answer
-  router.post('/:id/interview/:questionId/answer', (req, res, next) => {
+  router.post('/:id/interview/:questionId/answer', async (req, res, next) => {
     try {
-      const actor = resolveVerifiedActor(req, db);
-      forbidAuditorRole(actor, db, 'submit interview clarification answers');
+      const actor = await resolveVerifiedActor(req, db);
+      await forbidAuditorRole(actor, db, 'submit interview clarification answers');
 
       const sessionId = paramStr(req.params.id);
       const questionId = paramStr(req.params.questionId);
-      if (!db.getSession(sessionId)) {
+      if (!(await db.getSession(sessionId))) {
         res.status(404).json({ error: 'Session not found' });
         return;
       }
@@ -166,7 +170,7 @@ export function createInterviewRouter(db: ClonerDatabase): Router {
         return;
       }
 
-      const updatedQuestion = db.answerQuestion(
+      const updatedQuestion = await db.answerQuestion(
         sessionId,
         questionId,
         parsed.data.answer,
@@ -177,16 +181,16 @@ export function createInterviewRouter(db: ClonerDatabase): Router {
         return;
       }
 
-      const allQuestions = db.listQuestions(sessionId);
+      const allQuestions = await db.listQuestions(sessionId);
       const readinessPercent = calculateReadinessPercent(allQuestions);
       const allRequiredAnswered = allQuestions
         .filter((q) => q.required)
         .every((q) => Boolean(q.answer && q.answer.trim().length > 0));
 
-      const updatedSession = db.updateSession(sessionId, {
+      const updatedSession = (await db.updateSession(sessionId, {
         stage: 'interview',
         status: allRequiredAnswered ? 'ready_to_build' : 'interviewing',
-      })!;
+      }))!;
 
       res.json({
         question: updatedQuestion,
@@ -201,10 +205,10 @@ export function createInterviewRouter(db: ClonerDatabase): Router {
   // POST /api/sessions/:id/interview/:questionId/voice
   router.post(
     '/:id/interview/:questionId/voice',
-    (req, res, next) => {
+    async (req, res, next) => {
       try {
-        const actor = resolveVerifiedActor(req, db);
-        forbidAuditorRole(actor, db, 'upload interview voice answers');
+        const actor = await resolveVerifiedActor(req, db);
+        await forbidAuditorRole(actor, db, 'upload interview voice answers');
 
         const sessionId = paramStr(req.params.id);
         const questionId = paramStr(req.params.questionId);
@@ -215,11 +219,11 @@ export function createInterviewRouter(db: ClonerDatabase): Router {
           res.status(400).json({ error: 'Invalid session or question identifier.' });
           return;
         }
-        if (!db.getSession(sessionId)) {
+        if (!(await db.getSession(sessionId))) {
           res.status(404).json({ error: 'Session not found' });
           return;
         }
-        if (!db.getQuestion(sessionId, questionId)) {
+        if (!(await db.getQuestion(sessionId, questionId))) {
           res.status(404).json({ error: 'Clarification question not found' });
           return;
         }
@@ -234,12 +238,12 @@ export function createInterviewRouter(db: ClonerDatabase): Router {
       try {
         const sessionId = paramStr(req.params.id);
         const questionId = paramStr(req.params.questionId);
-        if (!db.getSession(sessionId)) {
+        if (!(await db.getSession(sessionId))) {
           unlinkQuietly(uploadedPath);
           res.status(404).json({ error: 'Session not found' });
           return;
         }
-        if (!db.getQuestion(sessionId, questionId)) {
+        if (!(await db.getQuestion(sessionId, questionId))) {
           unlinkQuietly(uploadedPath);
           res.status(404).json({ error: 'Clarification question not found' });
           return;
@@ -269,7 +273,7 @@ export function createInterviewRouter(db: ClonerDatabase): Router {
           typeof req.body?.transcriptFallback === 'string'
             ? req.body.transcriptFallback
             : undefined;
-        const settings = db.getInternalSettings();
+        const settings = await db.getInternalSettings();
 
         const transcribedText = await transcribeVoiceAnswer({
           settings,
@@ -280,20 +284,20 @@ export function createInterviewRouter(db: ClonerDatabase): Router {
         });
 
         const answerAudioUrl = `/uploads/${req.file.filename}`;
-        const updatedQuestion = db.answerQuestion(
+        const updatedQuestion = (await db.answerQuestion(
           sessionId,
           questionId,
           transcribedText,
           answerAudioUrl
-        )!;
+        ))!;
 
-        const allQuestions = db.listQuestions(sessionId);
+        const allQuestions = await db.listQuestions(sessionId);
         const readinessPercent = calculateReadinessPercent(allQuestions);
         const allRequiredAnswered = allQuestions
           .filter((q) => q.required)
           .every((q) => Boolean(q.answer && q.answer.trim().length > 0));
 
-        db.updateSession(sessionId, {
+        await db.updateSession(sessionId, {
           stage: 'interview',
           status: allRequiredAnswered ? 'ready_to_build' : 'interviewing',
         });

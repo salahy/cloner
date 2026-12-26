@@ -46,6 +46,9 @@ import type {
 } from '../hooks/useScreenVoiceRecorder';
 import { PracticeWorkspace } from './PracticeWorkspace';
 import type { PracticeActionEvent } from './PracticeWorkspace';
+import { sampleKeyframesEvenly } from '../utils/captureMedia';
+import { uploadMediaSmart } from '../utils/chunkedUpload';
+import '../styles/studio.css';
 
 export interface CaptureStudioProps {
   session: RecordingSession | null;
@@ -299,30 +302,6 @@ async function extractKeyframesFromVideoFile(
   }
 }
 
-/**
- * Evenly samples up to `maxCount` keyframes across the full capture timeline
- * (always keeping first and last frame) so long recordings never drop everything past 60s.
- */
-function sampleKeyframesEvenly(
-  frames: CapturedKeyframe[],
-  maxCount: number
-): CapturedKeyframe[] {
-  if (frames.length <= maxCount) return frames;
-  const sorted = [...frames].sort((a, b) => a.timestampMs - b.timestampMs);
-  if (maxCount <= 1) return sorted.slice(0, maxCount);
-
-  const sampled: CapturedKeyframe[] = [];
-  const used = new Set<number>();
-  for (let i = 0; i < maxCount; i += 1) {
-    const idx = Math.round((i * (sorted.length - 1)) / (maxCount - 1));
-    if (!used.has(idx)) {
-      used.add(idx);
-      sampled.push(sorted[idx]);
-    }
-  }
-  return sampled;
-}
-
 interface UploadProgressState {
   sessionId: string | null;
   uploadedVideoFile: File | null;
@@ -425,20 +404,38 @@ export function CaptureStudio({
   const [isAnalyzing, setIsAnalyzing] = useState(false);
   const [analyzeStatusText, setAnalyzeStatusText] = useState('');
   const [loadingDemoId, setLoadingDemoId] = useState<string | null>(null);
+  const [streamedScreenReady, setStreamedScreenReady] = useState(false);
+  const [streamedVoiceReady, setStreamedVoiceReady] = useState(false);
 
-  // Synchronous lock & idempotency tracker for save/upload queue
+  // Synchronous lock, abort controller & idempotency tracker for save/upload queue
   const analyzingLockRef = useRef(false);
   const uploadProgressRef = useRef<UploadProgressState>(createUploadProgressState());
+  const uploadAbortControllerRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      uploadAbortControllerRef.current?.abort();
+      uploadAbortControllerRef.current = null;
+    };
+  }, []);
 
   const handleScreenShareEnded = useCallback(
     (result: StopCaptureResult) => {
-      if (result.screenVideoBlob) {
+      if (result.streamedScreenAsset) {
+        setPendingScreenBlob(null);
+        setStreamedScreenReady(true);
+        uploadProgressRef.current.screenBlobUploaded = true;
+      } else if (result.screenVideoBlob) {
         setPendingScreenBlob({
           blob: result.screenVideoBlob,
           mimeType: result.screenMimeType,
         });
       }
-      if (result.voiceAudioBlob) {
+      if (result.streamedVoiceAsset) {
+        setPendingVoiceBlob(null);
+        setStreamedVoiceReady(true);
+        uploadProgressRef.current.voiceBlobUploaded = true;
+      } else if (result.voiceAudioBlob) {
         setPendingVoiceBlob({
           blob: result.voiceAudioBlob,
           mimeType: result.voiceMimeType,
@@ -476,6 +473,8 @@ export function CaptureStudio({
       setPlatform(session?.platform ?? 'cross-platform');
       setPendingScreenBlob(null);
       setPendingVoiceBlob(null);
+      setStreamedScreenReady(false);
+      setStreamedVoiceReady(false);
       setPendingDurationMs(0);
       setPendingMarkers([]);
       setUploadedVideoFile(null);
@@ -663,6 +662,8 @@ export function CaptureStudio({
     recorder.clearCapturedBuffers();
     setPendingScreenBlob(null);
     setPendingVoiceBlob(null);
+    setStreamedScreenReady(false);
+    setStreamedVoiceReady(false);
     setPendingDurationMs(0);
     setPendingMarkers([]);
     setSelectedPreviewFrame(null);
@@ -677,22 +678,34 @@ export function CaptureStudio({
 
     if (recorder.state === 'recording' || recorder.state === 'paused') {
       const result: StopCaptureResult = await recorder.stop();
-      setPendingScreenBlob(
-        result.screenVideoBlob
-          ? {
-              blob: result.screenVideoBlob,
-              mimeType: result.screenMimeType,
-            }
-          : null
-      );
-      setPendingVoiceBlob(
-        result.voiceAudioBlob
-          ? {
-              blob: result.voiceAudioBlob,
-              mimeType: result.voiceMimeType,
-            }
-          : null
-      );
+      if (result.streamedScreenAsset) {
+        setPendingScreenBlob(null);
+        setStreamedScreenReady(true);
+        uploadProgressRef.current.screenBlobUploaded = true;
+      } else {
+        setPendingScreenBlob(
+          result.screenVideoBlob
+            ? {
+                blob: result.screenVideoBlob,
+                mimeType: result.screenMimeType,
+              }
+            : null
+        );
+      }
+      if (result.streamedVoiceAsset) {
+        setPendingVoiceBlob(null);
+        setStreamedVoiceReady(true);
+        uploadProgressRef.current.voiceBlobUploaded = true;
+      } else {
+        setPendingVoiceBlob(
+          result.voiceAudioBlob
+            ? {
+                blob: result.voiceAudioBlob,
+                mimeType: result.voiceMimeType,
+              }
+            : null
+        );
+      }
       setPendingDurationMs(result.durationMs);
       onToast('Recording stopped. Review frames & narration or click Understand.');
       return;
@@ -702,6 +715,8 @@ export function CaptureStudio({
     const hadPreviousTake =
       Boolean(pendingScreenBlob) ||
       Boolean(pendingVoiceBlob) ||
+      streamedScreenReady ||
+      streamedVoiceReady ||
       recorder.capturedKeyframes.length > 0 ||
       recorder.liveTranscript.length > 0 ||
       pendingMarkers.length > 0;
@@ -721,6 +736,7 @@ export function CaptureStudio({
         language: settings?.speechLanguage ?? 'en-US',
         initialAppContext: activeAppContext,
         enableBrowserStt: allowBrowserStt,
+        sessionId: session?.id,
       });
       if (started) {
         onToast(
@@ -734,6 +750,7 @@ export function CaptureStudio({
         language: settings?.speechLanguage ?? 'en-US',
         allowSilentFallback: true,
         enableBrowserStt: allowBrowserStt,
+        sessionId: session?.id,
       });
       if (started) {
         onToast(
@@ -745,6 +762,7 @@ export function CaptureStudio({
         language: settings?.speechLanguage ?? 'en-US',
         allowSilentFallback: false,
         enableBrowserStt: allowBrowserStt,
+        sessionId: session?.id,
       });
       if (started) {
         onToast('Voiceover microphone active — narrate your uploaded recording.');
@@ -762,9 +780,12 @@ export function CaptureStudio({
     recorder,
     resetPriorTakeBuffers,
     selectedSourceId,
+    session?.id,
     settings?.captureKeyframeIntervalSec,
     settings?.privacyMode,
     settings?.speechLanguage,
+    streamedScreenReady,
+    streamedVoiceReady,
   ]);
 
   // Register custom desktop app context inline
@@ -1061,6 +1082,8 @@ export function CaptureStudio({
     combinedNarration.length > 0 ||
     Boolean(pendingScreenBlob) ||
     Boolean(pendingVoiceBlob) ||
+    streamedScreenReady ||
+    streamedVoiceReady ||
     Boolean(uploadedVideoFile) ||
     Boolean(uploadedAudioFile) ||
     (session?.media.length ?? 0) > 0 ||
@@ -1074,9 +1097,14 @@ export function CaptureStudio({
     analyzingLockRef.current = true;
     setIsAnalyzing(true);
 
+    const uploadController = new AbortController();
+    uploadAbortControllerRef.current = uploadController;
+
     try {
       let screenBlobToUpload = pendingScreenBlob;
       let voiceBlobToUpload = pendingVoiceBlob;
+      let hasStreamedScreen = streamedScreenReady;
+      let hasStreamedVoice = streamedVoiceReady;
       let extraDuration = pendingDurationMs;
       let localTranscriptToSave = recorder.liveTranscript;
       let localFramesToUpload = [...recorder.capturedKeyframes, ...extractedFrames];
@@ -1085,14 +1113,26 @@ export function CaptureStudio({
       if (recorder.state === 'recording' || recorder.state === 'paused') {
         setAnalyzeStatusText('Finalizing active recording...');
         const stopRes = await recorder.stop();
-        if (stopRes.screenVideoBlob) {
+        if (stopRes.streamedScreenAsset) {
+          screenBlobToUpload = null;
+          hasStreamedScreen = true;
+          setPendingScreenBlob(null);
+          setStreamedScreenReady(true);
+          uploadProgressRef.current.screenBlobUploaded = true;
+        } else if (stopRes.screenVideoBlob) {
           screenBlobToUpload = {
             blob: stopRes.screenVideoBlob,
             mimeType: stopRes.screenMimeType,
           };
           setPendingScreenBlob(screenBlobToUpload);
         }
-        if (stopRes.voiceAudioBlob) {
+        if (stopRes.streamedVoiceAsset) {
+          voiceBlobToUpload = null;
+          hasStreamedVoice = true;
+          setPendingVoiceBlob(null);
+          setStreamedVoiceReady(true);
+          uploadProgressRef.current.voiceBlobUploaded = true;
+        } else if (stopRes.voiceAudioBlob) {
           voiceBlobToUpload = {
             blob: stopRes.voiceAudioBlob,
             mimeType: stopRes.voiceMimeType,
@@ -1108,8 +1148,8 @@ export function CaptureStudio({
       const totalMediaEvidence =
         (session?.media.length ?? 0) +
         localFramesToUpload.length +
-        (screenBlobToUpload ? 1 : 0) +
-        (voiceBlobToUpload ? 1 : 0) +
+        (screenBlobToUpload || hasStreamedScreen ? 1 : 0) +
+        (voiceBlobToUpload || hasStreamedVoice ? 1 : 0) +
         (uploadedVideoFile ? 1 : 0) +
         (uploadedAudioFile ? 1 : 0);
 
@@ -1154,49 +1194,67 @@ export function CaptureStudio({
         progress.sessionId = targetSessionId;
       }
 
-      // Upload video file or recorded screen video (idempotent across retries)
+      // Upload video file or recorded screen video (chunked for >4 MB, idempotent across retries)
       if (uploadedVideoFile && progress.uploadedVideoFile !== uploadedVideoFile) {
         setAnalyzeStatusText('Uploading screen recording video...');
-        await api.uploadMedia(
-          targetSessionId,
-          uploadedVideoFile,
-          uploadedVideoFile.name,
-          {
-            kind: 'screen_video',
-            durationMs: extraDuration || undefined,
-            label: uploadedVideoFile.name,
-          }
-        );
+        await uploadMediaSmart({
+          sessionId: targetSessionId,
+          blob: uploadedVideoFile,
+          filename: uploadedVideoFile.name,
+          kind: 'screen_video',
+          mimeType: uploadedVideoFile.type || 'video/mp4',
+          durationMs: extraDuration || undefined,
+          label: uploadedVideoFile.name,
+          signal: uploadController.signal,
+          onProgress: (p) => {
+            setAnalyzeStatusText(
+              `Uploading screen recording video (part ${p.partNumber}/${p.totalParts} · ${p.percent}%)...`
+            );
+          },
+        });
         progress.uploadedVideoFile = uploadedVideoFile;
       } else if (screenBlobToUpload && !progress.screenBlobUploaded) {
         setAnalyzeStatusText('Uploading captured screen stream...');
         const ext = screenBlobToUpload.mimeType.includes('mp4') ? 'mp4' : 'webm';
-        await api.uploadMedia(
-          targetSessionId,
-          screenBlobToUpload.blob,
-          `screen-capture.${ext}`,
-          {
-            kind: 'screen_video',
-            durationMs: extraDuration || undefined,
-            label: `${activeAppContext} Screen Capture`,
-          }
-        );
+        await uploadMediaSmart({
+          sessionId: targetSessionId,
+          blob: screenBlobToUpload.blob,
+          filename: `screen-capture.${ext}`,
+          kind: 'screen_video',
+          mimeType:
+            screenBlobToUpload.mimeType ||
+            screenBlobToUpload.blob.type ||
+            'video/webm',
+          durationMs: extraDuration || undefined,
+          label: `${activeAppContext} Screen Capture`,
+          signal: uploadController.signal,
+          onProgress: (p) => {
+            setAnalyzeStatusText(
+              `Uploading captured screen stream (part ${p.partNumber}/${p.totalParts} · ${p.percent}%)...`
+            );
+          },
+        });
         progress.screenBlobUploaded = true;
       }
 
-      // Upload voice audio file or recorded microphone track
+      // Upload voice audio file or recorded microphone track (chunked for >4 MB)
       if (uploadedAudioFile && progress.uploadedAudioFile !== uploadedAudioFile) {
         setAnalyzeStatusText('Uploading voice narration track...');
-        await api.uploadMedia(
-          targetSessionId,
-          uploadedAudioFile,
-          uploadedAudioFile.name,
-          {
-            kind: 'voice_audio',
-            durationMs: extraDuration || undefined,
-            label: uploadedAudioFile.name,
-          }
-        );
+        await uploadMediaSmart({
+          sessionId: targetSessionId,
+          blob: uploadedAudioFile,
+          filename: uploadedAudioFile.name,
+          kind: 'voice_audio',
+          mimeType: uploadedAudioFile.type || 'audio/webm',
+          durationMs: extraDuration || undefined,
+          label: uploadedAudioFile.name,
+          signal: uploadController.signal,
+          onProgress: (p) => {
+            setAnalyzeStatusText(
+              `Uploading voice narration track (part ${p.partNumber}/${p.totalParts} · ${p.percent}%)...`
+            );
+          },
+        });
         progress.uploadedAudioFile = uploadedAudioFile;
       } else if (voiceBlobToUpload && !progress.voiceBlobUploaded) {
         setAnalyzeStatusText('Uploading spoken narration track...');
@@ -1212,16 +1270,24 @@ export function CaptureStudio({
                 : mime.includes('aac')
                   ? 'aac'
                   : 'webm';
-        await api.uploadMedia(
-          targetSessionId,
-          voiceBlobToUpload.blob,
-          `voice-narration.${ext}`,
-          {
-            kind: 'voice_audio',
-            durationMs: extraDuration || undefined,
-            label: 'Spoken Workflow Narration',
-          }
-        );
+        await uploadMediaSmart({
+          sessionId: targetSessionId,
+          blob: voiceBlobToUpload.blob,
+          filename: `voice-narration.${ext}`,
+          kind: 'voice_audio',
+          mimeType:
+            voiceBlobToUpload.mimeType ||
+            voiceBlobToUpload.blob.type ||
+            'audio/webm',
+          durationMs: extraDuration || undefined,
+          label: 'Spoken Workflow Narration',
+          signal: uploadController.signal,
+          onProgress: (p) => {
+            setAnalyzeStatusText(
+              `Uploading spoken narration track (part ${p.partNumber}/${p.totalParts} · ${p.percent}%)...`
+            );
+          },
+        });
         progress.voiceBlobUploaded = true;
       }
 
@@ -1336,6 +1402,8 @@ export function CaptureStudio({
       recorder.clearCapturedBuffers();
       setPendingScreenBlob(null);
       setPendingVoiceBlob(null);
+      setStreamedScreenReady(false);
+      setStreamedVoiceReady(false);
       setPendingMarkers([]);
       setUploadedVideoFile(null);
       setUploadedAudioFile(null);
@@ -1365,6 +1433,9 @@ export function CaptureStudio({
         true
       );
     } finally {
+      if (uploadAbortControllerRef.current === uploadController) {
+        uploadAbortControllerRef.current = null;
+      }
       analyzingLockRef.current = false;
       setIsAnalyzing(false);
       setAnalyzeStatusText('');
@@ -1694,6 +1765,16 @@ export function CaptureStudio({
             <span className="deck-badge" title="Active app context tag">
               {activeAppContext}
             </span>
+            {recorder.streamingUploadStatus.active && (
+              <span
+                className="deck-badge is-on"
+                title="Media chunks are streaming incrementally to the server to keep browser RAM flat"
+              >
+                <Upload size={11} />
+                STREAMING · {recorder.streamingUploadStatus.partsUploaded} parts (
+                {(recorder.streamingUploadStatus.uploadedBytes / (1024 * 1024)).toFixed(1)} MB)
+              </span>
+            )}
           </div>
         </div>
       </section>
@@ -2505,16 +2586,16 @@ export function CaptureStudio({
             <span>
               {(session?.markers.length ?? 0) + pendingMarkers.length} markers
             </span>
-            {(pendingScreenBlob || uploadedVideoFile) && (
+            {(pendingScreenBlob || uploadedVideoFile || streamedScreenReady) && (
               <>
                 <span>·</span>
-                <span>1 video ready</span>
+                <span>{streamedScreenReady ? '1 video streamed' : '1 video ready'}</span>
               </>
             )}
-            {(pendingVoiceBlob || uploadedAudioFile) && (
+            {(pendingVoiceBlob || uploadedAudioFile || streamedVoiceReady) && (
               <>
                 <span>·</span>
-                <span>1 voice audio ready</span>
+                <span>{streamedVoiceReady ? '1 voice audio streamed' : '1 voice audio ready'}</span>
               </>
             )}
           </div>

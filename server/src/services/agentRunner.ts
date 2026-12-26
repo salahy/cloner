@@ -643,15 +643,15 @@ function runSpreadsheetReconciliation(
   };
 }
 
-function buildApprovalPreview(
+async function buildApprovalPreview(
   db: ClonerDatabase,
   step: AgentBlueprintStep,
   resolvedParams: Record<string, unknown>,
   settings: InternalSettings,
   ctx: ExecutionContext
-): RunArtifact[] {
+): Promise<RunArtifact[]> {
   const wireRef = extractWireRefCandidate(resolvedParams, ctx);
-  const liveWire = wireRef ? db.getWire(wireRef) : null;
+  const liveWire = wireRef ? await db.getWire(wireRef) : null;
 
   switch (step.capability) {
     case 'email.send': {
@@ -753,17 +753,17 @@ function resolveStepConnector(
   return findBestConnectorForCapability(bpStep.capability, connectors, appHint);
 }
 
-function evaluateObservedVariance(
+async function evaluateObservedVariance(
   db: ClonerDatabase,
   resolvedParams: Record<string, unknown>,
   ctx: ExecutionContext
-): number {
+): Promise<number> {
   if (typeof ctx.stepOutputs.variance_amount === 'number') {
     return Math.abs(ctx.stepOutputs.variance_amount);
   }
   const wireRef = extractWireRefCandidate(resolvedParams, ctx);
   if (wireRef) {
-    const wire = db.getWire(wireRef);
+    const wire = await db.getWire(wireRef);
     if (wire) return Math.abs(wire.varianceAmount);
   }
   return Math.abs(
@@ -796,12 +796,12 @@ async function executeStepCapability(
   connector?: EnterpriseConnector,
   options: RunExecutionOptions = {}
 ): Promise<StepExecutionOutcome> {
-  const mcPolicy = db.getPolicy('pol_maker_checker_wire');
+  const mcPolicy = await db.getPolicy('pol_maker_checker_wire');
   const policyThreshold = mcPolicy?.thresholdAmount ?? 25_000;
 
   switch (step.capability) {
     case 'email.read': {
-      const inboxMails = db.listSandboxMails('inbox');
+      const inboxMails = await db.listSandboxMails('inbox');
       const requestedRef = extractWireRefCandidate(resolvedParams, ctx);
       const matchedMail =
         (requestedRef
@@ -817,9 +817,9 @@ async function executeStepCapability(
 
       if (matchedMail) {
         if (mode === 'live' && !matchedMail.read) {
-          db.markMailRead(matchedMail.id);
+          await db.markMailRead(matchedMail.id);
         }
-        const linkedWire = matchedMail.wireRef ? db.getWire(matchedMail.wireRef) : null;
+        const linkedWire = matchedMail.wireRef ? await db.getWire(matchedMail.wireRef) : null;
         const wireRef = matchedMail.wireRef ?? requestedRef ?? 'WR-88412';
         const counterparty =
           linkedWire?.counterparty ?? String(ctx.inputs.counterparty_name ?? 'Apex Industrial GmbH');
@@ -899,17 +899,17 @@ async function executeStepCapability(
 
     case 'desktop.action': {
       const wireRef = extractWireRefCandidate(resolvedParams, ctx);
-      const wire = wireRef ? db.getWire(wireRef) : null;
+      const wire = wireRef ? await db.getWire(wireRef) : null;
       const appName = String(resolvedParams.appName ?? 'CoreBank Desktop');
 
       if (wire) {
         if (mode === 'live') {
           const updatedWire =
-            db.placeWireHold(
+            (await db.placeWireHold(
               wire.wireRef,
               agent.codename,
               `Dual-control hold placed by ${agent.name} (${agent.codename}) in live execution.`
-            ) ?? wire;
+            )) ?? wire;
           const script = buildDesktopAutomationScript(step, resolvedParams, updatedWire, 'live');
           return {
             outputSummary: `CoreBank Live Ledger Mutated: Verified wire ${updatedWire.wireRef} (${updatedWire.counterparty}, variance $${updatedWire.varianceAmount.toLocaleString('en-US')}) and placed HOLD ${updatedWire.holdReference ?? ''} (${wire.status} → ${updatedWire.status}).`,
@@ -980,10 +980,10 @@ async function executeStepCapability(
         };
       }
 
-      // Non-CoreBank thick-client desktop app -> enqueue a real DesktopWorkerJob in SQLite
+      // Non-CoreBank thick-client desktop app -> enqueue a real DesktopWorkerJob
       // and pause this run waiting for the worker's /result callback!
       const script = buildDesktopAutomationScript(step, resolvedParams, null, mode);
-      const workerJob = db.createWorkerJob({
+      const workerJob = await db.createWorkerJob({
         agentId: agent.id,
         runId,
         stepId: step.id,
@@ -1018,7 +1018,7 @@ async function executeStepCapability(
     case 'spreadsheet.ops': {
       const rawCsv = typeof ctx.inputs.csv_data === 'string' ? ctx.inputs.csv_data.trim() : '';
       const wireRef = extractWireRefCandidate(resolvedParams, ctx);
-      const wire = !rawCsv && wireRef ? db.getWire(wireRef) : null;
+      const wire = !rawCsv && wireRef ? await db.getWire(wireRef) : null;
 
       if (wire) {
         const variance = Number((wire.settledAmount - wire.instructedAmount).toFixed(2));
@@ -1030,7 +1030,7 @@ async function executeStepCapability(
             : 'MATCHED';
 
         if (mode === 'live') {
-          const entry = db.insertReconEntry({
+          const entry = await db.insertReconEntry({
             batchId: 'BATCH-2026-1225',
             wireRef: wire.wireRef,
             instructedAmount: wire.instructedAmount,
@@ -1194,7 +1194,7 @@ async function executeStepCapability(
       }
 
       const wireRef = extractWireRefCandidate(resolvedParams, ctx) ?? 'WR-88412';
-      const wire = db.getWire(wireRef);
+      const wire = await db.getWire(wireRef);
       const script = buildBrowserAutomationScript(step, resolvedParams, wire);
 
       const counterparty =
@@ -1226,7 +1226,7 @@ async function executeStepCapability(
             : 'PENDING_SCREENING';
 
       if (mode === 'live') {
-        const filedCase = db.insertComplianceCase({
+        const filedCase = await db.insertComplianceCase({
           wireRef,
           counterparty,
           varianceAmount,
@@ -1293,7 +1293,7 @@ async function executeStepCapability(
 
     case 'email.send': {
       const wireRef = extractWireRefCandidate(resolvedParams, ctx);
-      const liveWire = wireRef ? db.getWire(wireRef) : null;
+      const liveWire = wireRef ? await db.getWire(wireRef) : null;
       const to = String(resolvedParams.to ?? 'wire-compliance@meridianbank.internal');
       const cc = resolvedParams.cc ? String(resolvedParams.cc) : undefined;
       const baseSubject = String(resolvedParams.subject ?? agent.name);
@@ -1332,7 +1332,7 @@ async function executeStepCapability(
           }
         }
 
-        const sentMail = db.insertSentMail({
+        const sentMail = await db.insertSentMail({
           from: fromAddr,
           to,
           cc,
@@ -1528,7 +1528,7 @@ async function executeStepCapability(
     }
 
     case 'llm.reason': {
-      const evaluatedAmount = evaluateObservedVariance(db, resolvedParams, ctx);
+      const evaluatedAmount = await evaluateObservedVariance(db, resolvedParams, ctx);
       const thresholdAmount = parseNumeric(
         resolvedParams.thresholdAmount ?? ctx.inputs.escalation_threshold,
         policyThreshold
@@ -1586,7 +1586,7 @@ async function executeStepCapability(
     }
 
     case 'mcp.call': {
-      const connectors = db.listConnectors();
+      const connectors = await db.listConnectors();
       const requestedConnId =
         typeof resolvedParams.connectorId === 'string' && resolvedParams.connectorId.trim()
           ? resolvedParams.connectorId.trim()
@@ -1611,7 +1611,7 @@ async function executeStepCapability(
 
       const decryptedSecret = await resolveConnectorSecret(
         mcpConnector,
-        db.getConnectorDecryptedSecret(mcpConnector.id)
+        await db.getConnectorDecryptedSecret(mcpConnector.id)
       );
       const mcpResult = await callMcpTool(
         mcpConnector,
@@ -1678,7 +1678,7 @@ async function executeStepCapability(
           step.title
       ).trim();
       const topK = Math.max(1, Math.min(10, Math.round(parseNumeric(resolvedParams.topK, 3))));
-      const citations = searchKnowledge(db, agent.id, query, topK);
+      const citations = await searchKnowledge(db, agent.id, query, topK);
 
       return {
         outputSummary:
@@ -1724,7 +1724,7 @@ async function executeStepCapability(
       let writtenItem: AgentMemoryItem | undefined;
       if (op === 'write' && memKey && memVal) {
         if (mode === 'live' || resolvedParams.persistInDryRun === true) {
-          writtenItem = db.upsertAgentMemory({
+          writtenItem = await db.upsertAgentMemory({
             agentId: agent.id,
             key: memKey,
             value: memVal,
@@ -1734,7 +1734,7 @@ async function executeStepCapability(
         }
       }
 
-      const memories = db.listAgentMemories(agent.id);
+      const memories = await db.listAgentMemories(agent.id);
       const summary = writtenItem
         ? `Persisted Long-Term Memory "${writtenItem.key}" (${writtenItem.kind}); ${memories.length} total memory item(s) active.`
         : op === 'write' && memKey
@@ -1783,7 +1783,7 @@ async function executeStepCapability(
 
       const artifacts: RunArtifact[] = [
         {
-          label: 'Sandboxed Transform Output (worker_threads 64MB + node:vm)',
+          label: 'Sandboxed Transform Output (isolated child_process --permission 64MB + node:vm)',
           type: 'json',
           content: JSON.stringify(parsedOutput, null, 2),
         },
@@ -1808,7 +1808,7 @@ async function executeStepCapability(
       }
 
       return {
-        outputSummary: `Executed sandboxed JavaScript transform (node:worker_threads 64MB heap limit + zero-global node:vm, 500ms cap) cleanly.`,
+        outputSummary: `Executed sandboxed JavaScript transform (isolated Node --permission child process, 64MB heap limit + frozen zero-global node:vm, 500ms cap) cleanly.`,
         artifacts,
         contextPatch: {
           transform_output: parsedOutput,
@@ -1835,13 +1835,13 @@ async function executeStepCapability(
       }
 
       let targetAgent: AgentSpec | null = requestedTargetId
-        ? db.getAgent(requestedTargetId)
+        ? await db.getAgent(requestedTargetId)
         : null;
 
       if (!targetAgent) {
-        const candidates = db
-          .listAgents()
-          .filter((a) => a.id !== agent.id && a.status === 'active');
+        const candidates = (await db.listAgents()).filter(
+          (a) => a.id !== agent.id && a.status === 'active'
+        );
         const preferredOrder = [
           'mcp_specialist',
           'workflow_ops',
@@ -1892,7 +1892,7 @@ async function executeStepCapability(
         }
       );
 
-      appendAudit(db, {
+      await appendAudit(db, {
         actorId: actor.id,
         actorName: actor.name,
         actorRole: actor.role,
@@ -2007,9 +2007,11 @@ async function advanceRunExecution(params: AdvanceRunParams): Promise<AgentRun> 
   } = params;
 
   const ctx = buildEffectiveContext(agent, run.inputs, run.steps, persistedContext);
-  const connectors = db.listConnectors();
-  const mcPolicy = db.getPolicy('pol_maker_checker_wire');
-  const egressPolicy = db.getPolicy('pol_email_domains');
+  const [connectors, mcPolicy, egressPolicy] = await Promise.all([
+    db.listConnectors(),
+    db.getPolicy('pol_maker_checker_wire'),
+    db.getPolicy('pol_email_domains'),
+  ]);
   const deadlineMs = Date.parse(deadlineAt) || Date.now() + DEFAULT_RUN_TIMEOUT_MS;
 
   for (let i = startIndex; i < blueprint.length; i++) {
@@ -2028,7 +2030,7 @@ async function advanceRunExecution(params: AdvanceRunParams): Promise<AgentRun> 
       run.status = 'failed';
       run.finishedAt = finishedAt;
       run.summary = `Timed out at Step ${bpStep.order} ("${bpStep.title}"): ${timeoutMsg}`;
-      appendAudit(db, {
+      await appendAudit(db, {
         actorId: actor.id,
         actorName: actor.name,
         actorRole: actor.role,
@@ -2054,7 +2056,7 @@ async function advanceRunExecution(params: AdvanceRunParams): Promise<AgentRun> 
       stepLog.outputSummary = `Skipped: condition "${bpStep.condition}" evaluated to false${
         condEval.reason ? ` (${condEval.reason})` : ''
       }.`;
-      db.saveAgentRun(run, { executionContext: ctx.stepOutputs });
+      await db.saveAgentRun(run, { executionContext: ctx.stepOutputs });
       continue;
     }
 
@@ -2100,7 +2102,7 @@ async function advanceRunExecution(params: AdvanceRunParams): Promise<AgentRun> 
       run.finishedAt = finishedAt;
       run.summary = `Blocked at Step ${bpStep.order} ("${bpStep.title}"): ${blockMsg}`;
 
-      appendAudit(db, {
+      await appendAudit(db, {
         actorId: actor.id,
         actorName: actor.name,
         actorRole: actor.role,
@@ -2170,7 +2172,7 @@ async function advanceRunExecution(params: AdvanceRunParams): Promise<AgentRun> 
         run.finishedAt = finishedAt;
         run.summary = `Blocked at Step ${bpStep.order} ("${bpStep.title}") by Egress Policy: domain "${badDomain}" not allowlisted.`;
 
-        appendAudit(db, {
+        await appendAudit(db, {
           actorId: actor.id,
           actorName: actor.name,
           actorRole: actor.role,
@@ -2195,7 +2197,7 @@ async function advanceRunExecution(params: AdvanceRunParams): Promise<AgentRun> 
 
     // 3. Evaluate Maker-Checker Dual Control Policy (pol_maker_checker_wire)
     const thresholdAmount = mcPolicy?.thresholdAmount ?? 25_000;
-    const observedVariance = evaluateObservedVariance(db, resolvedParams, ctx);
+    const observedVariance = await evaluateObservedVariance(db, resolvedParams, ctx);
     const isMutatingCapability =
       bpStep.capability === 'email.send' ||
       bpStep.capability === 'desktop.action' ||
@@ -2229,13 +2231,13 @@ async function advanceRunExecution(params: AdvanceRunParams): Promise<AgentRun> 
         `Approve Step ${bpStep.order} ("${bpStep.title}"${
           connector ? ` via ${connector.name}` : ''
         }) before continuing execution.`;
-      stepLog.artifacts = buildApprovalPreview(db, bpStep, resolvedParams, settings, ctx);
+      stepLog.artifacts = await buildApprovalPreview(db, bpStep, resolvedParams, settings, ctx);
       stepLog.outputSummary = `Paused at maker-checker approval gate for "${bpStep.title}" (${stepLog.policyTriggered}).`;
 
       run.status = 'awaiting_approval';
       run.summary = `Paused at Step ${bpStep.order}/${blueprint.length} ("${bpStep.title}") awaiting independent Checker countersignature.`;
 
-      appendAudit(db, {
+      await appendAudit(db, {
         actorId: actor.id,
         actorName: actor.name,
         actorRole: actor.role,
@@ -2264,7 +2266,7 @@ async function advanceRunExecution(params: AdvanceRunParams): Promise<AgentRun> 
 
     // 4. Execute step capability with deadline enforcement and onError/maxRetries handling
     stepLog.status = 'running';
-    db.saveAgentRun(run, { executionContext: ctx.stepOutputs });
+    await db.saveAgentRun(run, { executionContext: ctx.stepOutputs });
 
     const onError = bpStep.onError ?? 'abort';
     const maxRetries =
@@ -2353,7 +2355,7 @@ async function advanceRunExecution(params: AdvanceRunParams): Promise<AgentRun> 
         }
       }
 
-      db.saveAgentRun(run, { executionContext: ctx.stepOutputs, waitingJobId: null });
+      await db.saveAgentRun(run, { executionContext: ctx.stepOutputs, waitingJobId: null });
       continue;
     }
 
@@ -2367,7 +2369,7 @@ async function advanceRunExecution(params: AdvanceRunParams): Promise<AgentRun> 
       stepLog.finishedAt = finishedAt;
       stepLog.durationMs = Math.max(12, finishedMs - stepStartMs);
       stepLog.outputSummary = `Skipped after error (onError=skip): ${errMsg}`;
-      appendAudit(db, {
+      await appendAudit(db, {
         actorId: actor.id,
         actorName: actor.name,
         actorRole: actor.role,
@@ -2379,7 +2381,7 @@ async function advanceRunExecution(params: AdvanceRunParams): Promise<AgentRun> 
         outcome: 'warning',
         metadata: { agentId: agent.id, stepId: bpStep.id, stepOrder: bpStep.order, error: errMsg },
       });
-      db.saveAgentRun(run, { executionContext: ctx.stepOutputs, waitingJobId: null });
+      await db.saveAgentRun(run, { executionContext: ctx.stepOutputs, waitingJobId: null });
       continue;
     }
 
@@ -2390,7 +2392,7 @@ async function advanceRunExecution(params: AdvanceRunParams): Promise<AgentRun> 
       stepLog.outputSummary = `Paused for human intervention after error: ${errMsg}`;
       run.status = 'awaiting_approval';
       run.summary = `Paused at Step ${bpStep.order}/${blueprint.length} ("${bpStep.title}") for human intervention after error: ${errMsg}`;
-      appendAudit(db, {
+      await appendAudit(db, {
         actorId: actor.id,
         actorName: actor.name,
         actorRole: actor.role,
@@ -2416,7 +2418,7 @@ async function advanceRunExecution(params: AdvanceRunParams): Promise<AgentRun> 
     run.finishedAt = finishedAt;
     run.summary = `Run failed at Step ${bpStep.order} ("${bpStep.title}"): ${errMsg}`;
 
-    appendAudit(db, {
+    await appendAudit(db, {
       actorId: actor.id,
       actorName: actor.name,
       actorRole: actor.role,
@@ -2448,7 +2450,7 @@ async function advanceRunExecution(params: AdvanceRunParams): Promise<AgentRun> 
     approvedCount > 0 ? ` with ${approvedCount} dual-control approval sign-off(s)` : ''
   }${skippedCount > 0 ? ` (${skippedCount} skipped)` : ''}.`;
 
-  appendAudit(db, {
+  await appendAudit(db, {
     actorId: actor.id,
     actorName: actor.name,
     actorRole: actor.role,
@@ -2501,7 +2503,7 @@ export async function startAgentRun(
   const startedAt = new Date(startedMs).toISOString();
   const timeoutMs = Math.max(500, options.timeoutMs ?? DEFAULT_RUN_TIMEOUT_MS);
   const deadlineAt = new Date(startedMs + timeoutMs).toISOString();
-  const connectors = db.listConnectors();
+  const connectors = await db.listConnectors();
 
   const initialSteps: RunStepLog[] = blueprintSnapshot.map((bp, idx) => {
     const safeParams = bp.actionParams && typeof bp.actionParams === 'object' ? bp.actionParams : {};
@@ -2530,7 +2532,7 @@ export async function startAgentRun(
     startedAt,
   };
 
-  db.saveAgentRun(run, {
+  await db.saveAgentRun(run, {
     initiatedById: actor.id,
     blueprintSnapshot,
     executionContext: {},
@@ -2538,7 +2540,7 @@ export async function startAgentRun(
     waitingJobId: null,
   });
 
-  appendAudit(db, {
+  await appendAudit(db, {
     actorId: actor.id,
     actorName: actor.name,
     actorRole: actor.role,
@@ -2586,7 +2588,7 @@ export async function decideRunApproval(
   settings: InternalSettings,
   actor: ActorContext = DEFAULT_ACTOR
 ): Promise<AgentRun> {
-  const run = db.getAgentRun(runId);
+  const run = await db.getAgentRun(runId);
   if (!run || run.agentId !== agent.id) {
     throw new HttpError(404, 'Agent run not found');
   }
@@ -2610,13 +2612,15 @@ export async function decideRunApproval(
   };
 
   const targetStep = run.steps[awaitingStepIndex];
-  const runtime = db.getRunRuntimeState(run.id);
+  const [runtime, securityConfig, mcPolicy] = await Promise.all([
+    db.getRunRuntimeState(run.id),
+    db.getSecurityConfig(),
+    db.getPolicy('pol_maker_checker_wire'),
+  ]);
   const blueprint = runtime?.blueprintSnapshot ?? agent.blueprint;
   const bpIndex = blueprint.findIndex((b) => b.id === targetStep.stepId);
   const resumeIndex = bpIndex !== -1 ? bpIndex : awaitingStepIndex;
 
-  const securityConfig = db.getSecurityConfig();
-  const mcPolicy = db.getPolicy('pol_maker_checker_wire');
   const requireFourEyes =
     securityConfig.fourEyesEnforced || Boolean(mcPolicy?.enabled && mcPolicy.requireFourEyes);
 
@@ -2632,7 +2636,7 @@ export async function decideRunApproval(
       const initiator = run.initiatedBy ?? approverName;
       const violationMsg = `Four-Eyes Separation of Duties violation: '${initiator}' cannot self-approve a dual-control checkpoint (and Makers/Auditors cannot approve). Switch to an independent Checker or Admin to countersign.`;
 
-      appendAudit(db, {
+      await appendAudit(db, {
         actorId: effectiveActor.id,
         actorName: effectiveActor.name,
         actorRole: effectiveActor.role,
@@ -2705,7 +2709,7 @@ export async function decideRunApproval(
       decision.note?.trim() ? ` (${decision.note.trim()})` : ''
     }.`;
 
-    appendAudit(db, {
+    await appendAudit(db, {
       actorId: effectiveActor.id,
       actorName: effectiveActor.name,
       actorRole: effectiveActor.role,
@@ -2727,7 +2731,7 @@ export async function decideRunApproval(
     return db.saveAgentRun(run, { waitingJobId: null });
   }
 
-  appendAudit(db, {
+  await appendAudit(db, {
     actorId: effectiveActor.id,
     actorName: effectiveActor.name,
     actorRole: effectiveActor.role,
@@ -2749,7 +2753,7 @@ export async function decideRunApproval(
   // Grant a fresh execution budget window from the moment of approval so slow human reviews don't falsely time out execution
   const resumedDeadlineAt = new Date(Date.now() + DEFAULT_RUN_TIMEOUT_MS).toISOString();
   run.status = 'running';
-  db.saveAgentRun(run, { deadlineAt: resumedDeadlineAt, waitingJobId: null });
+  await db.saveAgentRun(run, { deadlineAt: resumedDeadlineAt, waitingJobId: null });
   return advanceRunExecution({
     db,
     agent,
@@ -2784,13 +2788,13 @@ export async function resumeRunFromWorkerJob(
   settings: InternalSettings,
   actor: ActorContext = DEFAULT_ACTOR
 ): Promise<AgentRun | null> {
-  const found = db.findRunByWaitingJobId(job.id);
+  const found = await db.findRunByWaitingJobId(job.id);
   if (!found) return null;
 
   const { run, runtime } = found;
   if (run.status !== 'running') return run;
 
-  const agent = db.getAgent(run.agentId);
+  const agent = await db.getAgent(run.agentId);
   if (!agent) return null;
 
   const blueprint = runtime.blueprintSnapshot ?? agent.blueprint;
@@ -2842,7 +2846,7 @@ export async function resumeRunFromWorkerJob(
     nextContext[bpStep.id] = stepLog.outputSummary;
 
     const deadlineAt = runtime.deadlineAt ?? new Date(Date.now() + DEFAULT_RUN_TIMEOUT_MS).toISOString();
-    db.saveAgentRun(run, {
+    await db.saveAgentRun(run, {
       executionContext: nextContext,
       waitingJobId: null,
     });
@@ -2871,7 +2875,7 @@ export async function resumeRunFromWorkerJob(
     stepLog.durationMs = durationMs;
     stepLog.outputSummary = `Skipped after desktop worker failure (onError=skip): ${errMsg}`;
     const deadlineAt = runtime.deadlineAt ?? new Date(Date.now() + DEFAULT_RUN_TIMEOUT_MS).toISOString();
-    db.saveAgentRun(run, { executionContext: nextContext, waitingJobId: null });
+    await db.saveAgentRun(run, { executionContext: nextContext, waitingJobId: null });
     return advanceRunExecution({
       db,
       agent,
@@ -2916,7 +2920,7 @@ export async function resumeRunFromWorkerJob(
   run.finishedAt = finishedAt;
   run.summary = `Run failed at Step ${bpStep.order} ("${bpStep.title}"): ${errMsg}`;
 
-  appendAudit(db, {
+  await appendAudit(db, {
     actorId: actor.id,
     actorName: actor.name,
     actorRole: actor.role,

@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -6,6 +7,8 @@ import type {
   AgentSpec,
   ProductionReadinessReport,
   ReadinessCheckItem,
+  RetentionRunSummary,
+  RetentionStatus,
   SchedulerStatus,
 } from '@cloner/shared';
 import type { ClonerDatabase } from '../db/database.js';
@@ -13,11 +16,17 @@ import { getAuthMode, type ActorContext } from './actorContext.js';
 import { HttpError, startAgentRun } from './agentRunner.js';
 import { getEffectiveProvider } from './aiProviders.js';
 import { appendAudit, verifyAuditChain } from './auditService.js';
-import { getEncryptionStatus, verifyWebhookSignature } from './cryptoService.js';
+import {
+  getAuditHmacKey,
+  getEncryptionStatus,
+  verifyWebhookSignature,
+} from './cryptoService.js';
+import { getRedisStoreHealth } from './redisStore.js';
 import { isSafeOutboundUrl } from './securityMiddleware.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+const SERVER_ROOT = path.resolve(__dirname, '..', '..');
 const REPO_ROOT = path.resolve(__dirname, '..', '..', '..');
 
 const SCHEDULER_ACTOR: ActorContext = {
@@ -144,16 +153,26 @@ export async function tickScheduler(
 
     // Reap expired desktop worker leases & timed-out runs every tick
     try {
-      db.reapExpiredWorkerJobs(nowMs);
-      db.reconcileExpiredRuns(nowMs);
+      await db.reapExpiredWorkerJobs(nowMs);
+      await db.reconcileExpiredRuns(nowMs);
     } catch (err) {
       console.error('[Echoform Scheduler] Lease/run maintenance failed:', err);
+    }
+
+    // Run scheduled data retention & cold-archive once per 24h UTC day (persisted in scheduler_fires)
+    try {
+      const retentionDayKey = `retention:${nowIso.slice(0, 10)}`;
+      if (await db.claimSchedulerFire('__system_retention__', retentionDayKey, nowIso)) {
+        await runDataRetentionCycle(db, { nowMs, actor: SCHEDULER_ACTOR });
+      }
+    } catch (err) {
+      console.error('[Echoform Scheduler] Scheduled data retention cycle failed:', err);
     }
 
     const minuteKey = nowIso.slice(0, 16); // YYYY-MM-DDTHH:MM
     const dueAgents: AgentSpec[] = [];
 
-    for (const agent of db.listAgents()) {
+    for (const agent of await db.listAgents()) {
       if (
         agent.status !== 'active' ||
         agent.trigger.type !== 'schedule' ||
@@ -168,7 +187,7 @@ export async function tickScheduler(
       }
 
       // Atomic DB-persisted deduplication across restarts and multi-instance workers
-      if (!db.claimSchedulerFire(agent.id, minuteKey, nowIso)) {
+      if (!(await db.claimSchedulerFire(agent.id, minuteKey, nowIso))) {
         continue;
       }
 
@@ -181,7 +200,7 @@ export async function tickScheduler(
       const batch = dueAgents.slice(offset, offset + SCHEDULER_MAX_CONCURRENCY);
       const settled = await Promise.allSettled(
         batch.map(async (agent) => {
-          const settings = db.getInternalSettings();
+          const settings = await db.getInternalSettings();
           const runMode: 'dry_run' | 'live' =
             agent.environment === 'production' ? 'live' : 'dry_run';
           const run = await startAgentRun(
@@ -194,7 +213,7 @@ export async function tickScheduler(
             settings,
             SCHEDULER_ACTOR
           );
-          appendAudit(db, {
+          await appendAudit(db, {
             actorId: SCHEDULER_ACTOR.id,
             actorName: SCHEDULER_ACTOR.name,
             actorRole: SCHEDULER_ACTOR.role,
@@ -280,9 +299,11 @@ export function stopScheduler(): void {
   schedulerRunning = false;
 }
 
-export function getSchedulerStatus(db: ClonerDatabase): SchedulerStatus {
-  const agents = db.listAgents();
-  const persistedLastFires = db.getLastSchedulerFires();
+export async function getSchedulerStatus(db: ClonerDatabase): Promise<SchedulerStatus> {
+  const [agents, persistedLastFires] = await Promise.all([
+    db.listAgents(),
+    db.getLastSchedulerFires(),
+  ]);
   const scheduledAgents = agents
     .filter((a) => a.trigger.type === 'schedule' || Boolean(a.trigger.cronExpression))
     .map((a) => ({
@@ -307,8 +328,8 @@ export async function fireScheduledAgentNow(
   actor: ActorContext
 ): Promise<AgentRun> {
   const nowIso = new Date().toISOString();
-  db.recordManualSchedulerFire(agent.id, nowIso);
-  const settings = db.getInternalSettings();
+  await db.recordManualSchedulerFire(agent.id, nowIso);
+  const settings = await db.getInternalSettings();
 
   const run = await startAgentRun(
     db,
@@ -321,7 +342,7 @@ export async function fireScheduledAgentNow(
     actor
   );
 
-  appendAudit(db, {
+  await appendAudit(db, {
     actorId: actor.id,
     actorName: actor.name,
     actorRole: actor.role,
@@ -375,17 +396,17 @@ export async function verifyAndTriggerWebhook(
     initiatorActor?: ActorContext;
   }
 ): Promise<{ run: AgentRun; verifiedSignature: string }> {
-  const agent = db.getAgent(agentId);
+  const agent = await db.getAgent(agentId);
   if (!agent) {
     throw new HttpError(404, 'Agent not found');
   }
 
   const effectiveActor = options?.initiatorActor ?? WEBHOOK_ACTOR;
-  const config = db.getWebhookConfig(agentId);
-  const secret = db.getWebhookSecretDecrypted(agentId);
+  const config = await db.getWebhookConfig(agentId);
+  const secret = await db.getWebhookSecretDecrypted(agentId);
 
   if (!config.enabled || !secret) {
-    appendAudit(db, {
+    await appendAudit(db, {
       actorId: effectiveActor.id,
       actorName: effectiveActor.name,
       actorRole: effectiveActor.role,
@@ -410,7 +431,7 @@ export async function verifyAndTriggerWebhook(
   // Require X-Echoform-Timestamp header and validate ±300s freshness window
   const cleanTs = timestampHeader?.trim() ?? '';
   if (!cleanTs) {
-    appendAudit(db, {
+    await appendAudit(db, {
       actorId: effectiveActor.id,
       actorName: effectiveActor.name,
       actorRole: effectiveActor.role,
@@ -428,7 +449,7 @@ export async function verifyAndTriggerWebhook(
   const rawNum = Number(cleanTs);
   const tsMs = Number.isFinite(rawNum) ? (rawNum < 1e12 ? rawNum * 1000 : rawNum) : Number.NaN;
   if (!Number.isFinite(tsMs) || Math.abs(Date.now() - tsMs) > WEBHOOK_TIMESTAMP_WINDOW_MS) {
-    appendAudit(db, {
+    await appendAudit(db, {
       actorId: effectiveActor.id,
       actorName: effectiveActor.name,
       actorRole: effectiveActor.role,
@@ -447,7 +468,7 @@ export async function verifyAndTriggerWebhook(
   const signedPayload = buildSignedWebhookPayload(cleanTs, rawBody);
   const valid = verifyWebhookSignature(secret, signedPayload, signatureHeader);
   if (!valid || !signatureHeader) {
-    appendAudit(db, {
+    await appendAudit(db, {
       actorId: effectiveActor.id,
       actorName: effectiveActor.name,
       actorRole: effectiveActor.role,
@@ -468,9 +489,9 @@ export async function verifyAndTriggerWebhook(
   // DB-backed replay protection with TTL >= timestamp freshness window
   if (!options?.allowReplay) {
     const nonceKey = `${cleanTs}:${signatureHeader.trim().toLowerCase()}`;
-    const isFresh = db.recordWebhookNonce(agentId, nonceKey, WEBHOOK_REPLAY_TTL_MS);
+    const isFresh = await db.recordWebhookNonce(agentId, nonceKey, WEBHOOK_REPLAY_TTL_MS);
     if (!isFresh) {
-      appendAudit(db, {
+      await appendAudit(db, {
         actorId: effectiveActor.id,
         actorName: effectiveActor.name,
         actorRole: effectiveActor.role,
@@ -501,7 +522,7 @@ export async function verifyAndTriggerWebhook(
         ? (parsedBody.body as Record<string, unknown>)
         : parsedBody;
 
-  const settings = db.getInternalSettings();
+  const settings = await db.getInternalSettings();
   const run = await startAgentRun(
     db,
     agent,
@@ -510,9 +531,9 @@ export async function verifyAndTriggerWebhook(
     effectiveActor
   );
 
-  const updatedHook = db.recordWebhookTrigger(agentId);
+  const updatedHook = await db.recordWebhookTrigger(agentId);
 
-  appendAudit(db, {
+  await appendAudit(db, {
     actorId: effectiveActor.id,
     actorName: effectiveActor.name,
     actorRole: effectiveActor.role,
@@ -536,24 +557,336 @@ export async function verifyAndTriggerWebhook(
   };
 }
 
-export function buildProductionReadinessReport(db: ClonerDatabase): ProductionReadinessReport {
+// ==================== DATA RETENTION & HMAC-SIGNED COLD ARCHIVE ====================
+
+const DEFAULT_RETENTION_RUNS_DAYS = 90;
+const DEFAULT_RETENTION_JOBS_DAYS = 30;
+const DEFAULT_RETENTION_AUDIT_ARCHIVE_DAYS = 90;
+
+function parseRetentionDaysEnv(raw: string | undefined, fallback: number): number {
+  const trimmed = raw?.trim();
+  if (!trimmed) return fallback;
+  const parsed = Number(trimmed);
+  if (!Number.isFinite(parsed) || parsed < 1) return fallback;
+  return Math.min(3650, Math.floor(parsed));
+}
+
+export function getRetentionConfig(db: ClonerDatabase): {
+  runsRetentionDays: number;
+  jobsRetentionDays: number;
+  auditArchiveDays: number;
+  archiveDir: string;
+} {
+  const runsRetentionDays = parseRetentionDaysEnv(
+    process.env.ECHOFORM_RETENTION_RUNS_DAYS,
+    DEFAULT_RETENTION_RUNS_DAYS
+  );
+  const jobsRetentionDays = parseRetentionDaysEnv(
+    process.env.ECHOFORM_RETENTION_JOBS_DAYS,
+    DEFAULT_RETENTION_JOBS_DAYS
+  );
+  const auditArchiveDays = parseRetentionDaysEnv(
+    process.env.ECHOFORM_RETENTION_AUDIT_ARCHIVE_DAYS,
+    DEFAULT_RETENTION_AUDIT_ARCHIVE_DAYS
+  );
+
+  const envArchiveDir = process.env.ECHOFORM_ARCHIVE_DIR?.trim();
+  const defaultDataDir =
+    db.dialect === 'sqlite' && db.dbPath && db.dbPath !== ':memory:'
+      ? path.dirname(path.resolve(db.dbPath))
+      : path.resolve(SERVER_ROOT, 'data');
+  const archiveDir = envArchiveDir
+    ? path.resolve(envArchiveDir)
+    : path.join(defaultDataDir, 'archives');
+
+  return {
+    runsRetentionDays,
+    jobsRetentionDays,
+    auditArchiveDays,
+    archiveDir,
+  };
+}
+
+export async function getRetentionStatus(db: ClonerDatabase): Promise<RetentionStatus> {
+  const cfg = getRetentionConfig(db);
+  const last = await db.getLastRetentionRun();
+  return {
+    runsRetentionDays: cfg.runsRetentionDays,
+    jobsRetentionDays: cfg.jobsRetentionDays,
+    auditArchiveDays: cfg.auditArchiveDays,
+    archiveDir: cfg.archiveDir,
+    lastRun: last?.summary ?? null,
+  };
+}
+
+/**
+ * Verifies the cryptographic SHA-256 + keyed HMAC-SHA256 footer of an Echoform
+ * cold-archive NDJSON file produced by `runDataRetentionCycle`.
+ */
+export function verifyRetentionArchiveFile(filePath: string): {
+  valid: boolean;
+  recordCount: number;
+  hmacSha256?: string;
+  error?: string;
+} {
+  try {
+    const content = fs.readFileSync(filePath, 'utf8');
+    const lines = content.split('\n').filter((line) => line.length > 0);
+    if (lines.length < 2) {
+      return {
+        valid: false,
+        recordCount: 0,
+        error: 'Archive file is missing header or signature footer.',
+      };
+    }
+
+    const header = JSON.parse(lines[0]) as { type?: string };
+    const footer = JSON.parse(lines[lines.length - 1]) as {
+      type?: string;
+      algorithm?: string;
+      recordCount?: number;
+      sha256?: string;
+      hmacSha256?: string;
+    };
+
+    if (header.type !== 'archive_header' || footer.type !== 'archive_signature') {
+      return { valid: false, recordCount: 0, error: 'Archive header or signature envelope invalid.' };
+    }
+
+    const bodyContent = `${lines.slice(0, -1).join('\n')}\n`;
+    const expectedSha = crypto.createHash('sha256').update(bodyContent, 'utf8').digest('hex');
+    const expectedHmac = crypto
+      .createHmac('sha256', getAuditHmacKey())
+      .update(bodyContent, 'utf8')
+      .digest('hex');
+
+    const actualRecordCount = lines.length - 2; // exclude header & signature lines
+    if (footer.recordCount !== actualRecordCount) {
+      return {
+        valid: false,
+        recordCount: actualRecordCount,
+        error: `Record count mismatch (expected ${footer.recordCount}, found ${actualRecordCount}).`,
+      };
+    }
+
+    const safeEq = (a: string | undefined, b: string): boolean => {
+      if (!a) return false;
+      const bufA = Buffer.from(a, 'utf8');
+      const bufB = Buffer.from(b, 'utf8');
+      return bufA.length === bufB.length && crypto.timingSafeEqual(bufA, bufB);
+    };
+
+    if (!safeEq(footer.sha256, expectedSha) || !safeEq(footer.hmacSha256, expectedHmac)) {
+      return {
+        valid: false,
+        recordCount: actualRecordCount,
+        error: 'Archive cryptographic HMAC-SHA256 / SHA-256 verification failed.',
+      };
+    }
+
+    return {
+      valid: true,
+      recordCount: actualRecordCount,
+      hmacSha256: footer.hmacSha256,
+    };
+  } catch (err) {
+    return {
+      valid: false,
+      recordCount: 0,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+/**
+ * Exports aged terminal `agent_runs`, terminal `desktop_worker_jobs`, and a non-destructive
+ * snapshot of aged `audit_logs` (preserving append-only DB audit triggers) to an
+ * HMAC-SHA256 signed NDJSON archive file in `archiveDir`, then prunes the archived
+ * terminal runs and worker jobs inside a single atomic DB transaction.
+ */
+export async function runDataRetentionCycle(
+  db: ClonerDatabase,
+  options?: { nowMs?: number; actor?: ActorContext }
+): Promise<RetentionRunSummary> {
+  const nowMs = options?.nowMs ?? Date.now();
+  const ranAt = new Date(nowMs).toISOString();
+  const actor = options?.actor ?? SCHEDULER_ACTOR;
+  const cfg = getRetentionConfig(db);
+
+  const runsCutoffIso = new Date(nowMs - cfg.runsRetentionDays * 86_400_000).toISOString();
+  const jobsCutoffIso = new Date(nowMs - cfg.jobsRetentionDays * 86_400_000).toISOString();
+  const auditCutoffIso = new Date(nowMs - cfg.auditArchiveDays * 86_400_000).toISOString();
+
+  const lastRunState = await db.getLastRetentionRun();
+  const prevLastArchivedAuditSeq = lastRunState?.lastArchivedAuditSeq ?? 0;
+
+  const [agedRuns, agedJobs, agedAudits] = await Promise.all([
+    db.listAgedTerminalRuns(runsCutoffIso),
+    db.listAgedTerminalWorkerJobs(jobsCutoffIso),
+    db.listAgedAuditLogsForArchive(auditCutoffIso, prevLastArchivedAuditSeq),
+  ]);
+
+  const highestArchivedAuditSeq =
+    agedAudits.length > 0
+      ? agedAudits[agedAudits.length - 1].seq
+      : prevLastArchivedAuditSeq;
+
+  let archivePath: string | null = null;
+  const totalArchived = agedRuns.length + agedJobs.length + agedAudits.length;
+
+  if (totalArchived > 0) {
+    fs.mkdirSync(cfg.archiveDir, { recursive: true });
+    const safeTs = ranAt.replace(/[:.]/g, '-');
+    const shortRand = crypto.randomBytes(4).toString('hex');
+    const finalPath = path.join(cfg.archiveDir, `echoform-archive-${safeTs}-${shortRand}.ndjson`);
+    const tmpPath = `${finalPath}.tmp.${crypto.randomBytes(4).toString('hex')}`;
+
+    const lines: string[] = [
+      JSON.stringify({
+        type: 'archive_header',
+        version: 1,
+        ranAt,
+        cutoffs: {
+          runs: runsCutoffIso,
+          jobs: jobsCutoffIso,
+          audit: auditCutoffIso,
+        },
+        retentionDays: {
+          runs: cfg.runsRetentionDays,
+          jobs: cfg.jobsRetentionDays,
+          audit: cfg.auditArchiveDays,
+        },
+      }),
+    ];
+
+    for (const run of agedRuns) {
+      lines.push(JSON.stringify({ type: 'agent_run', data: run }));
+    }
+    for (const job of agedJobs) {
+      lines.push(JSON.stringify({ type: 'desktop_worker_job', data: job }));
+    }
+    for (const entry of agedAudits) {
+      lines.push(JSON.stringify({ type: 'audit_log', data: entry }));
+    }
+
+    const bodyContent = `${lines.join('\n')}\n`;
+    const sha256 = crypto.createHash('sha256').update(bodyContent, 'utf8').digest('hex');
+    const hmacSha256 = crypto
+      .createHmac('sha256', getAuditHmacKey())
+      .update(bodyContent, 'utf8')
+      .digest('hex');
+
+    const footerLine = JSON.stringify({
+      type: 'archive_signature',
+      algorithm: 'HMAC-SHA256',
+      recordCount: totalArchived,
+      sha256,
+      hmacSha256,
+    });
+
+    try {
+      fs.writeFileSync(tmpPath, `${bodyContent}${footerLine}\n`, {
+        encoding: 'utf8',
+        mode: 0o600,
+      });
+      fs.renameSync(tmpPath, finalPath);
+      archivePath = finalPath;
+    } catch (err) {
+      try {
+        if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+      } catch {
+        // ignore temp cleanup failure
+      }
+      throw err;
+    }
+  }
+
+  // Prune ONLY archived terminal agent_runs and desktop_worker_jobs atomically;
+  // NEVER modify or delete append-only audit_logs rows.
+  const { prunedRuns, prunedJobs } = await db.pruneArchivedTerminalRecords(
+    agedRuns.map((r) => r.id),
+    agedJobs.map((j) => j.id)
+  );
+
+  const summary: RetentionRunSummary = {
+    archivedRuns: agedRuns.length,
+    prunedRuns,
+    archivedJobs: agedJobs.length,
+    prunedJobs,
+    archivedAuditRows: agedAudits.length,
+    archivePath,
+    ranAt,
+  };
+
+  await db.recordRetentionRun(summary, highestArchivedAuditSeq);
+
+  await appendAudit(db, {
+    actorId: actor.id,
+    actorName: actor.name,
+    actorRole: actor.role,
+    appSource: actor.authSource === 'system' ? 'runtime' : 'admin',
+    action: 'retention.cycle_completed',
+    resourceType: 'security',
+    resourceId: archivePath ? path.basename(archivePath) : 'retention_noop',
+    summary: `Data retention cycle completed: archived/pruned ${summary.prunedRuns} run(s) & ${summary.prunedJobs} worker job(s), snapshotted ${summary.archivedAuditRows} audit row(s)${
+      archivePath ? ` -> ${path.basename(archivePath)}` : ' (no aged records)'
+    }.`,
+    outcome: 'success',
+    metadata: {
+      archivedRuns: summary.archivedRuns,
+      prunedRuns: summary.prunedRuns,
+      archivedJobs: summary.archivedJobs,
+      prunedJobs: summary.prunedJobs,
+      archivedAuditRows: summary.archivedAuditRows,
+      archivePath: summary.archivePath,
+      runsRetentionDays: cfg.runsRetentionDays,
+      jobsRetentionDays: cfg.jobsRetentionDays,
+      auditArchiveDays: cfg.auditArchiveDays,
+    },
+  });
+
+  return summary;
+}
+
+export async function buildProductionReadinessReport(
+  db: ClonerDatabase
+): Promise<ProductionReadinessReport> {
   const enc = getEncryptionStatus();
   const authMode = getAuthMode();
-  const audit = verifyAuditChain(db);
-  const securityCfg = db.getSecurityConfig();
-  const mcPolicy = db.getPolicy('pol_maker_checker_wire');
-  const connectors = db.listConnectors();
+  const [
+    audit,
+    securityCfg,
+    mcPolicy,
+    connectors,
+    userCount,
+    settings,
+    workerStats,
+    staleRunningRuns,
+    activeWorkerTokens,
+    retentionStatus,
+  ] = await Promise.all([
+    verifyAuditChain(db),
+    db.getSecurityConfig(),
+    db.getPolicy('pol_maker_checker_wire'),
+    db.listConnectors(),
+    db.countUsers(),
+    db.getInternalSettings(),
+    db.getWorkerQueueStats(),
+    db.countStaleRunningRuns(),
+    db.countActiveWorkerTokens(),
+    getRetentionStatus(db),
+  ]);
+
   const enabledConnectors = connectors.filter((c) => c.enabled);
   const degradedConnectors = enabledConnectors.filter((c) => c.status === 'degraded');
   const mcpConnector = connectors.find((c) => c.capabilities.includes('mcp.call'));
   const hasDockerKit =
     fs.existsSync(path.join(REPO_ROOT, 'Dockerfile')) &&
     fs.existsSync(path.join(REPO_ROOT, 'docker-compose.yml'));
-  const userCount = db.countUsers();
-  const settings = db.getInternalSettings();
   const effectiveAi = getEffectiveProvider(settings);
-  const workerStats = db.getWorkerQueueStats();
-  const staleRunningRuns = db.countStaleRunningRuns();
+  const allowCookieWorkerAuth =
+    process.env.ECHOFORM_ALLOW_COOKIE_WORKER_AUTH?.trim().toLowerCase() === 'true';
+  const redisHealth = getRedisStoreHealth();
 
   // Execute live SSRF guard assertions instead of returning a hardcoded pass
   const ssrfGuardVerified =
@@ -597,6 +930,53 @@ export function buildProductionReadinessReport(db: ClonerDatabase): ProductionRe
       ? `Detected ${staleRunningRuns} stale/timed-out running run(s) and ${workerStats.expiredLeases} expired worker lease(s).`
       : `Queue healthy: ${workerStats.queued} queued, ${workerStats.claimed} active, ${workerStats.completed} completed, ${workerStats.failed} failed; 0 stale runs.`;
 
+  const hasPendingWorkerJobs = workerStats.queued + workerStats.claimed > 0;
+  const workerTokenStatus: ReadinessCheckItem['status'] =
+    authMode !== 'enforced' ||
+    allowCookieWorkerAuth ||
+    (hasPendingWorkerJobs && activeWorkerTokens === 0)
+      ? 'warn'
+      : 'pass';
+  const workerTokenDetail =
+    authMode !== 'enforced'
+      ? `Running in demo_hybrid mode (cookie/actor worker mutations allowed; ${activeWorkerTokens} active efw_* token(s)). Switch to enforced mode for strict worker token authentication.`
+      : allowCookieWorkerAuth
+        ? `ECHOFORM_ALLOW_COOKIE_WORKER_AUTH=true weakens strict worker token enforcement (${activeWorkerTokens} active token(s)).`
+        : hasPendingWorkerJobs && activeWorkerTokens === 0
+          ? `${workerStats.queued + workerStats.claimed} worker job(s) pending with 0 active worker API tokens provisioned.`
+          : `Strict worker API token enforcement active on mutating /api/worker/jobs/* endpoints (${activeWorkerTokens} active efw_* token(s)).`;
+
+  const retentionCheckStatus: ReadinessCheckItem['status'] =
+    schedulerRunning || retentionStatus.lastRun !== null ? 'pass' : 'warn';
+  const retentionCheckDetail =
+    schedulerRunning || retentionStatus.lastRun !== null
+      ? `Retention active (runs=${retentionStatus.runsRetentionDays}d, jobs=${retentionStatus.jobsRetentionDays}d, audit=${retentionStatus.auditArchiveDays}d); HMAC-signed cold archive at ${retentionStatus.archiveDir}${
+          retentionStatus.lastRun ? `; last run ${retentionStatus.lastRun.ranAt}` : '; 24h schedule armed'
+        }.`
+      : `Retention windows configured (runs=${retentionStatus.runsRetentionDays}d, jobs=${retentionStatus.jobsRetentionDays}d, audit=${retentionStatus.auditArchiveDays}d), but 24h scheduler is idle and no cycle has run yet.`;
+
+  const redisCheckStatus: ReadinessCheckItem['status'] =
+    !redisHealth.configured
+      ? 'pass'
+      : redisHealth.status === 'degraded'
+        ? 'warn'
+        : 'pass';
+  const redisCheckDetail = !redisHealth.configured
+    ? 'Single-node bounded in-memory rate-limit & lockout store active (set optional REDIS_URL for multi-node distributed coordination).'
+    : redisHealth.status === 'degraded'
+      ? `Distributed Redis store (${redisHealth.endpoint ?? 'REDIS_URL'}) degraded (${redisHealth.lastError ?? 'unreachable'}); serving via bounded in-memory fallback (${redisHealth.fallbackCount} fallback(s)).`
+      : `Distributed Redis store active at ${redisHealth.endpoint} (status=${redisHealth.status}${redisHealth.tls ? ', TLS' : ''}).`;
+
+  const isProdNodeEnv = process.env.NODE_ENV === 'production';
+  const dbHaStatus: ReadinessCheckItem['status'] =
+    db.dialect === 'postgres' ? 'pass' : isProdNodeEnv ? 'warn' : 'pass';
+  const dbHaDetail =
+    db.dialect === 'postgres'
+      ? 'Multi-node PostgreSQL 17 HA runtime active via DATABASE_URL with Row-Level Security and append-only audit triggers.'
+      : isProdNodeEnv
+        ? 'Running single-node SQLite WAL in NODE_ENV=production without DATABASE_URL. Configure PostgreSQL 17 HA (DATABASE_URL) for multi-node high availability.'
+        : 'Single-node SQLite WAL active in non-production environment (set DATABASE_URL to activate multi-node PostgreSQL 17 HA).';
+
   const checks: ReadinessCheckItem[] = [
     {
       id: 'aes_encryption',
@@ -619,6 +999,13 @@ export function buildProductionReadinessReport(db: ClonerDatabase): ProductionRe
             ? `Strict enforced cookie auth active (${userCount} scrypt-hashed RBAC user(s)); untrusted actor headers ignored.`
             : 'Enforced auth active with 0 users configured — bootstrap an admin account.'
           : `Running in demo_hybrid mode (${userCount} user(s)). Set ECHOFORM_AUTH_MODE=enforced for production.`,
+    },
+    {
+      id: 'worker_api_tokens',
+      category: 'security',
+      label: 'Dedicated Desktop Worker API Tokens',
+      status: workerTokenStatus,
+      detail: workerTokenDetail,
     },
     {
       id: 'ssrf_guard',
@@ -654,6 +1041,20 @@ export function buildProductionReadinessReport(db: ClonerDatabase): ProductionRe
           : 'Four-Eyes or Maker-Checker policy is partially relaxed in Security Governance.',
     },
     {
+      id: 'data_retention_archive',
+      category: 'governance',
+      label: 'Data Retention & HMAC-Signed Cold Archive',
+      status: retentionCheckStatus,
+      detail: retentionCheckDetail,
+    },
+    {
+      id: 'database_ha',
+      category: 'runtime',
+      label: 'Database Engine & Multi-Node HA Posture',
+      status: dbHaStatus,
+      detail: dbHaDetail,
+    },
+    {
       id: 'connectors_health',
       category: 'runtime',
       label: 'Enterprise Connectors Health',
@@ -663,10 +1064,10 @@ export function buildProductionReadinessReport(db: ClonerDatabase): ProductionRe
     {
       id: 'mcp_engine',
       category: 'runtime',
-      label: 'Live MCP JSON-RPC 2.0 Runtime & Sandbox VM',
+      label: 'Live MCP JSON-RPC 2.0 Runtime & Isolated Sandbox',
       status: mcpConnector?.enabled ? 'pass' : 'warn',
       detail: mcpConnector?.enabled
-        ? `Live MCP server (${mcpConnector.endpointUrl}) active alongside 64MB worker_threads heap-isolated code.transform sandbox and multi-agent cycle-guarded delegation.`
+        ? `Live MCP server (${mcpConnector.endpointUrl}) active alongside 64MB isolated Node --permission child-process code.transform sandbox and multi-agent cycle-guarded delegation.`
         : 'Enable an MCP connector in Admin Portal to activate JSON-RPC 2.0 tool discovery.',
     },
     {
@@ -679,6 +1080,13 @@ export function buildProductionReadinessReport(db: ClonerDatabase): ProductionRe
             schedulerTickIntervalMs / 1000
           )}s, DB-deduped) with timestamp-bound HMAC-SHA256 webhooks.`
         : 'Cron scheduler is idle; timestamp-bound HMAC-SHA256 webhooks ready.',
+    },
+    {
+      id: 'distributed_redis_store',
+      category: 'runtime',
+      label: 'Rate-Limit & Lockout Store (Optional Redis)',
+      status: redisCheckStatus,
+      detail: redisCheckDetail,
     },
     {
       id: 'ai_and_email_runtime',
@@ -721,4 +1129,3 @@ export function buildProductionReadinessReport(db: ClonerDatabase): ProductionRe
     generatedAt: new Date().toISOString(),
   };
 }
-

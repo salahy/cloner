@@ -28,6 +28,8 @@ import type {
   UpdateConnectorPayload,
 } from '@cloner/shared';
 import { api } from '../api/client';
+import '../styles/forge.css';
+import '../styles/enterprise.css';
 
 export interface ConnectorsAdminViewProps {
   connectors: EnterpriseConnector[];

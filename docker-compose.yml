@@ -30,6 +30,17 @@ services:
       ECHOFORM_AUDIT_HMAC_KEY: "${ECHOFORM_AUDIT_HMAC_KEY:-}"
       ECHOFORM_RUN_TIMEOUT_MS: "${ECHOFORM_RUN_TIMEOUT_MS:-}"
       ECHOFORM_MCP_URL: "${ECHOFORM_MCP_URL:-}"
+      DATABASE_URL: "${DATABASE_URL:-}"
+      PGSSLMODE: "${PGSSLMODE:-}"
+      ECHOFORM_PG_POOL_MAX: "${ECHOFORM_PG_POOL_MAX:-}"
+      ECHOFORM_PG_STATEMENT_TIMEOUT_MS: "${ECHOFORM_PG_STATEMENT_TIMEOUT_MS:-}"
+      ECHOFORM_TENANT_ID: "${ECHOFORM_TENANT_ID:-ten_default}"
+      REDIS_URL: "${REDIS_URL:-}"
+      ECHOFORM_ALLOW_COOKIE_WORKER_AUTH: "${ECHOFORM_ALLOW_COOKIE_WORKER_AUTH:-false}"
+      ECHOFORM_RETENTION_RUNS_DAYS: "${ECHOFORM_RETENTION_RUNS_DAYS:-90}"
+      ECHOFORM_RETENTION_JOBS_DAYS: "${ECHOFORM_RETENTION_JOBS_DAYS:-30}"
+      ECHOFORM_RETENTION_AUDIT_ARCHIVE_DAYS: "${ECHOFORM_RETENTION_AUDIT_ARCHIVE_DAYS:-90}"
+      ECHOFORM_ARCHIVE_DIR: "${ECHOFORM_ARCHIVE_DIR:-/app/server/data/archives}"
       CLONER_DB_PATH: "/app/server/data/cloner.sqlite"
       CLONER_UPLOADS_DIR: "/app/server/uploads"
       GEMINI_API_KEY: "${GEMINI_API_KEY:-}"
@@ -65,8 +76,53 @@ services:
       retries: 3
       start_period: 15s
 
+  # Optional HA Infrastructure Profile: `docker compose --profile ha up -d`
+  # Set DATABASE_URL=postgres://echoform:${POSTGRES_PASSWORD:-echoform_dev_pass}@postgres:5432/echoform
+  # and REDIS_URL=redis://redis:6379/0 in `.env` when running with `--profile ha`.
+  postgres:
+    image: postgres:17-alpine
+    container_name: echoform-postgres
+    profiles: ["ha"]
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: "${POSTGRES_DB:-echoform}"
+      POSTGRES_USER: "${POSTGRES_USER:-echoform}"
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:-echoform_dev_pass}"
+    volumes:
+      - echoform_postgres_data:/var/lib/postgresql/data
+      - ./server/db/postgres-schema.sql:/docker-entrypoint-initdb.d/01-echoform-schema.sql:ro
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-echoform} -d ${POSTGRES_DB:-echoform}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  redis:
+    image: redis:7-alpine
+    container_name: echoform-redis
+    profiles: ["ha"]
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory", "256mb", "--maxmemory-policy", "allkeys-lru"]
+    volumes:
+      - echoform_redis_data:/data
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+
 volumes:
   echoform_data:
     driver: local
   echoform_uploads:
+    driver: local
+  echoform_postgres_data:
+    driver: local
+  echoform_redis_data:
     driver: local

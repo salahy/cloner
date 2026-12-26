@@ -42,18 +42,18 @@ const SECRET_SETTINGS_KEYS = new Set([
 export function createSettingsRouter(db: ClonerDatabase): Router {
   const router = Router();
 
-  router.get('/', (_req, res, next) => {
+  router.get('/', async (_req, res, next) => {
     try {
-      res.json(db.getPublicSettings());
+      res.json(await db.getPublicSettings());
     } catch (err) {
       next(err);
     }
   });
 
-  router.patch('/', (req, res, next) => {
+  router.patch('/', async (req, res, next) => {
     try {
-      const actor = resolveVerifiedActor(req, db);
-      requireAdminRole(actor, db, 'modify platform provider and SMTP settings');
+      const actor = await resolveVerifiedActor(req, db);
+      await requireAdminRole(actor, db, 'modify platform provider and SMTP settings');
 
       const parsed = updateSettingsSchema.safeParse(req.body ?? {});
       if (!parsed.success) {
@@ -61,8 +61,8 @@ export function createSettingsRouter(db: ClonerDatabase): Router {
         return;
       }
 
-      const before = db.getPublicSettings();
-      const updated = db.updateSettings(parsed.data);
+      const before = await db.getPublicSettings();
+      const updated = await db.updateSettings(parsed.data);
 
       const redactedDiff: Record<string, unknown> = {};
       for (const [key, value] of Object.entries(parsed.data)) {
@@ -80,7 +80,7 @@ export function createSettingsRouter(db: ClonerDatabase): Router {
       }
 
       const changedKeys = Object.keys(redactedDiff);
-      appendAudit(db, {
+      await appendAudit(db, {
         actorId: actor.id,
         actorName: actor.name,
         actorRole: actor.role,
@@ -104,10 +104,10 @@ export function createSettingsRouter(db: ClonerDatabase): Router {
 
   router.post('/test-provider', async (req, res, next) => {
     try {
-      const actor = resolveVerifiedActor(req, db);
-      forbidAuditorRole(actor, db, 'test AI provider connectivity');
+      const actor = await resolveVerifiedActor(req, db);
+      await forbidAuditorRole(actor, db, 'test AI provider connectivity');
 
-      const settings = db.getInternalSettings();
+      const settings = await db.getInternalSettings();
       const result = await testProviderConnection(settings);
       res.json(result);
     } catch (err) {

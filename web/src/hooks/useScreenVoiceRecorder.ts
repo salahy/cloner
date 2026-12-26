@@ -1,7 +1,20 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { Dispatch, SetStateAction } from 'react';
+import type { MediaAsset } from '@cloner/shared';
+import { api } from '../api/client';
+import {
+  DEFAULT_CHUNK_SIZE_BYTES,
+  MAX_CHUNK_UPLOAD_RETRIES,
+  uploadChunkWithRetry,
+} from '../utils/chunkedUpload';
 
 export type RecorderState = 'idle' | 'starting' | 'recording' | 'paused' | 'stopping';
+
+export interface StreamingUploadStatus {
+  active: boolean;
+  partsUploaded: number;
+  uploadedBytes: number;
+}
 
 export interface CapturedTranscriptLine {
   id: string;
@@ -73,6 +86,10 @@ export interface StartDesktopCaptureOptions {
   initialAppContext?: string;
   /** Opt-in flag for browser SpeechRecognition (sends mic audio to browser speech servers). Defaults to false. */
   enableBrowserStt?: boolean;
+  /** Optional existing session ID to enable threshold-based live chunked streaming uploads. */
+  sessionId?: string;
+  /** Override flush threshold in bytes for live chunk streaming (defaults to 5 MB). */
+  streamingChunkBytes?: number;
 }
 
 export interface StartVoiceOnlyOptions {
@@ -80,6 +97,10 @@ export interface StartVoiceOnlyOptions {
   allowSilentFallback?: boolean;
   /** Opt-in flag for browser SpeechRecognition (sends mic audio to browser speech servers). Defaults to false. */
   enableBrowserStt?: boolean;
+  /** Optional existing session ID to enable threshold-based live chunked streaming uploads. */
+  sessionId?: string;
+  /** Override flush threshold in bytes for live chunk streaming (defaults to 5 MB). */
+  streamingChunkBytes?: number;
 }
 
 export interface StopCaptureResult {
@@ -87,6 +108,10 @@ export interface StopCaptureResult {
   screenMimeType: string;
   voiceAudioBlob: Blob | null;
   voiceMimeType: string;
+  /** Present when the screen track was already streamed and finalized via chunked upload. */
+  streamedScreenAsset?: MediaAsset | null;
+  /** Present when the voice track was already streamed and finalized via chunked upload. */
+  streamedVoiceAsset?: MediaAsset | null;
   durationMs: number;
   transcript: CapturedTranscriptLine[];
   keyframes: CapturedKeyframe[];
@@ -110,6 +135,7 @@ export interface UseScreenVoiceRecorderResult {
   screenEnabled: boolean;
   activeOsWindow: OsActiveWindowInfo | null;
   privacyAutoPausedRule: string | null;
+  streamingUploadStatus: StreamingUploadStatus;
   error: string | null;
   startDesktopCapture: (options?: StartDesktopCaptureOptions) => Promise<boolean>;
   startVoiceOnlyCapture: (options?: StartVoiceOnlyOptions) => Promise<boolean>;
@@ -213,51 +239,74 @@ function makeLocalId(prefix: string): string {
 
 function stopMediaRecorderAsync(
   recorder: MediaRecorder | null,
-  chunks: Blob[],
+  getChunks: () => Blob[],
   fallbackMime: string
 ): Promise<{ blob: Blob | null; mimeType: string }> {
   return new Promise((resolve) => {
+    const buildResult = (mime: string) => {
+      const current = getChunks();
+      resolve({
+        blob: current.length > 0 ? new Blob(current, { type: mime }) : null,
+        mimeType: mime,
+      });
+    };
+
     if (!recorder) {
-      if (chunks.length > 0) {
-        resolve({
-          blob: new Blob(chunks, { type: fallbackMime }),
-          mimeType: fallbackMime,
-        });
-      } else {
-        resolve({ blob: null, mimeType: fallbackMime });
-      }
+      buildResult(fallbackMime);
       return;
     }
 
     if (recorder.state === 'inactive') {
-      const mime = recorder.mimeType || fallbackMime;
-      resolve({
-        blob: chunks.length > 0 ? new Blob(chunks, { type: mime }) : null,
-        mimeType: mime,
-      });
+      buildResult(recorder.mimeType || fallbackMime);
       return;
     }
 
     const mime = recorder.mimeType || fallbackMime;
     recorder.onstop = () => {
-      resolve({
-        blob: chunks.length > 0 ? new Blob(chunks, { type: mime }) : null,
-        mimeType: mime,
-      });
+      buildResult(mime);
     };
     try {
       recorder.stop();
     } catch {
-      resolve({
-        blob: chunks.length > 0 ? new Blob(chunks, { type: mime }) : null,
-        mimeType: mime,
-      });
+      buildResult(mime);
     }
   });
 }
 
 const MAX_BUFFERED_KEYFRAMES = 60;
 const MAX_MEDIA_BUFFER_BYTES = 250 * 1024 * 1024; // 250 MB safety cap
+
+interface LiveChunkStream {
+  sessionId: string;
+  kind: 'screen_video' | 'voice_audio';
+  filename: string;
+  mimeType: string;
+  thresholdBytes: number;
+  customThreshold: boolean;
+  uploadId: string | null;
+  partsUploaded: number;
+  uploadedBytes: number;
+  failed: boolean;
+  aborted: boolean;
+  abortController: AbortController;
+  chain: Promise<void>;
+}
+
+const IDLE_STREAMING_STATUS: StreamingUploadStatus = {
+  active: false,
+  partsUploaded: 0,
+  uploadedBytes: 0,
+};
+
+function mimeToExt(mime: string, fallback: 'webm' | 'mp4' | 'm4a' = 'webm'): string {
+  const lower = (mime || '').toLowerCase();
+  if (lower.includes('mp4')) return fallback === 'm4a' ? 'm4a' : 'mp4';
+  if (lower.includes('ogg')) return 'ogg';
+  if (lower.includes('wav')) return 'wav';
+  if (lower.includes('mpeg') || lower.includes('mp3')) return 'mp3';
+  if (lower.includes('aac')) return 'aac';
+  return fallback;
+}
 
 function stopStreamTracks(stream: MediaStream | null): void {
   if (!stream) return;
@@ -291,6 +340,8 @@ export function useScreenVoiceRecorder(
   const [privacyAutoPausedRule, setPrivacyAutoPausedRule] = useState<string | null>(
     null
   );
+  const [streamingUploadStatus, setStreamingUploadStatus] =
+    useState<StreamingUploadStatus>(IDLE_STREAMING_STATUS);
   const [error, setError] = useState<string | null>(null);
 
   const mountedRef = useRef<boolean>(true);
@@ -307,6 +358,10 @@ export function useScreenVoiceRecorder(
   const voiceRecorderRef = useRef<MediaRecorder | null>(null);
   const screenChunksRef = useRef<Blob[]>([]);
   const voiceChunksRef = useRef<Blob[]>([]);
+  const screenPendingBytesRef = useRef<number>(0);
+  const voicePendingBytesRef = useRef<number>(0);
+  const screenStreamUploadRef = useRef<LiveChunkStream | null>(null);
+  const voiceStreamUploadRef = useRef<LiveChunkStream | null>(null);
   const mediaBufferedBytesRef = useRef<number>(0);
   const mediaCapWarnedRef = useRef<boolean>(false);
   const screenMimeRef = useRef<string>('video/webm');
@@ -993,6 +1048,198 @@ export function useScreenVoiceRecorder(
     setMicEnabled(false);
   }, []);
 
+  const syncStreamingUploadStatus = useCallback(() => {
+    if (!mountedRef.current) return;
+    const screen = screenStreamUploadRef.current;
+    const voice = voiceStreamUploadRef.current;
+    const partsUploaded =
+      (screen?.partsUploaded ?? 0) + (voice?.partsUploaded ?? 0);
+    const uploadedBytes =
+      (screen?.uploadedBytes ?? 0) + (voice?.uploadedBytes ?? 0);
+    const active = Boolean(
+      (screen && !screen.failed && !screen.aborted && screen.uploadId) ||
+        (voice && !voice.failed && !voice.aborted && voice.uploadId)
+    );
+    setStreamingUploadStatus({ active, partsUploaded, uploadedBytes });
+  }, []);
+
+  const abortLiveChunkStream = useCallback((stream: LiveChunkStream | null) => {
+    if (!stream) return;
+    stream.aborted = true;
+    stream.abortController.abort();
+    if (stream.uploadId) {
+      const uploadId = stream.uploadId;
+      stream.uploadId = null;
+      void api.abortChunkedMediaUpload(stream.sessionId, uploadId).catch(() => {
+        // Best-effort server cleanup
+      });
+    }
+  }, []);
+
+  const abortAllLiveChunkStreams = useCallback(() => {
+    abortLiveChunkStream(screenStreamUploadRef.current);
+    abortLiveChunkStream(voiceStreamUploadRef.current);
+    screenStreamUploadRef.current = null;
+    voiceStreamUploadRef.current = null;
+    screenPendingBytesRef.current = 0;
+    voicePendingBytesRef.current = 0;
+    if (mountedRef.current) {
+      setStreamingUploadStatus(IDLE_STREAMING_STATUS);
+    }
+  }, [abortLiveChunkStream]);
+
+  const createLiveChunkStream = useCallback(
+    (
+      sessionId: string,
+      kind: 'screen_video' | 'voice_audio',
+      filename: string,
+      mimeType: string,
+      customThresholdBytes?: number
+    ): LiveChunkStream => ({
+      sessionId,
+      kind,
+      filename,
+      mimeType,
+      thresholdBytes:
+        customThresholdBytes && customThresholdBytes > 0
+          ? customThresholdBytes
+          : DEFAULT_CHUNK_SIZE_BYTES,
+      customThreshold: Boolean(customThresholdBytes && customThresholdBytes > 0),
+      uploadId: null,
+      partsUploaded: 0,
+      uploadedBytes: 0,
+      failed: false,
+      aborted: false,
+      abortController: new AbortController(),
+      chain: Promise.resolve(),
+    }),
+    []
+  );
+
+  const enqueueLiveChunkPart = useCallback(
+    (stream: LiveChunkStream, partBlob: Blob) => {
+      stream.chain = stream.chain.then(async () => {
+        if (stream.failed || stream.aborted || partBlob.size === 0) return;
+        try {
+          if (!stream.uploadId) {
+            const init = await api.initChunkedMediaUpload(stream.sessionId, {
+              kind: stream.kind,
+              filename: stream.filename,
+              mimeType: stream.mimeType,
+            });
+            if (stream.aborted) {
+              void api
+                .abortChunkedMediaUpload(stream.sessionId, init.uploadId)
+                .catch(() => {});
+              return;
+            }
+            stream.uploadId = init.uploadId;
+            if (!stream.customThreshold && init.chunkSizeBytes > 0) {
+              stream.thresholdBytes = init.chunkSizeBytes;
+            }
+          }
+
+          const nextPartNumber = stream.partsUploaded + 1;
+          await uploadChunkWithRetry({
+            sessionId: stream.sessionId,
+            uploadId: stream.uploadId,
+            partNumber: nextPartNumber,
+            chunk: partBlob,
+            maxRetries: MAX_CHUNK_UPLOAD_RETRIES,
+            signal: stream.abortController.signal,
+          });
+          stream.partsUploaded = nextPartNumber;
+          stream.uploadedBytes += partBlob.size;
+          syncStreamingUploadStatus();
+        } catch {
+          if (stream.aborted) return;
+          stream.failed = true;
+          if (stream.uploadId) {
+            const failedUploadId = stream.uploadId;
+            stream.uploadId = null;
+            void api
+              .abortChunkedMediaUpload(stream.sessionId, failedUploadId)
+              .catch(() => {});
+          }
+          syncStreamingUploadStatus();
+          if (mountedRef.current) {
+            setError(
+              'Live chunk upload failed after retries — server staging cleaned up automatically.'
+            );
+          }
+        }
+      });
+    },
+    [syncStreamingUploadStatus]
+  );
+
+  const finalizeLiveChunkStream = useCallback(
+    async (
+      stream: LiveChunkStream | null,
+      trailingBlob: Blob | null,
+      durationMs: number
+    ): Promise<{ blob: Blob | null; streamedAsset: MediaAsset | null }> => {
+      if (!stream) {
+        return { blob: trailingBlob, streamedAsset: null };
+      }
+
+      // Wait for any in-flight part uploads started during live recording.
+      await stream.chain;
+
+      if (stream.aborted || stream.failed) {
+        return { blob: trailingBlob, streamedAsset: null };
+      }
+
+      // If no chunks crossed the streaming threshold during recording, hand back
+      // the in-memory blob so short captures avoid unnecessary chunk init calls.
+      if (!stream.uploadId) {
+        return { blob: trailingBlob, streamedAsset: null };
+      }
+
+      const uploadId = stream.uploadId;
+      try {
+        if (trailingBlob && trailingBlob.size > 0) {
+          const finalPart = stream.partsUploaded + 1;
+          await uploadChunkWithRetry({
+            sessionId: stream.sessionId,
+            uploadId,
+            partNumber: finalPart,
+            chunk: trailingBlob,
+            maxRetries: MAX_CHUNK_UPLOAD_RETRIES,
+            signal: stream.abortController.signal,
+          });
+          stream.partsUploaded = finalPart;
+          stream.uploadedBytes += trailingBlob.size;
+          syncStreamingUploadStatus();
+        }
+
+        const completed = await api.completeChunkedMediaUpload(
+          stream.sessionId,
+          uploadId,
+          {
+            totalParts: stream.partsUploaded,
+            durationMs,
+          }
+        );
+        stream.uploadId = null;
+        return { blob: null, streamedAsset: completed.asset };
+      } catch {
+        stream.failed = true;
+        stream.uploadId = null;
+        await api
+          .abortChunkedMediaUpload(stream.sessionId, uploadId)
+          .catch(() => {});
+        if (mountedRef.current) {
+          setError(
+            'Could not finalize streamed capture chunks on server; temporary upload was cleaned up.'
+          );
+        }
+        return { blob: null, streamedAsset: null };
+      }
+    },
+    [syncStreamingUploadStatus]
+  );
+
   useEffect(() => {
     mountedRef.current = true;
     return () => {
@@ -1004,6 +1251,7 @@ export function useScreenVoiceRecorder(
       stopClock();
       stopSpeechRecognition();
       stopWaveformLoop();
+      abortAllLiveChunkStreams();
       if (
         screenRecorderRef.current &&
         screenRecorderRef.current.state !== 'inactive'
@@ -1028,6 +1276,7 @@ export function useScreenVoiceRecorder(
       revokeAllKeyframeUrls();
     };
   }, [
+    abortAllLiveChunkStreams,
     clearKeyframeTimers,
     clearOsWindowWatcher,
     releaseAllStreams,
@@ -1048,8 +1297,11 @@ export function useScreenVoiceRecorder(
       setState('starting');
 
       setError(null);
+      abortAllLiveChunkStreams();
       screenChunksRef.current = [];
       voiceChunksRef.current = [];
+      screenPendingBytesRef.current = 0;
+      voicePendingBytesRef.current = 0;
       mediaBufferedBytesRef.current = 0;
       mediaCapWarnedRef.current = false;
       accumulatedMsRef.current = 0;
@@ -1059,6 +1311,8 @@ export function useScreenVoiceRecorder(
       const keyframeIntervalSec = options?.keyframeIntervalSec ?? 5;
       const language = options?.language ?? 'en-US';
       const enableBrowserStt = Boolean(options?.enableBrowserStt);
+      const streamSessionId = options?.sessionId;
+      const streamChunkBytes = options?.streamingChunkBytes;
       activeLanguageRef.current = language;
       browserSttEnabledRef.current = enableBrowserStt;
       activeAppContextRef.current =
@@ -1216,13 +1470,27 @@ export function useScreenVoiceRecorder(
           'video/mp4',
         ]);
         screenMimeRef.current = videoMime || 'video/webm';
+        if (streamSessionId) {
+          const ext = mimeToExt(screenMimeRef.current, 'webm');
+          screenStreamUploadRef.current = createLiveChunkStream(
+            streamSessionId,
+            'screen_video',
+            `screen-capture.${ext}`,
+            screenMimeRef.current,
+            streamChunkBytes
+          );
+        }
         const sRecorder = videoMime
           ? new MediaRecorder(displayStream, { mimeType: videoMime })
           : new MediaRecorder(displayStream);
 
         sRecorder.ondataavailable = (ev: BlobEvent) => {
           if (!ev.data || ev.data.size === 0) return;
-          if (mediaBufferedBytesRef.current + ev.data.size > MAX_MEDIA_BUFFER_BYTES) {
+          const liveStream = screenStreamUploadRef.current;
+          if (
+            !liveStream &&
+            mediaBufferedBytesRef.current + ev.data.size > MAX_MEDIA_BUFFER_BYTES
+          ) {
             if (!mediaCapWarnedRef.current && mountedRef.current) {
               mediaCapWarnedRef.current = true;
               setError(
@@ -1233,6 +1501,28 @@ export function useScreenVoiceRecorder(
           }
           mediaBufferedBytesRef.current += ev.data.size;
           screenChunksRef.current.push(ev.data);
+          screenPendingBytesRef.current += ev.data.size;
+
+          // Flush buffered chunks to server once threshold (5 MB) is reached so RAM stays flat.
+          if (
+            liveStream &&
+            !liveStream.failed &&
+            !liveStream.aborted &&
+            screenPendingBytesRef.current >= liveStream.thresholdBytes
+          ) {
+            const drained = screenChunksRef.current;
+            const drainedBytes = screenPendingBytesRef.current;
+            screenChunksRef.current = [];
+            screenPendingBytesRef.current = 0;
+            mediaBufferedBytesRef.current = Math.max(
+              0,
+              mediaBufferedBytesRef.current - drainedBytes
+            );
+            enqueueLiveChunkPart(
+              liveStream,
+              new Blob(drained, { type: liveStream.mimeType })
+            );
+          }
         };
         screenRecorderRef.current = sRecorder;
         sRecorder.start(500);
@@ -1251,17 +1541,52 @@ export function useScreenVoiceRecorder(
             'audio/mp4',
           ]);
           voiceMimeRef.current = audioMime || 'audio/webm';
+          if (streamSessionId) {
+            const ext = mimeToExt(voiceMimeRef.current, 'webm');
+            voiceStreamUploadRef.current = createLiveChunkStream(
+              streamSessionId,
+              'voice_audio',
+              `voice-narration.${ext}`,
+              voiceMimeRef.current,
+              streamChunkBytes
+            );
+          }
           const vRecorder = audioMime
             ? new MediaRecorder(micStream, { mimeType: audioMime })
             : new MediaRecorder(micStream);
 
           vRecorder.ondataavailable = (ev: BlobEvent) => {
             if (!ev.data || ev.data.size === 0) return;
-            if (mediaBufferedBytesRef.current + ev.data.size > MAX_MEDIA_BUFFER_BYTES) {
+            const liveStream = voiceStreamUploadRef.current;
+            if (
+              !liveStream &&
+              mediaBufferedBytesRef.current + ev.data.size > MAX_MEDIA_BUFFER_BYTES
+            ) {
               return;
             }
             mediaBufferedBytesRef.current += ev.data.size;
             voiceChunksRef.current.push(ev.data);
+            voicePendingBytesRef.current += ev.data.size;
+
+            if (
+              liveStream &&
+              !liveStream.failed &&
+              !liveStream.aborted &&
+              voicePendingBytesRef.current >= liveStream.thresholdBytes
+            ) {
+              const drained = voiceChunksRef.current;
+              const drainedBytes = voicePendingBytesRef.current;
+              voiceChunksRef.current = [];
+              voicePendingBytesRef.current = 0;
+              mediaBufferedBytesRef.current = Math.max(
+                0,
+                mediaBufferedBytesRef.current - drainedBytes
+              );
+              enqueueLiveChunkPart(
+                liveStream,
+                new Blob(drained, { type: liveStream.mimeType })
+              );
+            }
           };
           voiceRecorderRef.current = vRecorder;
           vRecorder.start(400);
@@ -1283,7 +1608,10 @@ export function useScreenVoiceRecorder(
       return true;
     },
     [
+      abortAllLiveChunkStreams,
       clearKeyframeTimers,
+      createLiveChunkStream,
+      enqueueLiveChunkPart,
       startClock,
       startKeyframeExtractionLoop,
       startOsWindowWatcher,
@@ -1301,7 +1629,9 @@ export function useScreenVoiceRecorder(
       setState('starting');
 
       setError(null);
+      abortAllLiveChunkStreams();
       voiceChunksRef.current = [];
+      voicePendingBytesRef.current = 0;
       mediaBufferedBytesRef.current = 0;
       mediaCapWarnedRef.current = false;
       accumulatedMsRef.current = 0;
@@ -1309,6 +1639,8 @@ export function useScreenVoiceRecorder(
 
       const language = options?.language ?? 'en-US';
       const enableBrowserStt = Boolean(options?.enableBrowserStt);
+      const streamSessionId = options?.sessionId;
+      const streamChunkBytes = options?.streamingChunkBytes;
       activeLanguageRef.current = language;
       browserSttEnabledRef.current = enableBrowserStt;
       const allowSilentFallback = options?.allowSilentFallback ?? false;
@@ -1376,17 +1708,52 @@ export function useScreenVoiceRecorder(
             'audio/mp4',
           ]);
           voiceMimeRef.current = audioMime || 'audio/webm';
+          if (streamSessionId) {
+            const ext = mimeToExt(voiceMimeRef.current, 'webm');
+            voiceStreamUploadRef.current = createLiveChunkStream(
+              streamSessionId,
+              'voice_audio',
+              `voice-narration.${ext}`,
+              voiceMimeRef.current,
+              streamChunkBytes
+            );
+          }
           const vRecorder = audioMime
             ? new MediaRecorder(micStream, { mimeType: audioMime })
             : new MediaRecorder(micStream);
 
           vRecorder.ondataavailable = (ev: BlobEvent) => {
             if (!ev.data || ev.data.size === 0) return;
-            if (mediaBufferedBytesRef.current + ev.data.size > MAX_MEDIA_BUFFER_BYTES) {
+            const liveStream = voiceStreamUploadRef.current;
+            if (
+              !liveStream &&
+              mediaBufferedBytesRef.current + ev.data.size > MAX_MEDIA_BUFFER_BYTES
+            ) {
               return;
             }
             mediaBufferedBytesRef.current += ev.data.size;
             voiceChunksRef.current.push(ev.data);
+            voicePendingBytesRef.current += ev.data.size;
+
+            if (
+              liveStream &&
+              !liveStream.failed &&
+              !liveStream.aborted &&
+              voicePendingBytesRef.current >= liveStream.thresholdBytes
+            ) {
+              const drained = voiceChunksRef.current;
+              const drainedBytes = voicePendingBytesRef.current;
+              voiceChunksRef.current = [];
+              voicePendingBytesRef.current = 0;
+              mediaBufferedBytesRef.current = Math.max(
+                0,
+                mediaBufferedBytesRef.current - drainedBytes
+              );
+              enqueueLiveChunkPart(
+                liveStream,
+                new Blob(drained, { type: liveStream.mimeType })
+              );
+            }
           };
           voiceRecorderRef.current = vRecorder;
           vRecorder.start(400);
@@ -1407,7 +1774,14 @@ export function useScreenVoiceRecorder(
 
       return true;
     },
-    [startClock, startSpeechRecognition, startWaveformLoop]
+    [
+      abortAllLiveChunkStreams,
+      createLiveChunkStream,
+      enqueueLiveChunkPart,
+      startClock,
+      startSpeechRecognition,
+      startWaveformLoop,
+    ]
   );
 
   const pause = useCallback(() => {
@@ -1433,6 +1807,8 @@ export function useScreenVoiceRecorder(
         screenMimeType: screenMimeRef.current,
         voiceAudioBlob: null,
         voiceMimeType: voiceMimeRef.current,
+        streamedScreenAsset: null,
+        streamedVoiceAsset: null,
         durationMs: accumulatedMsRef.current,
         transcript: transcriptRef.current,
         keyframes: keyframesRef.current,
@@ -1452,15 +1828,34 @@ export function useScreenVoiceRecorder(
     const [screenResult, voiceResult] = await Promise.all([
       stopMediaRecorderAsync(
         screenRecorderRef.current,
-        screenChunksRef.current,
+        () => screenChunksRef.current,
         screenMimeRef.current
       ),
       stopMediaRecorderAsync(
         voiceRecorderRef.current,
-        voiceChunksRef.current,
+        () => voiceChunksRef.current,
         voiceMimeRef.current
       ),
     ]);
+
+    const activeScreenStream = screenStreamUploadRef.current;
+    const activeVoiceStream = voiceStreamUploadRef.current;
+    screenStreamUploadRef.current = null;
+    voiceStreamUploadRef.current = null;
+
+    const [finalScreen, finalVoice] = await Promise.all([
+      finalizeLiveChunkStream(activeScreenStream, screenResult.blob, finalDurationMs),
+      finalizeLiveChunkStream(activeVoiceStream, voiceResult.blob, finalDurationMs),
+    ]);
+
+    if (finalScreen.streamedAsset) {
+      screenChunksRef.current = [];
+      screenPendingBytesRef.current = 0;
+    }
+    if (finalVoice.streamedAsset) {
+      voiceChunksRef.current = [];
+      voicePendingBytesRef.current = 0;
+    }
 
     screenRecorderRef.current = null;
     voiceRecorderRef.current = null;
@@ -1470,13 +1865,16 @@ export function useScreenVoiceRecorder(
     if (mountedRef.current) {
       setState('idle');
       setElapsedMs(finalDurationMs);
+      setStreamingUploadStatus(IDLE_STREAMING_STATUS);
     }
 
     return {
-      screenVideoBlob: screenResult.blob,
+      screenVideoBlob: finalScreen.blob,
       screenMimeType: screenResult.mimeType,
-      voiceAudioBlob: voiceResult.blob,
+      voiceAudioBlob: finalVoice.blob,
       voiceMimeType: voiceResult.mimeType,
+      streamedScreenAsset: finalScreen.streamedAsset,
+      streamedVoiceAsset: finalVoice.streamedAsset,
       durationMs: finalDurationMs,
       transcript: transcriptRef.current,
       keyframes: keyframesRef.current,
@@ -1484,6 +1882,7 @@ export function useScreenVoiceRecorder(
   }, [
     clearKeyframeTimers,
     clearOsWindowWatcher,
+    finalizeLiveChunkStream,
     getCurrentElapsedMs,
     releaseAllStreams,
     stopClock,
@@ -1496,8 +1895,11 @@ export function useScreenVoiceRecorder(
   }, [stop]);
 
   const clearCapturedBuffers = useCallback(() => {
+    abortAllLiveChunkStreams();
     screenChunksRef.current = [];
     voiceChunksRef.current = [];
+    screenPendingBytesRef.current = 0;
+    voicePendingBytesRef.current = 0;
     mediaBufferedBytesRef.current = 0;
     mediaCapWarnedRef.current = false;
     accumulatedMsRef.current = 0;
@@ -1510,7 +1912,7 @@ export function useScreenVoiceRecorder(
     setCapturedKeyframes([]);
     setPrivacyAutoPausedRule(null);
     setError(null);
-  }, [revokeAllKeyframeUrls]);
+  }, [abortAllLiveChunkStreams, revokeAllKeyframeUrls]);
 
   const clearError = useCallback(() => {
     setError(null);
@@ -1528,6 +1930,7 @@ export function useScreenVoiceRecorder(
     screenEnabled,
     activeOsWindow,
     privacyAutoPausedRule,
+    streamingUploadStatus,
     error,
     startDesktopCapture,
     startVoiceOnlyCapture,

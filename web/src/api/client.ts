@@ -32,6 +32,8 @@ import type {
   ProviderSettings,
   RecordingSession,
   RecordingSessionSummary,
+  RetentionRunSummary,
+  RetentionStatus,
   SchedulerStatus,
   SecurityGovernanceConfig,
   StepMarker,
@@ -40,6 +42,7 @@ import type {
   UpdateSettingsPayload,
   UserRole,
   WebhookConfigInfo,
+  WorkerTokenSummary,
   WorkflowAnalysis,
 } from '@cloner/shared';
 
@@ -170,6 +173,19 @@ export function getActiveOperator(): ActiveOperator {
   return activeOperatorContext;
 }
 
+export interface ChunkedUploadInitResponse {
+  uploadId: string;
+  chunkSizeBytes: number;
+  maxTotalBytes: number;
+}
+
+export interface ChunkedUploadPartResponse {
+  ok: boolean;
+  partNumber: number;
+  sizeBytes: number;
+  totalBytes?: number;
+}
+
 interface ApiRequestOptions extends RequestInit {
   /** Abort the request after this many ms (default 30s). */
   timeoutMs?: number;
@@ -214,14 +230,15 @@ async function apiRequest<T>(
 
   let response: Response;
   try {
+    const isBinaryOrFormBody =
+      init.body instanceof FormData ||
+      (typeof Blob !== 'undefined' && init.body instanceof Blob);
     response = await fetch(`${API_BASE}${path}`, {
       credentials: 'same-origin',
       ...init,
       signal: controller.signal,
       headers: {
-        ...(init.body instanceof FormData
-          ? {}
-          : { 'Content-Type': 'application/json' }),
+        ...(isBinaryOrFormBody ? {} : { 'Content-Type': 'application/json' }),
         ...actorHeaders,
         ...((init.headers as Record<string, string> | undefined) ?? {}),
       },
@@ -381,6 +398,77 @@ export const api = {
       timeoutMs: LONG_TIMEOUT_MS,
     });
   },
+
+  // Chunked Streaming Media Upload (for large recordings/files > 4 MB)
+  initChunkedMediaUpload: (
+    sessionId: string,
+    payload: {
+      kind: MediaKind;
+      filename: string;
+      mimeType: string;
+      durationMs?: number;
+      capturedAtMs?: number;
+    }
+  ) =>
+    apiRequest<ChunkedUploadInitResponse>(
+      p`/sessions/${sessionId}/media/chunks/init`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          kind: payload.kind,
+          filename: payload.filename,
+          mimeType: payload.mimeType,
+          ...(payload.durationMs !== undefined
+            ? { durationMs: Math.round(payload.durationMs) }
+            : {}),
+          ...(payload.capturedAtMs !== undefined
+            ? { capturedAtMs: Math.round(payload.capturedAtMs) }
+            : {}),
+        }),
+      }
+    ),
+
+  uploadMediaChunk: (
+    sessionId: string,
+    uploadId: string,
+    partNumber: number,
+    chunk: Blob,
+    options?: { signal?: AbortSignal }
+  ) =>
+    apiRequest<ChunkedUploadPartResponse>(
+      p`/sessions/${sessionId}/media/chunks/${uploadId}/${partNumber}`,
+      {
+        method: 'PUT',
+        body: chunk,
+        headers: { 'Content-Type': 'application/octet-stream' },
+        timeoutMs: LONG_TIMEOUT_MS,
+        signal: options?.signal,
+      }
+    ),
+
+  completeChunkedMediaUpload: (
+    sessionId: string,
+    uploadId: string,
+    payload: { totalParts: number; durationMs?: number }
+  ) =>
+    apiRequest<{ asset: MediaAsset }>(
+      p`/sessions/${sessionId}/media/chunks/${uploadId}/complete`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          totalParts: payload.totalParts,
+          ...(payload.durationMs !== undefined
+            ? { durationMs: Math.round(payload.durationMs) }
+            : {}),
+        }),
+        timeoutMs: LONG_TIMEOUT_MS,
+      }
+    ),
+
+  abortChunkedMediaUpload: (sessionId: string, uploadId: string) =>
+    apiRequest<void>(p`/sessions/${sessionId}/media/chunks/${uploadId}`, {
+      method: 'DELETE',
+    }),
 
   // Transcript & Markers
   addTranscriptSegments: (
@@ -843,4 +931,55 @@ export const api = {
     apiRequest<DesktopWorkerJob[]>(
       runId ? `/worker/jobs?runId=${encodeURIComponent(runId)}` : '/worker/jobs'
     ),
+
+  // Dedicated Desktop Worker API Tokens (Admin / Auditor)
+  listWorkerTokens: async (): Promise<WorkerTokenSummary[]> => {
+    const res = await apiRequest<
+      { tokens: WorkerTokenSummary[] } | WorkerTokenSummary[]
+    >('/admin/worker-tokens');
+    return Array.isArray(res) ? res : (res.tokens ?? []);
+  },
+
+  createWorkerToken: (payload: {
+    name: string;
+    workerIdPrefix?: string;
+    expiresInDays?: number;
+  }) =>
+    apiRequest<{ token: WorkerTokenSummary; plaintextToken: string }>(
+      '/admin/worker-tokens',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    ),
+
+  revokeWorkerToken: (id: string) =>
+    apiRequest<{ ok: boolean; token: WorkerTokenSummary }>(
+      p`/admin/worker-tokens/${id}`,
+      { method: 'DELETE' }
+    ),
+
+  // Scheduled Data Retention & Cold Archive
+  getRetentionStatus: async (): Promise<RetentionStatus> => {
+    const res = await apiRequest<RetentionStatus | { status: RetentionStatus }>(
+      '/admin/retention/status'
+    );
+    return 'status' in res && res.status
+      ? res.status
+      : (res as RetentionStatus);
+  },
+
+  runDataRetention: async (): Promise<RetentionRunSummary> => {
+    const res = await apiRequest<
+      | RetentionRunSummary
+      | { summary: RetentionRunSummary }
+      | { result: RetentionRunSummary }
+    >('/admin/retention/run', {
+      method: 'POST',
+      timeoutMs: LONG_TIMEOUT_MS,
+    });
+    if ('summary' in res && res.summary) return res.summary;
+    if ('result' in res && res.result) return res.result;
+    return res as RetentionRunSummary;
+  },
 };

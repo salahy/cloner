@@ -16,6 +16,8 @@ import {
 } from 'lucide-react';
 import type { AgentRun, AgentSpec, LiveSandboxState } from '@cloner/shared';
 import { api } from '../api/client';
+import '../styles/forge.css';
+import '../styles/enterprise.css';
 
 export interface LiveSystemsMonitorProps {
   agents: AgentSpec[];

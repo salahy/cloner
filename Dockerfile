@@ -46,6 +46,7 @@ RUN npm ci --omit=dev --ignore-scripts --workspace=shared --workspace=server --i
 
 COPY --from=builder /app/shared/dist ./shared/dist
 COPY --from=builder /app/server/dist ./server/dist
+COPY --from=builder /app/server/db ./server/db
 COPY --from=builder /app/web/dist ./web/dist
 
 RUN mkdir -p /app/server/data /app/server/uploads \

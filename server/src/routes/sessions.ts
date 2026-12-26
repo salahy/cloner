@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { Router } from 'express';
+import express, { Router } from 'express';
 import multer from 'multer';
 import { z } from 'zod';
 import type { HandoffPackage, MediaKind, ObservedStep } from '@cloner/shared';
@@ -26,6 +26,175 @@ function paramStr(val: string | string[] | undefined): string {
 
 const MAX_SESSION_MEDIA_FILES = 100;
 const MAX_SESSION_MEDIA_BYTES = 500 * 1024 * 1024; // 500 MB per session quota
+const CHUNK_SIZE_BYTES = 5 * 1024 * 1024; // 5 MB recommended chunk size
+const MAX_CHUNKED_UPLOAD_BYTES = 250 * 1024 * 1024; // 250 MB max total per chunked upload
+const MAX_CHUNK_PARTS = 100;
+const ORPHAN_CHUNK_MAX_AGE_MS = 2 * 60 * 60 * 1000; // 2 hours
+const ORPHAN_CHUNK_CLEANUP_INTERVAL_MS = 30 * 60 * 1000; // 30 minutes
+const CHUNKS_ROOT_NAME = '.chunks';
+
+interface ChunkUploadMetadata {
+  uploadId: string;
+  sessionId: string;
+  kind: MediaKind;
+  originalName: string;
+  ext: string;
+  mimeType: string;
+  durationMs?: number;
+  capturedAtMs?: number;
+  label?: string;
+  createdAtMs: number;
+}
+
+const chunkInitSchema = z.object({
+  kind: z
+    .enum(['screen_video', 'voice_audio', 'keyframe', 'combined_recording'])
+    .default('screen_video'),
+  filename: z.string().trim().min(1, 'filename is required').max(240),
+  mimeType: z.string().trim().min(1).max(120).optional().default('application/octet-stream'),
+  durationMs: z.number().nonnegative().optional(),
+  capturedAtMs: z.number().nonnegative().optional(),
+  timestampMs: z.number().nonnegative().optional(),
+  label: z.string().trim().max(240).optional(),
+});
+
+const chunkCompleteSchema = z.object({
+  totalParts: z.number().int().min(1).max(MAX_CHUNK_PARTS),
+  durationMs: z.number().nonnegative().optional(),
+});
+
+function resolveSafeChunkDir(uploadsDir: string, uploadId: string): string | null {
+  if (!SAFE_RESOURCE_ID_REGEX.test(uploadId)) return null;
+  const chunksRoot = path.resolve(uploadsDir, CHUNKS_ROOT_NAME);
+  const candidate = path.resolve(chunksRoot, uploadId);
+  if (!candidate.startsWith(`${chunksRoot}${path.sep}`)) {
+    return null;
+  }
+  return candidate;
+}
+
+function readChunkMetadata(chunkDir: string): ChunkUploadMetadata | null {
+  const metaPath = path.join(chunkDir, 'meta.json');
+  try {
+    const raw = fs.readFileSync(metaPath, 'utf8');
+    const parsed = JSON.parse(raw) as Partial<ChunkUploadMetadata>;
+    if (
+      typeof parsed.uploadId === 'string' &&
+      typeof parsed.sessionId === 'string' &&
+      typeof parsed.ext === 'string' &&
+      typeof parsed.originalName === 'string'
+    ) {
+      return parsed as ChunkUploadMetadata;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+async function computeExistingPartsSize(
+  chunkDir: string,
+  excludePartNumber?: number
+): Promise<number> {
+  const entries = await fs.promises.readdir(chunkDir, { withFileTypes: true });
+  let total = 0;
+  for (const entry of entries) {
+    if (!entry.isFile()) continue;
+    const match = /^part-(\d+)$/.exec(entry.name);
+    if (!match) continue;
+    const partNum = Number(match[1]);
+    if (excludePartNumber !== undefined && partNum === excludePartNumber) {
+      continue;
+    }
+    const stat = await fs.promises.stat(path.join(chunkDir, entry.name));
+    total += stat.size;
+  }
+  return total;
+}
+
+async function concatenatePartsToFile(partPaths: string[], destPath: string): Promise<void> {
+  const out = fs.createWriteStream(destPath, { flags: 'wx', mode: 0o600 });
+  const finishPromise = new Promise<void>((resolve, reject) => {
+    out.once('finish', resolve);
+    out.once('error', reject);
+  });
+
+  try {
+    for (const partPath of partPaths) {
+      await new Promise<void>((resolve, reject) => {
+        const reader = fs.createReadStream(partPath);
+        const onOutError = (err: Error) => {
+          reader.destroy();
+          reject(err);
+        };
+        out.once('error', onOutError);
+        reader.once('error', (err) => {
+          out.removeListener('error', onOutError);
+          reject(err);
+        });
+        reader.once('end', () => {
+          out.removeListener('error', onOutError);
+          resolve();
+        });
+        reader.pipe(out, { end: false });
+      });
+    }
+    out.end();
+    await finishPromise;
+  } catch (err) {
+    out.destroy();
+    throw err;
+  }
+}
+
+/**
+ * Removes orphaned `.chunks/<uploadId>` staging directories older than `maxAgeMs`
+ * (default: 2 hours). Returns the number of cleaned directories.
+ */
+export function cleanupOrphanedMediaChunks(
+  uploadsDir: string,
+  maxAgeMs = ORPHAN_CHUNK_MAX_AGE_MS,
+  nowMs = Date.now()
+): number {
+  const chunksRoot = path.resolve(uploadsDir, CHUNKS_ROOT_NAME);
+  if (!fs.existsSync(chunksRoot)) return 0;
+
+  let removed = 0;
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(chunksRoot, { withFileTypes: true });
+  } catch {
+    return 0;
+  }
+
+  for (const entry of entries) {
+    const dirPath = path.resolve(chunksRoot, entry.name);
+    if (!dirPath.startsWith(`${chunksRoot}${path.sep}`)) continue;
+    try {
+      const dirStat = fs.statSync(dirPath);
+      let newestMs = dirStat.mtimeMs;
+      if (entry.isDirectory()) {
+        try {
+          for (const child of fs.readdirSync(dirPath)) {
+            const childStat = fs.statSync(path.join(dirPath, child));
+            if (childStat.mtimeMs > newestMs) {
+              newestMs = childStat.mtimeMs;
+            }
+          }
+        } catch {
+          // ignore unreadable child
+        }
+      }
+      if (nowMs - newestMs > maxAgeMs) {
+        fs.rmSync(dirPath, { recursive: true, force: true });
+        removed += 1;
+      }
+    } catch {
+      // ignore concurrent removal races
+    }
+  }
+  return removed;
+}
 
 const createSessionSchema = z.object({
   title: z.string().trim().min(1, 'Session title is required').max(200),
@@ -173,12 +342,22 @@ function redactPiiString(text: string): { redacted: string; count: number } {
 
 function unlinkQuietly(filePath: string | undefined): void {
   if (!filePath) return;
-  void fs.promises.unlink(filePath).catch(() => undefined);
+  try {
+    fs.unlinkSync(filePath);
+  } catch {
+    // ignore missing/already-removed file
+  }
 }
 
 export function createSessionsRouter(db: ClonerDatabase): Router {
   const router = Router();
   const inFlightAnalyses = new Set<string>();
+
+  // Sweep orphaned chunk upload directories older than 2 hours periodically
+  const orphanCleanupTimer = setInterval(() => {
+    cleanupOrphanedMediaChunks(db.uploadsDir, ORPHAN_CHUNK_MAX_AGE_MS);
+  }, ORPHAN_CHUNK_CLEANUP_INTERVAL_MS);
+  orphanCleanupTimer.unref();
 
   const storage = multer.diskStorage({
     destination: (_req, _file, cb) => cb(null, db.uploadsDir),
@@ -216,20 +395,20 @@ export function createSessionsRouter(db: ClonerDatabase): Router {
     res.json(DEMO_PRESETS);
   });
 
-  router.post('/demos', (req, res, next) => {
+  router.post('/demos', async (req, res, next) => {
     try {
-      const actor = resolveVerifiedActor(req, db);
-      forbidAuditorRole(actor, db, 'load demo recording sessions');
+      const actor = await resolveVerifiedActor(req, db);
+      await forbidAuditorRole(actor, db, 'load demo recording sessions');
 
       const parsed = demoPresetSchema.safeParse(req.body);
       if (!parsed.success) {
         res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid presetId' });
         return;
       }
-      const seeded = createDemoSession(db, parsed.data.presetId);
-      const session = db.updateSession(seeded.id, { recordedBy: actor.name }) ?? seeded;
+      const seeded = await createDemoSession(db, parsed.data.presetId);
+      const session = (await db.updateSession(seeded.id, { recordedBy: actor.name })) ?? seeded;
 
-      appendAudit(db, {
+      await appendAudit(db, {
         actorId: actor.id,
         actorName: actor.name,
         actorRole: actor.role,
@@ -249,30 +428,30 @@ export function createSessionsRouter(db: ClonerDatabase): Router {
   });
 
   // List & create sessions
-  router.get('/', (_req, res, next) => {
+  router.get('/', async (_req, res, next) => {
     try {
-      res.json(db.listSessionSummaries());
+      res.json(await db.listSessionSummaries());
     } catch (err) {
       next(err);
     }
   });
 
-  router.post('/', (req, res, next) => {
+  router.post('/', async (req, res, next) => {
     try {
-      const actor = resolveVerifiedActor(req, db);
-      forbidAuditorRole(actor, db, 'create capture sessions');
+      const actor = await resolveVerifiedActor(req, db);
+      await forbidAuditorRole(actor, db, 'create capture sessions');
 
       const parsed = createSessionSchema.safeParse(req.body);
       if (!parsed.success) {
         res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid session payload' });
         return;
       }
-      const session = db.createSession({
+      const session = await db.createSession({
         ...parsed.data,
         recordedBy: actor.name,
       });
 
-      appendAudit(db, {
+      await appendAudit(db, {
         actorId: actor.id,
         actorName: actor.name,
         actorRole: actor.role,
@@ -292,9 +471,9 @@ export function createSessionsRouter(db: ClonerDatabase): Router {
   });
 
   // Get, update, delete session
-  router.get('/:id', (req, res, next) => {
+  router.get('/:id', async (req, res, next) => {
     try {
-      const session = db.getSession(paramStr(req.params.id));
+      const session = await db.getSession(paramStr(req.params.id));
       if (!session) {
         res.status(404).json({ error: 'Session not found' });
         return;
@@ -305,10 +484,10 @@ export function createSessionsRouter(db: ClonerDatabase): Router {
     }
   });
 
-  router.patch('/:id', (req, res, next) => {
+  router.patch('/:id', async (req, res, next) => {
     try {
-      const actor = resolveVerifiedActor(req, db);
-      forbidAuditorRole(actor, db, 'update recording sessions');
+      const actor = await resolveVerifiedActor(req, db);
+      await forbidAuditorRole(actor, db, 'update recording sessions');
 
       const parsed = updateSessionSchema.safeParse(req.body);
       if (!parsed.success) {
@@ -319,7 +498,7 @@ export function createSessionsRouter(db: ClonerDatabase): Router {
         });
         return;
       }
-      const updated = db.updateSession(paramStr(req.params.id), parsed.data);
+      const updated = await db.updateSession(paramStr(req.params.id), parsed.data);
       if (!updated) {
         res.status(404).json({ error: 'Session not found' });
         return;
@@ -330,12 +509,12 @@ export function createSessionsRouter(db: ClonerDatabase): Router {
     }
   });
 
-  router.delete('/:id', (req, res, next) => {
+  router.delete('/:id', async (req, res, next) => {
     try {
-      const actor = resolveVerifiedActor(req, db);
-      forbidAuditorRole(actor, db, 'delete recording sessions');
+      const actor = await resolveVerifiedActor(req, db);
+      await forbidAuditorRole(actor, db, 'delete recording sessions');
 
-      const deleted = db.deleteSession(paramStr(req.params.id));
+      const deleted = await db.deleteSession(paramStr(req.params.id));
       if (!deleted) {
         res.status(404).json({ error: 'Session not found' });
         return;
@@ -347,13 +526,13 @@ export function createSessionsRouter(db: ClonerDatabase): Router {
   });
 
   // Handoff from Echoform Capture (App 1) -> Echoform Workforce (App 2)
-  router.post('/:id/handoff', (req, res, next) => {
+  router.post('/:id/handoff', async (req, res, next) => {
     try {
-      const actor = resolveVerifiedActor(req, db);
-      forbidAuditorRole(actor, db, 'hand off capture sessions to workforce');
+      const actor = await resolveVerifiedActor(req, db);
+      await forbidAuditorRole(actor, db, 'hand off capture sessions to workforce');
 
       const sessionId = paramStr(req.params.id);
-      const session = db.getSession(sessionId);
+      const session = await db.getSession(sessionId);
       if (!session) {
         res.status(404).json({ error: 'Session not found' });
         return;
@@ -365,8 +544,10 @@ export function createSessionsRouter(db: ClonerDatabase): Router {
         return;
       }
 
-      const securityConfig = db.getSecurityConfig();
-      const piiPolicy = db.getPolicy('pol_pii_redaction');
+      const [securityConfig, piiPolicy] = await Promise.all([
+        db.getSecurityConfig(),
+        db.getPolicy('pol_pii_redaction'),
+      ]);
       const shouldRedact =
         parsed.data.redactionApplied ??
         Boolean(securityConfig.piiRedactionEnabled || piiPolicy?.enabled);
@@ -395,14 +576,14 @@ export function createSessionsRouter(db: ClonerDatabase): Router {
             voiceIntent: rIntent.redacted,
           };
         });
-        finalAnalysis = db.saveAnalysis({
+        finalAnalysis = await db.saveAnalysis({
           ...finalAnalysis,
           steps: redactedSteps,
         });
       }
 
       if (shouldRedact && finalTranscript.length > 0 && redactedFieldCount > 0) {
-        db.replaceTranscriptSegments(
+        await db.replaceTranscriptSegments(
           sessionId,
           finalTranscript.map((t) => ({
             startMs: t.startMs,
@@ -464,12 +645,12 @@ export function createSessionsRouter(db: ClonerDatabase): Router {
         notes: parsed.data.notes?.trim() || undefined,
       };
 
-      const updated = db.updateSession(sessionId, {
+      const updated = (await db.updateSession(sessionId, {
         status: 'handed_off',
         handoff,
-      })!;
+      }))!;
 
-      appendAudit(db, {
+      await appendAudit(db, {
         actorId: actor.id,
         actorName: actor.name,
         actorRole: actor.role,
@@ -500,17 +681,17 @@ export function createSessionsRouter(db: ClonerDatabase): Router {
   // Media upload (pre-validated ID + session existence + quota BEFORE multer touches disk)
   router.post(
     '/:id/media',
-    (req, res, next) => {
+    async (req, res, next) => {
       try {
-        const actor = resolveVerifiedActor(req, db);
-        forbidAuditorRole(actor, db, 'upload recording media');
+        const actor = await resolveVerifiedActor(req, db);
+        await forbidAuditorRole(actor, db, 'upload recording media');
 
         const sessionId = paramStr(req.params.id);
         if (!SAFE_RESOURCE_ID_REGEX.test(sessionId)) {
           res.status(400).json({ error: 'Invalid session identifier.' });
           return;
         }
-        const session = db.getSession(sessionId);
+        const session = await db.getSession(sessionId);
         if (!session) {
           res.status(404).json({ error: 'Session not found' });
           return;
@@ -527,11 +708,11 @@ export function createSessionsRouter(db: ClonerDatabase): Router {
       }
     },
     upload.single('file'),
-    (req, res, next) => {
+    async (req, res, next) => {
       const uploadedPath = req.file?.path;
       try {
         const sessionId = paramStr(req.params.id);
-        const session = db.getSession(sessionId);
+        const session = await db.getSession(sessionId);
         if (!session) {
           unlinkQuietly(uploadedPath);
           res.status(404).json({ error: 'Session not found' });
@@ -590,7 +771,7 @@ export function createSessionsRouter(db: ClonerDatabase): Router {
             ? req.body.label.trim()
             : undefined;
 
-        const asset = db.addMediaAsset({
+        const asset = await db.addMediaAsset({
           sessionId,
           kind,
           filename: req.file.filename,
@@ -611,14 +792,400 @@ export function createSessionsRouter(db: ClonerDatabase): Router {
     }
   );
 
-  // Transcript segments
-  router.post('/:id/transcript', (req, res, next) => {
+  // ==================== CHUNKED STREAMING MEDIA UPLOAD ====================
+
+  // POST /api/sessions/:id/media/chunks/init
+  router.post('/:id/media/chunks/init', async (req, res, next) => {
     try {
-      const actor = resolveVerifiedActor(req, db);
-      forbidAuditorRole(actor, db, 'append transcript segments');
+      const actor = await resolveVerifiedActor(req, db);
+      await forbidAuditorRole(actor, db, 'upload recording media');
 
       const sessionId = paramStr(req.params.id);
-      if (!db.getSession(sessionId)) {
+      if (!SAFE_RESOURCE_ID_REGEX.test(sessionId)) {
+        res.status(400).json({ error: 'Invalid session identifier.' });
+        return;
+      }
+
+      const session = await db.getSession(sessionId);
+      if (!session) {
+        res.status(404).json({ error: 'Session not found' });
+        return;
+      }
+
+      if (session.media.length >= MAX_SESSION_MEDIA_FILES) {
+        res.status(413).json({
+          error: `Session upload limit reached (max ${MAX_SESSION_MEDIA_FILES} media files per session).`,
+        });
+        return;
+      }
+
+      const parsed = chunkInitSchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        res.status(400).json({
+          error: parsed.error.issues[0]?.message ?? 'Invalid chunked upload init payload',
+        });
+        return;
+      }
+
+      const safeOriginalName = path.basename(parsed.data.filename).slice(0, 200);
+      const ext = path.extname(safeOriginalName).toLowerCase();
+      if (!ext || !ALLOWED_MEDIA_EXTENSIONS.has(ext)) {
+        res.status(400).json({
+          error: `Unsupported media file extension "${ext || '(none)'}". Allowed: ${Array.from(
+            ALLOWED_MEDIA_EXTENSIONS
+          ).join(', ')}`,
+        });
+        return;
+      }
+
+      const uploadId = `chk_${crypto.randomBytes(12).toString('hex')}`;
+      const chunkDir = resolveSafeChunkDir(db.uploadsDir, uploadId);
+      if (!chunkDir) {
+        res.status(500).json({ error: 'Failed to allocate upload staging directory.' });
+        return;
+      }
+
+      await fs.promises.mkdir(chunkDir, { recursive: true, mode: 0o700 });
+      const meta: ChunkUploadMetadata = {
+        uploadId,
+        sessionId,
+        kind: parsed.data.kind,
+        originalName: safeOriginalName,
+        ext,
+        mimeType: parsed.data.mimeType,
+        durationMs: parsed.data.durationMs,
+        capturedAtMs: parsed.data.capturedAtMs ?? parsed.data.timestampMs,
+        label: parsed.data.label?.trim() || undefined,
+        createdAtMs: Date.now(),
+      };
+      const metaTmp = path.join(chunkDir, `meta.json.tmp.${crypto.randomBytes(4).toString('hex')}`);
+      const metaFinal = path.join(chunkDir, 'meta.json');
+      await fs.promises.writeFile(metaTmp, JSON.stringify(meta), { encoding: 'utf8', mode: 0o600 });
+      await fs.promises.rename(metaTmp, metaFinal);
+
+      res.status(201).json({
+        uploadId,
+        chunkSizeBytes: CHUNK_SIZE_BYTES,
+        maxTotalBytes: MAX_CHUNKED_UPLOAD_BYTES,
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // PUT /api/sessions/:id/media/chunks/:uploadId/:partNumber
+  router.put(
+    '/:id/media/chunks/:uploadId/:partNumber',
+    async (req, res, next) => {
+      try {
+        const actor = await resolveVerifiedActor(req, db);
+        await forbidAuditorRole(actor, db, 'upload recording media');
+
+        const sessionId = paramStr(req.params.id);
+        const uploadId = paramStr(req.params.uploadId);
+        const rawPart = paramStr(req.params.partNumber);
+
+        if (!SAFE_RESOURCE_ID_REGEX.test(sessionId) || !SAFE_RESOURCE_ID_REGEX.test(uploadId)) {
+          res.status(400).json({ error: 'Invalid session or upload identifier.' });
+          return;
+        }
+        if (!/^\d+$/.test(rawPart)) {
+          res.status(400).json({ error: 'partNumber must be a 1-indexed integer between 1 and 100.' });
+          return;
+        }
+        const partNumber = Number(rawPart);
+        if (!Number.isInteger(partNumber) || partNumber < 1 || partNumber > MAX_CHUNK_PARTS) {
+          res.status(400).json({
+            error: `partNumber must be between 1 and ${MAX_CHUNK_PARTS}.`,
+          });
+          return;
+        }
+
+        const chunkDir = resolveSafeChunkDir(db.uploadsDir, uploadId);
+        if (!chunkDir) {
+          res.status(400).json({ error: 'Invalid upload staging path.' });
+          return;
+        }
+        const meta = readChunkMetadata(chunkDir);
+        if (!meta || meta.sessionId !== sessionId) {
+          res.status(404).json({ error: 'Chunked upload session not found.' });
+          return;
+        }
+        next();
+      } catch (err) {
+        next(err);
+      }
+    },
+    express.raw({ type: 'application/octet-stream', limit: '10mb' }),
+    async (req, res, next) => {
+      let tmpPartPath: string | undefined;
+      try {
+        const sessionId = paramStr(req.params.id);
+        const uploadId = paramStr(req.params.uploadId);
+        const partNumber = Number(paramStr(req.params.partNumber));
+
+        if (!Buffer.isBuffer(req.body) || req.body.length === 0) {
+          res.status(400).json({
+            error:
+              'Chunk body must be a non-empty binary payload with Content-Type: application/octet-stream.',
+          });
+          return;
+        }
+
+        const session = await db.getSession(sessionId);
+        if (!session) {
+          res.status(404).json({ error: 'Session not found' });
+          return;
+        }
+
+        const chunkDir = resolveSafeChunkDir(db.uploadsDir, uploadId);
+        if (!chunkDir) {
+          res.status(400).json({ error: 'Invalid upload staging path.' });
+          return;
+        }
+        const meta = readChunkMetadata(chunkDir);
+        if (!meta || meta.sessionId !== sessionId) {
+          res.status(404).json({ error: 'Chunked upload session not found.' });
+          return;
+        }
+
+        const otherPartsBytes = await computeExistingPartsSize(chunkDir, partNumber);
+        const cumulativeBytes = otherPartsBytes + req.body.length;
+        if (cumulativeBytes > MAX_CHUNKED_UPLOAD_BYTES) {
+          res.status(413).json({
+            error: `Chunked upload exceeds maximum allowed size (${Math.round(
+              MAX_CHUNKED_UPLOAD_BYTES / (1024 * 1024)
+            )} MB).`,
+          });
+          return;
+        }
+
+        const existingSessionBytes = session.media.reduce((sum, m) => sum + (m.sizeBytes || 0), 0);
+        if (existingSessionBytes + cumulativeBytes > MAX_SESSION_MEDIA_BYTES) {
+          res.status(413).json({
+            error: `Session storage quota exceeded (max ${Math.round(
+              MAX_SESSION_MEDIA_BYTES / (1024 * 1024)
+            )} MB per session).`,
+          });
+          return;
+        }
+
+        const finalPartPath = path.join(chunkDir, `part-${partNumber}`);
+        tmpPartPath = path.join(
+          chunkDir,
+          `part-${partNumber}.tmp.${crypto.randomBytes(6).toString('hex')}`
+        );
+        await fs.promises.writeFile(tmpPartPath, req.body, { mode: 0o600 });
+        await fs.promises.rename(tmpPartPath, finalPartPath);
+        tmpPartPath = undefined;
+
+        res.status(200).json({
+          ok: true,
+          uploadId,
+          partNumber,
+          sizeBytes: req.body.length,
+        });
+      } catch (err) {
+        unlinkQuietly(tmpPartPath);
+        next(err);
+      }
+    }
+  );
+
+  // POST /api/sessions/:id/media/chunks/:uploadId/complete
+  router.post('/:id/media/chunks/:uploadId/complete', async (req, res, next) => {
+    let chunkDir: string | null = null;
+    let finalFilePath: string | undefined;
+
+    const cleanupAll = async () => {
+      if (finalFilePath) {
+        await fs.promises.unlink(finalFilePath).catch(() => undefined);
+        finalFilePath = undefined;
+      }
+      if (chunkDir) {
+        await fs.promises.rm(chunkDir, { recursive: true, force: true }).catch(() => undefined);
+      }
+    };
+
+    try {
+      const actor = await resolveVerifiedActor(req, db);
+      await forbidAuditorRole(actor, db, 'upload recording media');
+
+      const sessionId = paramStr(req.params.id);
+      const uploadId = paramStr(req.params.uploadId);
+      if (!SAFE_RESOURCE_ID_REGEX.test(sessionId) || !SAFE_RESOURCE_ID_REGEX.test(uploadId)) {
+        res.status(400).json({ error: 'Invalid session or upload identifier.' });
+        return;
+      }
+
+      const parsed = chunkCompleteSchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        res.status(400).json({
+          error: parsed.error.issues[0]?.message ?? 'Valid totalParts (1..100) is required',
+        });
+        return;
+      }
+
+      const session = await db.getSession(sessionId);
+      if (!session) {
+        res.status(404).json({ error: 'Session not found' });
+        return;
+      }
+
+      const resolvedChunkDir = resolveSafeChunkDir(db.uploadsDir, uploadId);
+      if (!resolvedChunkDir) {
+        res.status(400).json({ error: 'Invalid upload staging path.' });
+        return;
+      }
+      const meta = readChunkMetadata(resolvedChunkDir);
+      if (!meta || meta.sessionId !== sessionId) {
+        res.status(404).json({ error: 'Chunked upload session not found.' });
+        return;
+      }
+      chunkDir = resolvedChunkDir;
+
+      const partPaths: string[] = [];
+      let totalBytes = 0;
+      for (let partNum = 1; partNum <= parsed.data.totalParts; partNum++) {
+        const pPath = path.join(chunkDir, `part-${partNum}`);
+        let stat: fs.Stats;
+        try {
+          stat = await fs.promises.stat(pPath);
+        } catch {
+          await cleanupAll();
+          res.status(400).json({
+            error: `Missing uploaded media chunk part ${partNum} of ${parsed.data.totalParts}.`,
+          });
+          return;
+        }
+        if (!stat.isFile()) {
+          await cleanupAll();
+          res.status(400).json({ error: `Invalid chunk part ${partNum}.` });
+          return;
+        }
+        totalBytes += stat.size;
+        partPaths.push(pPath);
+      }
+
+      if (totalBytes <= 0) {
+        await cleanupAll();
+        res.status(400).json({ error: 'Uploaded media file is empty.' });
+        return;
+      }
+
+      if (totalBytes > MAX_CHUNKED_UPLOAD_BYTES) {
+        await cleanupAll();
+        res.status(413).json({
+          error: `Chunked upload exceeds maximum allowed size (${Math.round(
+            MAX_CHUNKED_UPLOAD_BYTES / (1024 * 1024)
+          )} MB).`,
+        });
+        return;
+      }
+
+      if (session.media.length >= MAX_SESSION_MEDIA_FILES) {
+        await cleanupAll();
+        res.status(413).json({
+          error: `Session upload limit reached (max ${MAX_SESSION_MEDIA_FILES} media files per session).`,
+        });
+        return;
+      }
+
+      const existingBytes = session.media.reduce((sum, m) => sum + (m.sizeBytes || 0), 0);
+      if (existingBytes + totalBytes > MAX_SESSION_MEDIA_BYTES) {
+        await cleanupAll();
+        res.status(413).json({
+          error: `Session storage quota exceeded (max ${Math.round(
+            MAX_SESSION_MEDIA_BYTES / (1024 * 1024)
+          )} MB per session).`,
+        });
+        return;
+      }
+
+      const safeExt = ALLOWED_MEDIA_EXTENSIONS.has(meta.ext) ? meta.ext : '.bin';
+      const finalFilename = `media_${Date.now()}_${crypto.randomBytes(12).toString('hex')}${safeExt}`;
+      const resolvedUploads = path.resolve(db.uploadsDir);
+      const candidateFinalPath = path.resolve(resolvedUploads, finalFilename);
+      if (!candidateFinalPath.startsWith(`${resolvedUploads}${path.sep}`)) {
+        await cleanupAll();
+        res.status(400).json({ error: 'Upload target path validation failed.' });
+        return;
+      }
+      finalFilePath = candidateFinalPath;
+
+      await concatenatePartsToFile(partPaths, finalFilePath);
+
+      const magicCheck = validateUploadedFileMagicBytes(finalFilePath, safeExt, 'media');
+      if (!magicCheck.ok || !magicCheck.mimeType) {
+        await cleanupAll();
+        res.status(400).json({ error: magicCheck.error ?? 'Invalid media file content.' });
+        return;
+      }
+
+      const asset = await db.addMediaAsset({
+        sessionId,
+        kind: meta.kind,
+        filename: finalFilename,
+        originalName: meta.originalName,
+        mimeType: magicCheck.mimeType,
+        sizeBytes: totalBytes,
+        url: `/uploads/${finalFilename}`,
+        durationMs: parsed.data.durationMs ?? meta.durationMs,
+        timestampMs: meta.capturedAtMs,
+        label: meta.label,
+      });
+
+      // Asset persisted cleanly — clear temp chunk directory
+      finalFilePath = undefined;
+      await fs.promises.rm(chunkDir, { recursive: true, force: true }).catch(() => undefined);
+
+      res.status(201).json({ asset });
+    } catch (err) {
+      await cleanupAll();
+      next(err);
+    }
+  });
+
+  // DELETE /api/sessions/:id/media/chunks/:uploadId
+  router.delete('/:id/media/chunks/:uploadId', async (req, res, next) => {
+    try {
+      const actor = await resolveVerifiedActor(req, db);
+      await forbidAuditorRole(actor, db, 'upload recording media');
+
+      const sessionId = paramStr(req.params.id);
+      const uploadId = paramStr(req.params.uploadId);
+      if (!SAFE_RESOURCE_ID_REGEX.test(sessionId) || !SAFE_RESOURCE_ID_REGEX.test(uploadId)) {
+        res.status(400).json({ error: 'Invalid session or upload identifier.' });
+        return;
+      }
+
+      const chunkDir = resolveSafeChunkDir(db.uploadsDir, uploadId);
+      if (!chunkDir) {
+        res.status(400).json({ error: 'Invalid upload staging path.' });
+        return;
+      }
+
+      const meta = readChunkMetadata(chunkDir);
+      if (meta && meta.sessionId !== sessionId) {
+        res.status(404).json({ error: 'Chunked upload session not found.' });
+        return;
+      }
+
+      await fs.promises.rm(chunkDir, { recursive: true, force: true }).catch(() => undefined);
+      res.status(204).end();
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // Transcript segments
+  router.post('/:id/transcript', async (req, res, next) => {
+    try {
+      const actor = await resolveVerifiedActor(req, db);
+      await forbidAuditorRole(actor, db, 'append transcript segments');
+
+      const sessionId = paramStr(req.params.id);
+      if (!(await db.getSession(sessionId))) {
         res.status(404).json({ error: 'Session not found' });
         return;
       }
@@ -627,20 +1194,20 @@ export function createSessionsRouter(db: ClonerDatabase): Router {
         res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid transcript payload' });
         return;
       }
-      const segments = db.addTranscriptSegments(sessionId, parsed.data.segments);
+      const segments = await db.addTranscriptSegments(sessionId, parsed.data.segments);
       res.status(201).json(segments);
     } catch (err) {
       next(err);
     }
   });
 
-  router.put('/:id/transcript', (req, res, next) => {
+  router.put('/:id/transcript', async (req, res, next) => {
     try {
-      const actor = resolveVerifiedActor(req, db);
-      forbidAuditorRole(actor, db, 'replace transcript segments');
+      const actor = await resolveVerifiedActor(req, db);
+      await forbidAuditorRole(actor, db, 'replace transcript segments');
 
       const sessionId = paramStr(req.params.id);
-      if (!db.getSession(sessionId)) {
+      if (!(await db.getSession(sessionId))) {
         res.status(404).json({ error: 'Session not found' });
         return;
       }
@@ -649,7 +1216,7 @@ export function createSessionsRouter(db: ClonerDatabase): Router {
         res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid transcript payload' });
         return;
       }
-      const segments = db.replaceTranscriptSegments(sessionId, parsed.data.segments);
+      const segments = await db.replaceTranscriptSegments(sessionId, parsed.data.segments);
       res.json(segments);
     } catch (err) {
       next(err);
@@ -657,13 +1224,13 @@ export function createSessionsRouter(db: ClonerDatabase): Router {
   });
 
   // Step markers
-  router.post('/:id/markers', (req, res, next) => {
+  router.post('/:id/markers', async (req, res, next) => {
     try {
-      const actor = resolveVerifiedActor(req, db);
-      forbidAuditorRole(actor, db, 'add recording step markers');
+      const actor = await resolveVerifiedActor(req, db);
+      await forbidAuditorRole(actor, db, 'add recording step markers');
 
       const sessionId = paramStr(req.params.id);
-      if (!db.getSession(sessionId)) {
+      if (!(await db.getSession(sessionId))) {
         res.status(404).json({ error: 'Session not found' });
         return;
       }
@@ -672,7 +1239,7 @@ export function createSessionsRouter(db: ClonerDatabase): Router {
         res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid step marker' });
         return;
       }
-      const marker = db.addStepMarker({
+      const marker = await db.addStepMarker({
         sessionId,
         ...parsed.data,
       });
@@ -689,10 +1256,10 @@ export function createSessionsRouter(db: ClonerDatabase): Router {
     let previousStatus: import('@cloner/shared').RecordingSession['status'] = 'captured';
 
     try {
-      const actor = resolveVerifiedActor(req, db);
-      forbidAuditorRole(actor, db, 'analyze recording sessions');
+      const actor = await resolveVerifiedActor(req, db);
+      await forbidAuditorRole(actor, db, 'analyze recording sessions');
 
-      const session = db.getSession(sessionId);
+      const session = await db.getSession(sessionId);
       if (!session) {
         res.status(404).json({ error: 'Session not found' });
         return;
@@ -706,8 +1273,8 @@ export function createSessionsRouter(db: ClonerDatabase): Router {
       acquiredLock = true;
       previousStatus = session.status === 'analyzing' ? 'captured' : session.status;
 
-      db.updateSession(sessionId, { status: 'analyzing' });
-      const settings = db.getInternalSettings();
+      await db.updateSession(sessionId, { status: 'analyzing' });
+      const settings = await db.getInternalSettings();
 
       let activeSession = session;
       if (activeSession.transcript.length === 0) {
@@ -721,7 +1288,7 @@ export function createSessionsRouter(db: ClonerDatabase): Router {
               settings,
             });
             if (transcribed && transcribed.text.trim().length > 0) {
-              db.addTranscriptSegments(sessionId, [
+              await db.addTranscriptSegments(sessionId, [
                 {
                   startMs: 0,
                   endMs: Math.max(3000, activeSession.durationMs || 8000),
@@ -729,7 +1296,7 @@ export function createSessionsRouter(db: ClonerDatabase): Router {
                   source: transcribed.source,
                 },
               ]);
-              activeSession = db.getSession(sessionId) ?? activeSession;
+              activeSession = (await db.getSession(sessionId)) ?? activeSession;
             }
           } catch {
             // Non-blocking fallback: continue analysis with keyframes & OS window metadata
@@ -738,18 +1305,18 @@ export function createSessionsRouter(db: ClonerDatabase): Router {
       }
 
       const analysis = await analyzeRecordingSession(activeSession, settings, db.uploadsDir);
-      const savedAnalysis = db.saveAnalysis(analysis);
-      const updatedSession = db.updateSession(sessionId, {
+      const savedAnalysis = await db.saveAnalysis(analysis);
+      const updatedSession = (await db.updateSession(sessionId, {
         stage: 'understand',
         status: 'analyzed',
         platform: savedAnalysis.detectedPlatform,
-      })!;
+      }))!;
 
       res.json({ session: updatedSession, analysis: savedAnalysis });
     } catch (err) {
       if (acquiredLock) {
         try {
-          db.updateSession(sessionId, { status: previousStatus });
+          await db.updateSession(sessionId, { status: previousStatus });
         } catch {
           // ignore revert failure
         }
@@ -763,13 +1330,13 @@ export function createSessionsRouter(db: ClonerDatabase): Router {
   });
 
   // Update edited analysis summary / goal / steps (strictly zod-validated)
-  router.patch('/:id/analysis', (req, res, next) => {
+  router.patch('/:id/analysis', async (req, res, next) => {
     try {
-      const actor = resolveVerifiedActor(req, db);
-      forbidAuditorRole(actor, db, 'edit workflow analysis');
+      const actor = await resolveVerifiedActor(req, db);
+      await forbidAuditorRole(actor, db, 'edit workflow analysis');
 
       const sessionId = paramStr(req.params.id);
-      const existing = db.getAnalysis(sessionId);
+      const existing = await db.getAnalysis(sessionId);
       if (!existing) {
         res.status(404).json({ error: 'Workflow analysis not found for this session' });
         return;
@@ -787,7 +1354,7 @@ export function createSessionsRouter(db: ClonerDatabase): Router {
           }))
         : existing.steps;
 
-      const updated = db.saveAnalysis({
+      const updated = await db.saveAnalysis({
         ...existing,
         summary: parsed.data.summary ?? existing.summary,
         goalStatement: parsed.data.goalStatement ?? existing.goalStatement,

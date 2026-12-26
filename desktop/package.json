@@ -22,8 +22,18 @@
     "dist:linux": "electron-builder --linux"
   },
   "devDependencies": {
-    "electron": "^35.0.0",
-    "electron-builder": "^25.1.8"
+    "electron": "45.8.2",
+    "electron-builder": "^26.18.0"
+  },
+  "overrides": {
+    "app-builder-lib": {
+      "minimatch": "^11.0.27",
+      "semver": "^7.8.6",
+      "tar": "^8.2.1"
+    },
+    "@electron/universal": {
+      "minimatch": "^11.0.27"
+    }
   },
   "build": {
     "appId": "com.echoform.suite",

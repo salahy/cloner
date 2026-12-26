@@ -4,6 +4,7 @@ import http from 'node:http';
 import https from 'node:https';
 import net from 'node:net';
 import type { NextFunction, Request, Response } from 'express';
+import { getSharedRedisStore, type RedisStore } from './redisStore.js';
 
 export const SAFE_RESOURCE_ID_REGEX = /^[A-Za-z0-9_-]{1,80}$/;
 
@@ -13,6 +14,7 @@ export interface RateLimiterOptions {
   keyPrefix?: string;
   enforceInTest?: boolean;
   keyGenerator?: (req: Request) => string;
+  redisStore?: RedisStore | null;
 }
 
 export interface SsrfGuardOptions {
@@ -104,7 +106,9 @@ export function securityHeadersMiddleware(
 const MAX_RATE_LIMIT_BUCKETS = 50_000;
 
 /**
- * Lightweight in-memory sliding-window rate limiter.
+ * Sliding-window / distributed Redis rate limiter.
+ * Uses Redis (`REDIS_URL`) when configured and reachable, gracefully falling back to
+ * bounded in-memory Maps if Redis is unconfigured or temporarily unavailable.
  * Relies on Express `req.ip` (governed by ECHOFORM_TRUST_PROXY) rather than raw spoofable XFF.
  * Automatically bypassed in Vitest / NODE_ENV=test unless enforceInTest is true.
  */
@@ -115,17 +119,12 @@ export function createRateLimiter(options: RateLimiterOptions) {
     keyPrefix = 'api',
     enforceInTest = false,
     keyGenerator,
+    redisStore,
   } = options;
   const buckets = new Map<string, number[]>();
   let lastPruneMs = Date.now();
 
-  return (req: Request, res: Response, next: NextFunction): void => {
-    const isTest = process.env.NODE_ENV === 'test' || Boolean(process.env.VITEST);
-    if (isTest && !enforceInTest) {
-      next();
-      return;
-    }
-
+  const applyInMemoryRateLimit = (bucketKey: string, res: Response, next: NextFunction): void => {
     const now = Date.now();
     const cutoff = now - windowMs;
 
@@ -151,11 +150,6 @@ export function createRateLimiter(options: RateLimiterOptions) {
       }
     }
 
-    const keyPart = keyGenerator
-      ? keyGenerator(req)
-      : req.ip || req.socket.remoteAddress || 'unknown';
-    const bucketKey = `${keyPrefix}:${keyPart}`;
-
     const existing = buckets.get(bucketKey) ?? [];
     const recent = existing.filter((ts) => ts > cutoff);
 
@@ -178,6 +172,47 @@ export function createRateLimiter(options: RateLimiterOptions) {
     res.setHeader('X-RateLimit-Remaining', String(Math.max(0, maxRequests - recent.length)));
     next();
   };
+
+  return (req: Request, res: Response, next: NextFunction): void => {
+    const isTest = process.env.NODE_ENV === 'test' || Boolean(process.env.VITEST);
+    if (isTest && !enforceInTest) {
+      next();
+      return;
+    }
+
+    const keyPart = keyGenerator
+      ? keyGenerator(req)
+      : req.ip || req.socket.remoteAddress || 'unknown';
+    const bucketKey = `${keyPrefix}:${keyPart}`;
+    const store = redisStore !== undefined ? redisStore : getSharedRedisStore();
+
+    if (!store) {
+      applyInMemoryRateLimit(bucketKey, res, next);
+      return;
+    }
+
+    void store
+      .incrementWindow(`echoform:rl:${bucketKey}`, windowMs)
+      .then(({ count, ttlMs }) => {
+        if (count > maxRequests) {
+          const retryAfterSec = Math.max(1, Math.ceil(ttlMs / 1000));
+          res.setHeader('X-RateLimit-Limit', String(maxRequests));
+          res.setHeader('X-RateLimit-Remaining', '0');
+          res.setHeader('Retry-After', String(retryAfterSec));
+          res.status(429).json({
+            error: 'Rate limit exceeded. Please wait before retrying.',
+          });
+          return;
+        }
+        res.setHeader('X-RateLimit-Limit', String(maxRequests));
+        res.setHeader('X-RateLimit-Remaining', String(Math.max(0, maxRequests - count)));
+        next();
+      })
+      .catch((err: unknown) => {
+        store.recordFallback('rate_limit', err);
+        applyInMemoryRateLimit(bucketKey, res, next);
+      });
+  };
 }
 
 interface LockoutRecord {
@@ -186,9 +221,32 @@ interface LockoutRecord {
   lockedUntilMs: number;
 }
 
+function parseLockoutRecord(raw: string | null): LockoutRecord | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as Partial<LockoutRecord>;
+    if (
+      typeof parsed.failures === 'number' &&
+      typeof parsed.firstFailureMs === 'number' &&
+      typeof parsed.lockedUntilMs === 'number'
+    ) {
+      return {
+        failures: parsed.failures,
+        firstFailureMs: parsed.firstFailureMs,
+        lockedUntilMs: parsed.lockedUntilMs,
+      };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Per-account exponential-backoff login lockout guard to resist credential stuffing
  * and password spraying across rotating source IPs.
+ * Uses distributed Redis storage when `REDIS_URL` is configured and reachable,
+ * falling back cleanly to bounded in-memory Maps if Redis is unavailable.
  */
 export class LoginLockoutTracker {
   private readonly records = new Map<string, LockoutRecord>();
@@ -197,6 +255,8 @@ export class LoginLockoutTracker {
   private readonly baseLockoutMs: number;
   private readonly maxLockoutMs: number;
   private readonly enforceInTest: boolean;
+  private readonly keyPrefix: string;
+  private readonly injectedRedisStore?: RedisStore | null;
 
   constructor(opts?: {
     maxFailures?: number;
@@ -204,17 +264,52 @@ export class LoginLockoutTracker {
     baseLockoutMs?: number;
     maxLockoutMs?: number;
     enforceInTest?: boolean;
+    keyPrefix?: string;
+    redisStore?: RedisStore | null;
   }) {
     this.maxFailures = opts?.maxFailures ?? 5;
     this.windowMs = opts?.windowMs ?? 15 * 60_000;
     this.baseLockoutMs = opts?.baseLockoutMs ?? 60_000;
     this.maxLockoutMs = opts?.maxLockoutMs ?? 15 * 60_000;
     this.enforceInTest = opts?.enforceInTest ?? false;
+    this.keyPrefix = opts?.keyPrefix ?? 'echoform:lockout';
+    this.injectedRedisStore = opts?.redisStore;
   }
 
   private isDisabled(): boolean {
     const isTest = process.env.NODE_ENV === 'test' || Boolean(process.env.VITEST);
     return isTest && !this.enforceInTest;
+  }
+
+  private getStore(): RedisStore | null {
+    return this.injectedRedisStore !== undefined
+      ? this.injectedRedisStore
+      : getSharedRedisStore();
+  }
+
+  private computeNextFailureRecord(
+    existing: LockoutRecord | null,
+    nowMs: number
+  ): LockoutRecord {
+    if (!existing || nowMs - existing.firstFailureMs > this.windowMs) {
+      return {
+        failures: 1,
+        firstFailureMs: nowMs,
+        lockedUntilMs: 0,
+      };
+    }
+    const nextFailures = existing.failures + 1;
+    let lockedUntilMs = existing.lockedUntilMs;
+    if (nextFailures >= this.maxFailures) {
+      const exponent = Math.min(4, nextFailures - this.maxFailures);
+      const duration = Math.min(this.maxLockoutMs, this.baseLockoutMs * Math.pow(2, exponent));
+      lockedUntilMs = nowMs + duration;
+    }
+    return {
+      failures: nextFailures,
+      firstFailureMs: existing.firstFailureMs,
+      lockedUntilMs,
+    };
   }
 
   public check(accountKey: string, nowMs = Date.now()): { locked: boolean; retryAfterSec: number } {
@@ -234,6 +329,35 @@ export class LoginLockoutTracker {
     return { locked: false, retryAfterSec: 0 };
   }
 
+  public async checkAsync(
+    accountKey: string,
+    nowMs = Date.now()
+  ): Promise<{ locked: boolean; retryAfterSec: number }> {
+    if (this.isDisabled()) return { locked: false, retryAfterSec: 0 };
+    const store = this.getStore();
+    if (!store) return this.check(accountKey, nowMs);
+
+    const key = accountKey.trim().toLowerCase();
+    const redisKey = `${this.keyPrefix}:${key}`;
+    try {
+      const rec = parseLockoutRecord(await store.get(redisKey));
+      if (!rec) return { locked: false, retryAfterSec: 0 };
+      if (rec.lockedUntilMs > nowMs) {
+        return {
+          locked: true,
+          retryAfterSec: Math.max(1, Math.ceil((rec.lockedUntilMs - nowMs) / 1000)),
+        };
+      }
+      if (nowMs - rec.firstFailureMs > this.windowMs) {
+        await store.del(redisKey);
+      }
+      return { locked: false, retryAfterSec: 0 };
+    } catch (err) {
+      store.recordFallback('lockout_check', err);
+      return this.check(accountKey, nowMs);
+    }
+  }
+
   public recordFailure(accountKey: string, nowMs = Date.now()): void {
     if (this.isDisabled()) return;
     if (this.records.size > 20_000) {
@@ -244,25 +368,49 @@ export class LoginLockoutTracker {
       }
     }
     const key = accountKey.trim().toLowerCase();
-    const existing = this.records.get(key);
-    if (!existing || nowMs - existing.firstFailureMs > this.windowMs) {
-      this.records.set(key, {
-        failures: 1,
-        firstFailureMs: nowMs,
-        lockedUntilMs: 0,
-      });
+    const next = this.computeNextFailureRecord(this.records.get(key) ?? null, nowMs);
+    this.records.set(key, next);
+  }
+
+  public async recordFailureAsync(accountKey: string, nowMs = Date.now()): Promise<void> {
+    if (this.isDisabled()) return;
+    const store = this.getStore();
+    if (!store) {
+      this.recordFailure(accountKey, nowMs);
       return;
     }
-    existing.failures += 1;
-    if (existing.failures >= this.maxFailures) {
-      const exponent = Math.min(4, existing.failures - this.maxFailures);
-      const duration = Math.min(this.maxLockoutMs, this.baseLockoutMs * Math.pow(2, exponent));
-      existing.lockedUntilMs = nowMs + duration;
+
+    const key = accountKey.trim().toLowerCase();
+    const redisKey = `${this.keyPrefix}:${key}`;
+    try {
+      const existing = parseLockoutRecord(await store.get(redisKey));
+      const next = this.computeNextFailureRecord(existing, nowMs);
+      const ttlMs = Math.max(
+        this.windowMs,
+        next.lockedUntilMs > nowMs ? next.lockedUntilMs - nowMs : this.windowMs
+      );
+      await store.setPx(redisKey, JSON.stringify(next), ttlMs);
+    } catch (err) {
+      store.recordFallback('lockout_record_failure', err);
+      this.recordFailure(accountKey, nowMs);
     }
   }
 
   public recordSuccess(accountKey: string): void {
     this.records.delete(accountKey.trim().toLowerCase());
+  }
+
+  public async recordSuccessAsync(accountKey: string): Promise<void> {
+    const key = accountKey.trim().toLowerCase();
+    this.records.delete(key);
+    const store = this.getStore();
+    if (!store) return;
+
+    try {
+      await store.del(`${this.keyPrefix}:${key}`);
+    } catch (err) {
+      store.recordFallback('lockout_record_success', err);
+    }
   }
 
   public reset(): void {

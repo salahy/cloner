@@ -17,6 +17,8 @@ import type { AgentSpec, ExportBundle } from '@cloner/shared';
 import { api } from '../api/client';
 import { formatArchetypeLabel } from '../utils/archetypeLabels';
 import { UniversalAgentCreatorModal } from './UniversalAgentCreatorModal';
+import '../styles/forge.css';
+import '../styles/enterprise.css';
 
 export interface AgentsRosterProps {
   agents: AgentSpec[];

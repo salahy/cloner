@@ -22,6 +22,8 @@ import type {
 } from '@cloner/shared';
 import { api } from '../api/client';
 import { formatArchetypeLabel } from '../utils/archetypeLabels';
+import '../styles/forge.css';
+import '../styles/enterprise.css';
 
 export interface UniversalAgentCreatorModalProps {
   open: boolean;

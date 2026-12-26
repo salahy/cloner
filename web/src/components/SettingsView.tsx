@@ -19,6 +19,7 @@ import type {
   UpdateSettingsPayload,
 } from '@cloner/shared';
 import { api } from '../api/client';
+import '../styles/forge.css';
 
 export interface SettingsViewProps {
   settings: ProviderSettings | null;

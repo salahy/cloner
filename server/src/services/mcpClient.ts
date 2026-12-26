@@ -7,7 +7,9 @@ import type {
 import type { JsonRpcRequest, JsonRpcResponse } from '../routes/mcpDemo.js';
 import { assertSafeOutboundUrlAsync } from './securityMiddleware.js';
 
-export type LocalMcpDispatcher = (req: JsonRpcRequest) => JsonRpcResponse;
+export type LocalMcpDispatcher = (
+  req: JsonRpcRequest
+) => JsonRpcResponse | Promise<JsonRpcResponse>;
 
 export function isLocalDemoMcpEndpoint(endpointUrl: string): boolean {
   const trimmed = endpointUrl.trim();
@@ -53,7 +55,7 @@ async function sendJsonRpc(
     if (!localDispatch) {
       throw new Error('Local MCP dispatcher is unavailable for /api/mcp/demo.');
     }
-    return localDispatch(rpcRequest);
+    return await localDispatch(rpcRequest);
   }
 
   // External Streamable HTTP MCP server: enforce async SSRF URL guard + DNS check + connector allowlist

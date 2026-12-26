@@ -2,7 +2,6 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { DatabaseSync } from 'node:sqlite';
 import type {
   AIProviderId,
   AgentArchetype,
@@ -34,6 +33,7 @@ import type {
   ProviderSettings,
   RecordingSession,
   RecordingSessionSummary,
+  RetentionRunSummary,
   SandboxComplianceCase,
   SandboxMailMessage,
   SandboxReconEntry,
@@ -47,6 +47,7 @@ import type {
   UpdateSettingsPayload,
   UserRole,
   WebhookConfigInfo,
+  WorkerTokenSummary,
   WorkflowAnalysis,
 } from '@cloner/shared';
 import {
@@ -58,6 +59,13 @@ import {
   encryptSecret,
   formatSecretPreview,
 } from '../services/cryptoService.js';
+import {
+  PostgresExecutor,
+  SqliteExecutor,
+  type SqlDialect,
+  type SqlExecutor,
+  type SqlTransactionOptions,
+} from './sqlExecutor.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -87,6 +95,10 @@ export interface InternalSettings {
 export interface DatabaseOptions {
   dbPath?: string;
   uploadsDir?: string;
+  /** Optional PostgreSQL connection URL (overrides DATABASE_URL env). Pass `""` to force SQLite. */
+  databaseUrl?: string;
+  /** Optional tenant ID for PostgreSQL RLS context (defaults to ECHOFORM_TENANT_ID or "ten_default"). */
+  tenantId?: string;
 }
 
 /** AuthUser as stored (safe to return from list endpoints). */
@@ -126,102 +138,218 @@ function nowIso(): string {
   return new Date().toISOString();
 }
 
+let monotonicIdCounter = 0;
+
 export function createId(prefix: string): string {
-  return `${prefix}_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
+  monotonicIdCounter = (monotonicIdCounter + 1) & 0xffff;
+  const tsHex = Date.now().toString(16).padStart(12, '0');
+  const seqHex = monotonicIdCounter.toString(16).padStart(4, '0');
+  const randHex = crypto.randomBytes(4).toString('hex');
+  return `${prefix}_${tsHex}${seqHex}${randHex}`;
 }
 
 function parseJson<T>(raw: unknown, fallback: T): T {
-  if (typeof raw !== 'string' || !raw) return fallback;
-  try {
-    return JSON.parse(raw) as T;
-  } catch {
-    return fallback;
+  if (raw === null || raw === undefined) return fallback;
+  if (typeof raw === 'string') {
+    if (!raw) return fallback;
+    try {
+      return JSON.parse(raw) as T;
+    } catch {
+      return fallback;
+    }
   }
+  if (typeof raw === 'object') {
+    return raw as T;
+  }
+  return fallback;
 }
 
 function asString(val: unknown, fallback = ''): string {
-  return typeof val === 'string' ? val : fallback;
+  if (typeof val === 'string') return val;
+  if (val instanceof Date) return val.toISOString();
+  return fallback;
 }
 
 function asOptionalString(val: unknown): string | undefined {
-  return typeof val === 'string' && val.length > 0 ? val : undefined;
+  if (typeof val === 'string' && val.length > 0) return val;
+  if (val instanceof Date) return val.toISOString();
+  return undefined;
 }
 
 function asNumber(val: unknown, fallback = 0): number {
-  if (typeof val === 'number') return val;
+  if (typeof val === 'number') return Number.isFinite(val) ? val : fallback;
   if (typeof val === 'bigint') return Number(val);
+  if (typeof val === 'string' && val.trim() !== '') {
+    const parsed = Number(val);
+    if (Number.isFinite(parsed)) return parsed;
+  }
   return fallback;
 }
 
 function asOptionalNumber(val: unknown): number | undefined {
-  if (typeof val === 'number') return val;
+  if (typeof val === 'number') return Number.isFinite(val) ? val : undefined;
   if (typeof val === 'bigint') return Number(val);
+  if (typeof val === 'string' && val.trim() !== '') {
+    const parsed = Number(val);
+    if (Number.isFinite(parsed)) return parsed;
+  }
   return undefined;
 }
 
+function resolvePostgresSchemaPath(): string {
+  const candidates = [
+    path.resolve(SERVER_ROOT, 'db', 'postgres-schema.sql'),
+    path.resolve(process.cwd(), 'server', 'db', 'postgres-schema.sql'),
+    path.resolve(process.cwd(), 'db', 'postgres-schema.sql'),
+  ];
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) {
+      return candidate;
+    }
+  }
+  throw new Error(
+    `Unable to locate PostgreSQL schema file postgres-schema.sql (checked: ${candidates.join(', ')}).`
+  );
+}
+
 export class ClonerDatabase {
+  public readonly dialect: SqlDialect;
   public readonly dbPath: string;
   public readonly uploadsDir: string;
-  private readonly db: DatabaseSync;
-  private txDepth = 0;
+  public readonly sql: SqlExecutor;
+  private initialized = false;
+  private initPromise: Promise<void> | null = null;
 
   constructor(options: DatabaseOptions = {}) {
-    this.dbPath =
-      options.dbPath ??
-      process.env.CLONER_DB_PATH ??
-      path.resolve(SERVER_ROOT, 'data', 'cloner.sqlite');
-
     this.uploadsDir =
       options.uploadsDir ??
       process.env.CLONER_UPLOADS_DIR ??
       path.resolve(SERVER_ROOT, 'uploads');
-
-    if (this.dbPath !== ':memory:') {
-      fs.mkdirSync(path.dirname(this.dbPath), { recursive: true });
-    }
     fs.mkdirSync(this.uploadsDir, { recursive: true });
 
-    this.db = new DatabaseSync(this.dbPath, {
-      enableForeignKeyConstraints: true,
-    });
-    this.db.exec('PRAGMA busy_timeout = 5000;');
-    if (this.dbPath !== ':memory:') {
-      this.db.exec('PRAGMA journal_mode = WAL;');
-      this.db.exec('PRAGMA synchronous = NORMAL;');
+    const explicitDatabaseUrl =
+      options.databaseUrl !== undefined ? options.databaseUrl.trim() : undefined;
+    const effectiveDatabaseUrl =
+      explicitDatabaseUrl !== undefined
+        ? explicitDatabaseUrl || undefined
+        : options.dbPath !== undefined
+          ? undefined
+          : process.env.DATABASE_URL?.trim() || undefined;
+
+    if (effectiveDatabaseUrl) {
+      const pgExecutor = new PostgresExecutor({
+        connectionString: effectiveDatabaseUrl,
+        tenantId: options.tenantId,
+      });
+      this.dialect = 'postgres';
+      this.dbPath = pgExecutor.redactedUrl;
+      this.sql = pgExecutor;
+    } else {
+      const sqlitePath =
+        options.dbPath ??
+        process.env.CLONER_DB_PATH ??
+        path.resolve(SERVER_ROOT, 'data', 'cloner.sqlite');
+      const sqliteExecutor = new SqliteExecutor(sqlitePath);
+      this.dialect = 'sqlite';
+      this.dbPath = sqlitePath;
+      this.sql = sqliteExecutor;
     }
-
-    this.initializeSchema();
-    this.ensureDefaultSettings();
-    this.reconcileStaleRuns('Server restarted while run was in progress');
-    ensureEnterpriseSeeded(this);
   }
 
-  public close(): void {
-    this.db.close();
+  public static async open(options: DatabaseOptions = {}): Promise<ClonerDatabase> {
+    const db = new ClonerDatabase(options);
+    await db.init();
+    return db;
   }
 
-  public ping(): boolean {
+  public async init(): Promise<void> {
+    if (this.initialized) return;
+    if (!this.initPromise) {
+      this.initPromise = (async () => {
+        if (this.dialect === 'postgres') {
+          await this.initializePostgresSchema();
+        } else {
+          await this.initializeSqliteSchema();
+        }
+        await this.ensureDefaultSettings();
+        await this.reconcileStaleRuns('Server restarted while run was in progress');
+        await ensureEnterpriseSeeded(this);
+        this.initialized = true;
+      })().catch((err) => {
+        this.initPromise = null;
+        throw err;
+      });
+    }
+    await this.initPromise;
+  }
+
+  public async close(): Promise<void> {
+    await this.sql.close();
+  }
+
+  public async ping(): Promise<boolean> {
     try {
-      const row = this.db.prepare('SELECT 1 AS ok').get() as Record<string, unknown> | undefined;
-      return asNumber(row?.ok, 0) === 1;
+      await this.sql.ping();
+      return true;
     } catch {
       return false;
     }
   }
 
-  private ensureColumn(table: string, column: string, definition: string): void {
-    const cols = this.db.prepare(`PRAGMA table_info(${table})`).all() as Array<
-      Record<string, unknown>
-    >;
-    if (!cols.some((c) => asString(c.name) === column)) {
-      this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+  /**
+   * Acquires a transaction-scoped advisory lock on PostgreSQL so concurrent HA nodes
+   * append to the HMAC-SHA256 audit chain strictly sequentially without seq collisions.
+   */
+  public async acquireAuditChainLock(): Promise<void> {
+    if (this.dialect !== 'postgres') return;
+    await this.sql.queryOne(
+      `SELECT pg_advisory_xact_lock(
+         hashtext('echoform_audit_chain:' || COALESCE(NULLIF(current_setting('app.current_tenant_id', true), ''), 'ten_default'))
+       ) AS locked`
+    );
+  }
+
+  private async initializePostgresSchema(): Promise<void> {
+    const schemaPath = resolvePostgresSchemaPath();
+    const schemaSql = fs.readFileSync(schemaPath, 'utf8');
+    try {
+      await this.sql.execBatch(schemaSql);
+    } catch (err) {
+      const pgCode =
+        typeof err === 'object' && err !== null && 'code' in err
+          ? String((err as { code?: unknown }).code)
+          : '';
+      // If connected as least-privilege non-owner role (e.g. `echoform_app`), DDL fails with 42501;
+      // allow startup if a DBA already applied the schema and core tables are present.
+      if (pgCode === '42501') {
+        const row = await this.sql.queryOne<{ count?: unknown }>(
+          `SELECT COUNT(*) AS count
+           FROM information_schema.tables
+           WHERE table_schema = 'public'
+             AND table_name IN (
+               'sessions', 'users', 'agents', 'agent_runs',
+               'audit_logs', 'worker_tokens', 'retention_runs'
+             )`
+        );
+        if (asNumber(row?.count, 0) >= 7) {
+          return;
+        }
+      }
+      throw err;
     }
   }
 
-  private initializeSchema(): void {
-    this.db.exec('PRAGMA foreign_keys = ON;');
+  private async ensureColumn(table: string, column: string, definition: string): Promise<void> {
+    const cols = await this.sql.queryAll<Record<string, unknown>>(`PRAGMA table_info(${table})`);
+    if (!cols.some((c) => asString(c.name) === column)) {
+      await this.sql.execBatch(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+    }
+  }
 
-    this.db.exec(`
+  private async initializeSqliteSchema(): Promise<void> {
+    await this.sql.execBatch('PRAGMA foreign_keys = ON;');
+
+    await this.sql.execBatch(`
       CREATE TABLE IF NOT EXISTS sessions (
         id TEXT PRIMARY KEY,
         title TEXT NOT NULL,
@@ -618,44 +746,44 @@ export class ClonerDatabase {
     `);
 
     // Safe idempotent migrations for pre-existing SQLite databases
-    this.ensureColumn('sessions', 'recorded_by', 'TEXT');
-    this.ensureColumn('sessions', 'handoff_json', 'TEXT');
-    this.ensureColumn('agents', 'archetype', 'TEXT');
-    this.ensureColumn('agents', 'environment', "TEXT NOT NULL DEFAULT 'draft'");
-    this.ensureColumn('agents', 'created_by', 'TEXT');
-    this.ensureColumn('agents', 'approved_by', 'TEXT');
-    this.ensureColumn('agent_runs', 'initiated_by', 'TEXT');
-    this.ensureColumn('agent_runs', 'initiated_role', 'TEXT');
-    this.ensureColumn('step_markers', 'window_title', 'TEXT');
-    this.ensureColumn('step_markers', 'process_name', 'TEXT');
-    this.ensureColumn('step_markers', 'ui_control', 'TEXT');
-    this.ensureColumn('step_markers', 'hotkey', 'TEXT');
-    this.ensureColumn('clarification_questions', 'ambiguity_id', 'TEXT');
+    await this.ensureColumn('sessions', 'recorded_by', 'TEXT');
+    await this.ensureColumn('sessions', 'handoff_json', 'TEXT');
+    await this.ensureColumn('agents', 'archetype', 'TEXT');
+    await this.ensureColumn('agents', 'environment', "TEXT NOT NULL DEFAULT 'draft'");
+    await this.ensureColumn('agents', 'created_by', 'TEXT');
+    await this.ensureColumn('agents', 'approved_by', 'TEXT');
+    await this.ensureColumn('agent_runs', 'initiated_by', 'TEXT');
+    await this.ensureColumn('agent_runs', 'initiated_role', 'TEXT');
+    await this.ensureColumn('step_markers', 'window_title', 'TEXT');
+    await this.ensureColumn('step_markers', 'process_name', 'TEXT');
+    await this.ensureColumn('step_markers', 'ui_control', 'TEXT');
+    await this.ensureColumn('step_markers', 'hotkey', 'TEXT');
+    await this.ensureColumn('clarification_questions', 'ambiguity_id', 'TEXT');
 
     // User lifecycle (session revocation, forced password rotation, OIDC linking)
-    this.ensureColumn('users', 'token_version', 'INTEGER NOT NULL DEFAULT 0');
-    this.ensureColumn('users', 'must_change_password', 'INTEGER NOT NULL DEFAULT 0');
-    this.ensureColumn('users', 'oidc_issuer', 'TEXT');
-    this.ensureColumn('users', 'oidc_sub', 'TEXT');
+    await this.ensureColumn('users', 'token_version', 'INTEGER NOT NULL DEFAULT 0');
+    await this.ensureColumn('users', 'must_change_password', 'INTEGER NOT NULL DEFAULT 0');
+    await this.ensureColumn('users', 'oidc_issuer', 'TEXT');
+    await this.ensureColumn('users', 'oidc_sub', 'TEXT');
 
     // Actor identity by id (Four-Eyes compares ids, never display names)
-    this.ensureColumn('agents', 'created_by_id', 'TEXT');
-    this.ensureColumn('agent_runs', 'initiated_by_id', 'TEXT');
+    await this.ensureColumn('agents', 'created_by_id', 'TEXT');
+    await this.ensureColumn('agent_runs', 'initiated_by_id', 'TEXT');
 
     // Run execution state: immutable blueprint snapshot, persisted context, deadline, worker wait
-    this.ensureColumn('agent_runs', 'blueprint_snapshot_json', 'TEXT');
-    this.ensureColumn('agent_runs', 'context_json', 'TEXT');
-    this.ensureColumn('agent_runs', 'deadline_at', 'TEXT');
-    this.ensureColumn('agent_runs', 'waiting_job_id', 'TEXT');
+    await this.ensureColumn('agent_runs', 'blueprint_snapshot_json', 'TEXT');
+    await this.ensureColumn('agent_runs', 'context_json', 'TEXT');
+    await this.ensureColumn('agent_runs', 'deadline_at', 'TEXT');
+    await this.ensureColumn('agent_runs', 'waiting_job_id', 'TEXT');
 
     // Desktop worker job leases / retries
-    this.ensureColumn('desktop_worker_jobs', 'claimed_at', 'TEXT');
-    this.ensureColumn('desktop_worker_jobs', 'lease_expires_at', 'TEXT');
-    this.ensureColumn('desktop_worker_jobs', 'attempts', 'INTEGER NOT NULL DEFAULT 0');
-    this.ensureColumn('desktop_worker_jobs', 'max_attempts', 'INTEGER NOT NULL DEFAULT 3');
-    this.ensureColumn('desktop_worker_jobs', 'last_error', 'TEXT');
+    await this.ensureColumn('desktop_worker_jobs', 'claimed_at', 'TEXT');
+    await this.ensureColumn('desktop_worker_jobs', 'lease_expires_at', 'TEXT');
+    await this.ensureColumn('desktop_worker_jobs', 'attempts', 'INTEGER NOT NULL DEFAULT 0');
+    await this.ensureColumn('desktop_worker_jobs', 'max_attempts', 'INTEGER NOT NULL DEFAULT 3');
+    await this.ensureColumn('desktop_worker_jobs', 'last_error', 'TEXT');
 
-    this.db.exec(`
+    await this.sql.execBatch(`
       CREATE UNIQUE INDEX IF NOT EXISTS idx_users_oidc_identity
         ON users(oidc_issuer, oidc_sub)
         WHERE oidc_issuer IS NOT NULL AND oidc_sub IS NOT NULL;
@@ -677,83 +805,96 @@ export class ClonerDatabase {
         fired_at TEXT NOT NULL,
         PRIMARY KEY (agent_id, minute_key)
       );
+
+      CREATE TABLE IF NOT EXISTS worker_tokens (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        worker_id_prefix TEXT,
+        token_hash TEXT NOT NULL UNIQUE,
+        token_prefix TEXT NOT NULL,
+        scopes_json TEXT NOT NULL DEFAULT '["worker:jobs"]',
+        created_by TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        last_used_at TEXT,
+        expires_at TEXT,
+        revoked_at TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_worker_tokens_created
+        ON worker_tokens(created_at DESC);
+
+      CREATE TABLE IF NOT EXISTS retention_runs (
+        id TEXT PRIMARY KEY,
+        seq INTEGER NOT NULL DEFAULT 0,
+        archived_runs INTEGER NOT NULL DEFAULT 0,
+        pruned_runs INTEGER NOT NULL DEFAULT 0,
+        archived_jobs INTEGER NOT NULL DEFAULT 0,
+        pruned_jobs INTEGER NOT NULL DEFAULT 0,
+        archived_audit_rows INTEGER NOT NULL DEFAULT 0,
+        last_archived_audit_seq INTEGER NOT NULL DEFAULT 0,
+        archive_path TEXT,
+        ran_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_retention_runs_ran_at
+        ON retention_runs(ran_at DESC);
     `);
+
+    await this.ensureColumn('retention_runs', 'seq', 'INTEGER NOT NULL DEFAULT 0');
+    await this.sql.execBatch(
+      'CREATE INDEX IF NOT EXISTS idx_retention_runs_seq ON retention_runs(seq DESC);'
+    );
   }
 
   /**
-   * Runs `fn` inside a SQLite transaction (BEGIN IMMEDIATE). Nested calls reuse the
-   * outer transaction via SAVEPOINTs so helpers can compose safely. Rolls back on throw.
+   * Runs `fn` inside a database transaction (BEGIN IMMEDIATE on SQLite, BEGIN + RLS
+   * session vars on PostgreSQL). Nested calls reuse the active transaction via SAVEPOINTs.
    */
-  public transaction<T>(fn: () => T): T {
-    if (this.txDepth > 0) {
-      const sp = `sp_${this.txDepth}`;
-      this.db.exec(`SAVEPOINT ${sp}`);
-      this.txDepth += 1;
-      try {
-        const out = fn();
-        this.db.exec(`RELEASE SAVEPOINT ${sp}`);
-        return out;
-      } catch (err) {
-        this.db.exec(`ROLLBACK TO SAVEPOINT ${sp}`);
-        this.db.exec(`RELEASE SAVEPOINT ${sp}`);
-        throw err;
-      } finally {
-        this.txDepth -= 1;
-      }
-    }
-    this.db.exec('BEGIN IMMEDIATE');
-    this.txDepth = 1;
-    try {
-      const out = fn();
-      this.db.exec('COMMIT');
-      return out;
-    } catch (err) {
-      try {
-        this.db.exec('ROLLBACK');
-      } catch {
-        // ignore rollback errors (e.g. transaction already aborted)
-      }
-      throw err;
-    } finally {
-      this.txDepth = 0;
-    }
+  public transaction<T>(
+    fn: (tx: SqlExecutor) => Promise<T>,
+    opts?: SqlTransactionOptions
+  ): Promise<T> {
+    return this.sql.transaction(fn, opts);
   }
 
-  private ensureDefaultSettings(): void {
-    const existing = this.db.prepare('SELECT id FROM settings WHERE id = 1').get();
+  private async ensureDefaultSettings(): Promise<void> {
+    const existing = await this.sql.queryOne('SELECT id FROM settings WHERE id = 1');
     if (!existing) {
-      this.db
-        .prepare(
-          `INSERT INTO settings (
-            id, active_provider, privacy_mode,
-            gemini_model, openai_model, anthropic_model,
-            capture_keyframe_interval_sec, speech_language, updated_at
-          ) VALUES (1, 'local', 'local_only', 'gemini-2.5-flash', 'gpt-4o', 'claude-sonnet-4-5', 4, 'en-US', ?)`
-        )
-        .run(nowIso());
+      await this.transaction(
+        async () => {
+          await this.sql.execute(
+            `INSERT INTO settings (
+              id, active_provider, privacy_mode,
+              gemini_model, openai_model, anthropic_model,
+              capture_keyframe_interval_sec, speech_language, updated_at
+            ) VALUES (1, 'local', 'local_only', 'gemini-2.5-flash', 'gpt-4o', 'claude-sonnet-4-5', 4, 'en-US', ?)
+            ON CONFLICT DO NOTHING`,
+            [nowIso()]
+          );
+        },
+        { actorRole: 'admin' }
+      );
     }
   }
 
   // ==================== COUNTS ====================
 
-  public getCounts(): {
+  public async getCounts(): Promise<{
     sessionCount: number;
     agentCount: number;
     connectorCount: number;
     pendingApprovalCount: number;
-  } {
-    const sRow = this.db.prepare('SELECT COUNT(*) AS count FROM sessions').get() as
-      | Record<string, unknown>
-      | undefined;
-    const aRow = this.db.prepare('SELECT COUNT(*) AS count FROM agents').get() as
-      | Record<string, unknown>
-      | undefined;
-    const cRow = this.db.prepare('SELECT COUNT(*) AS count FROM connectors').get() as
-      | Record<string, unknown>
-      | undefined;
-    const pRow = this.db
-      .prepare("SELECT COUNT(*) AS count FROM agent_runs WHERE status = 'awaiting_approval'")
-      .get() as Record<string, unknown> | undefined;
+  }> {
+    const sRow = await this.sql.queryOne<Record<string, unknown>>(
+      'SELECT COUNT(*) AS count FROM sessions'
+    );
+    const aRow = await this.sql.queryOne<Record<string, unknown>>(
+      'SELECT COUNT(*) AS count FROM agents'
+    );
+    const cRow = await this.sql.queryOne<Record<string, unknown>>(
+      'SELECT COUNT(*) AS count FROM connectors'
+    );
+    const pRow = await this.sql.queryOne<Record<string, unknown>>(
+      "SELECT COUNT(*) AS count FROM agent_runs WHERE status = 'awaiting_approval'"
+    );
     return {
       sessionCount: asNumber(sRow?.count, 0),
       agentCount: asNumber(aRow?.count, 0),
@@ -764,10 +905,10 @@ export class ClonerDatabase {
 
   // ==================== SETTINGS ====================
 
-  public getInternalSettings(): InternalSettings {
-    const row = this.db.prepare('SELECT * FROM settings WHERE id = 1').get() as
-      | Record<string, unknown>
-      | undefined;
+  public async getInternalSettings(): Promise<InternalSettings> {
+    const row = await this.sql.queryOne<Record<string, unknown>>(
+      'SELECT * FROM settings WHERE id = 1'
+    );
 
     const envSmtpPort = process.env.SMTP_PORT ? Number(process.env.SMTP_PORT) : undefined;
 
@@ -802,8 +943,8 @@ export class ClonerDatabase {
     };
   }
 
-  public getPublicSettings(): ProviderSettings {
-    const s = this.getInternalSettings();
+  public async getPublicSettings(): Promise<ProviderSettings> {
+    const s = await this.getInternalSettings();
     return {
       activeProvider: s.activeProvider,
       privacyMode: s.privacyMode,
@@ -822,105 +963,115 @@ export class ClonerDatabase {
     };
   }
 
-  public updateSettings(payload: UpdateSettingsPayload): ProviderSettings {
-    const currentRow = this.db.prepare('SELECT * FROM settings WHERE id = 1').get() as
-      | Record<string, unknown>
-      | undefined;
+  public async updateSettings(payload: UpdateSettingsPayload): Promise<ProviderSettings> {
+    return this.transaction(
+      async () => {
+        const currentRow = await this.sql.queryOne<Record<string, unknown>>(
+          'SELECT * FROM settings WHERE id = 1'
+        );
 
-    const encryptOrNull = (incoming: string | undefined, existingRaw: unknown): string | null => {
-      if (incoming !== undefined) {
-        const trimmed = incoming.trim();
-        return trimmed ? encryptSecret(trimmed) : null;
-      }
-      const existing = asOptionalString(existingRaw);
-      return existing ? encryptSecret(existing) : null;
-    };
+        const encryptOrNull = (
+          incoming: string | undefined,
+          existingRaw: unknown
+        ): string | null => {
+          if (incoming !== undefined) {
+            const trimmed = incoming.trim();
+            return trimmed ? encryptSecret(trimmed) : null;
+          }
+          const existing = asOptionalString(existingRaw);
+          return existing ? encryptSecret(existing) : null;
+        };
 
-    const nextActiveProvider =
-      payload.activeProvider ?? asString(currentRow?.active_provider, 'local');
-    const nextPrivacyMode =
-      payload.privacyMode ?? asString(currentRow?.privacy_mode, 'local_only');
-    const nextGeminiKey = encryptOrNull(payload.geminiApiKey, currentRow?.gemini_api_key);
-    const nextOpenaiKey = encryptOrNull(payload.openaiApiKey, currentRow?.openai_api_key);
-    const nextAnthropicKey = encryptOrNull(payload.anthropicApiKey, currentRow?.anthropic_api_key);
-    const nextGeminiModel =
-      payload.geminiModel?.trim() || asString(currentRow?.gemini_model, 'gemini-2.5-flash');
-    const nextOpenaiModel =
-      payload.openaiModel?.trim() || asString(currentRow?.openai_model, 'gpt-4o');
-    const nextAnthropicModel =
-      payload.anthropicModel?.trim() ||
-      asString(currentRow?.anthropic_model, 'claude-sonnet-4-5');
-    const nextKeyframeInterval =
-      payload.captureKeyframeIntervalSec !== undefined
-        ? Math.max(1, Math.min(60, Math.round(payload.captureKeyframeIntervalSec)))
-        : asNumber(currentRow?.capture_keyframe_interval_sec, 4);
-    const nextSpeechLang =
-      payload.speechLanguage?.trim() || asString(currentRow?.speech_language, 'en-US');
+        const nextActiveProvider =
+          payload.activeProvider ?? asString(currentRow?.active_provider, 'local');
+        const nextPrivacyMode =
+          payload.privacyMode ?? asString(currentRow?.privacy_mode, 'local_only');
+        const nextGeminiKey = encryptOrNull(payload.geminiApiKey, currentRow?.gemini_api_key);
+        const nextOpenaiKey = encryptOrNull(payload.openaiApiKey, currentRow?.openai_api_key);
+        const nextAnthropicKey = encryptOrNull(
+          payload.anthropicApiKey,
+          currentRow?.anthropic_api_key
+        );
+        const nextGeminiModel =
+          payload.geminiModel?.trim() || asString(currentRow?.gemini_model, 'gemini-2.5-flash');
+        const nextOpenaiModel =
+          payload.openaiModel?.trim() || asString(currentRow?.openai_model, 'gpt-4o');
+        const nextAnthropicModel =
+          payload.anthropicModel?.trim() ||
+          asString(currentRow?.anthropic_model, 'claude-sonnet-4-5');
+        const nextKeyframeInterval =
+          payload.captureKeyframeIntervalSec !== undefined
+            ? Math.max(1, Math.min(60, Math.round(payload.captureKeyframeIntervalSec)))
+            : asNumber(currentRow?.capture_keyframe_interval_sec, 4);
+        const nextSpeechLang =
+          payload.speechLanguage?.trim() || asString(currentRow?.speech_language, 'en-US');
 
-    const nextSmtpHost =
-      payload.smtpHost !== undefined
-        ? payload.smtpHost.trim() || null
-        : (asOptionalString(currentRow?.smtp_host) ?? null);
-    const nextSmtpPort =
-      payload.smtpPort !== undefined
-        ? payload.smtpPort || null
-        : (asOptionalNumber(currentRow?.smtp_port) ?? null);
-    const nextSmtpUser =
-      payload.smtpUser !== undefined
-        ? payload.smtpUser.trim() || null
-        : (asOptionalString(currentRow?.smtp_user) ?? null);
-    const nextSmtpPass = encryptOrNull(payload.smtpPass, currentRow?.smtp_pass);
-    const nextSmtpFrom =
-      payload.smtpFrom !== undefined
-        ? payload.smtpFrom.trim() || null
-        : (asOptionalString(currentRow?.smtp_from) ?? null);
+        const nextSmtpHost =
+          payload.smtpHost !== undefined
+            ? payload.smtpHost.trim() || null
+            : (asOptionalString(currentRow?.smtp_host) ?? null);
+        const nextSmtpPort =
+          payload.smtpPort !== undefined
+            ? payload.smtpPort || null
+            : (asOptionalNumber(currentRow?.smtp_port) ?? null);
+        const nextSmtpUser =
+          payload.smtpUser !== undefined
+            ? payload.smtpUser.trim() || null
+            : (asOptionalString(currentRow?.smtp_user) ?? null);
+        const nextSmtpPass = encryptOrNull(payload.smtpPass, currentRow?.smtp_pass);
+        const nextSmtpFrom =
+          payload.smtpFrom !== undefined
+            ? payload.smtpFrom.trim() || null
+            : (asOptionalString(currentRow?.smtp_from) ?? null);
 
-    this.db
-      .prepare(
-        `UPDATE settings SET
-          active_provider = ?,
-          privacy_mode = ?,
-          gemini_api_key = ?,
-          openai_api_key = ?,
-          anthropic_api_key = ?,
-          gemini_model = ?,
-          openai_model = ?,
-          anthropic_model = ?,
-          capture_keyframe_interval_sec = ?,
-          speech_language = ?,
-          smtp_host = ?,
-          smtp_port = ?,
-          smtp_user = ?,
-          smtp_pass = ?,
-          smtp_from = ?,
-          updated_at = ?
-        WHERE id = 1`
-      )
-      .run(
-        nextActiveProvider,
-        nextPrivacyMode,
-        nextGeminiKey,
-        nextOpenaiKey,
-        nextAnthropicKey,
-        nextGeminiModel,
-        nextOpenaiModel,
-        nextAnthropicModel,
-        nextKeyframeInterval,
-        nextSpeechLang,
-        nextSmtpHost,
-        nextSmtpPort,
-        nextSmtpUser,
-        nextSmtpPass,
-        nextSmtpFrom,
-        nowIso()
-      );
+        await this.sql.execute(
+          `UPDATE settings SET
+            active_provider = ?,
+            privacy_mode = ?,
+            gemini_api_key = ?,
+            openai_api_key = ?,
+            anthropic_api_key = ?,
+            gemini_model = ?,
+            openai_model = ?,
+            anthropic_model = ?,
+            capture_keyframe_interval_sec = ?,
+            speech_language = ?,
+            smtp_host = ?,
+            smtp_port = ?,
+            smtp_user = ?,
+            smtp_pass = ?,
+            smtp_from = ?,
+            updated_at = ?
+          WHERE id = 1`,
+          [
+            nextActiveProvider,
+            nextPrivacyMode,
+            nextGeminiKey,
+            nextOpenaiKey,
+            nextAnthropicKey,
+            nextGeminiModel,
+            nextOpenaiModel,
+            nextAnthropicModel,
+            nextKeyframeInterval,
+            nextSpeechLang,
+            nextSmtpHost,
+            nextSmtpPort,
+            nextSmtpUser,
+            nextSmtpPass,
+            nextSmtpFrom,
+            nowIso(),
+          ]
+        );
 
-    return this.getPublicSettings();
+        return this.getPublicSettings();
+      },
+      { actorRole: 'admin' }
+    );
   }
 
   // ==================== SESSIONS ====================
 
-  public createSession(input: {
+  public async createSession(input: {
     id?: string;
     title: string;
     description?: string;
@@ -929,17 +1080,15 @@ export class ClonerDatabase {
     status?: SessionStatus;
     durationMs?: number;
     recordedBy?: string;
-  }): RecordingSession {
+  }): Promise<RecordingSession> {
     const id = input.id ?? createId('ses');
     const ts = nowIso();
-    this.db
-      .prepare(
-        `INSERT INTO sessions (
-          id, title, description, platform, stage, status, duration_ms, agent_id,
-          recorded_by, handoff_json, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, ?, ?)`
-      )
-      .run(
+    await this.sql.execute(
+      `INSERT INTO sessions (
+        id, title, description, platform, stage, status, duration_ms, agent_id,
+        recorded_by, handoff_json, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, ?, ?)`,
+      [
         id,
         input.title.trim(),
         (input.description ?? '').trim(),
@@ -949,22 +1098,24 @@ export class ClonerDatabase {
         Math.max(0, Math.round(input.durationMs ?? 0)),
         input.recordedBy?.trim() || null,
         ts,
-        ts
-      );
-    return this.getSession(id)!;
+        ts,
+      ]
+    );
+    return (await this.getSession(id))!;
   }
 
-  public getSession(id: string): RecordingSession | null {
-    const row = this.db.prepare('SELECT * FROM sessions WHERE id = ?').get(id) as
-      | Record<string, unknown>
-      | undefined;
+  public async getSession(id: string): Promise<RecordingSession | null> {
+    const row = await this.sql.queryOne<Record<string, unknown>>(
+      'SELECT * FROM sessions WHERE id = ?',
+      [id]
+    );
     if (!row) return null;
 
-    const media = this.listMediaAssets(id);
-    const transcript = this.listTranscriptSegments(id);
-    const markers = this.listStepMarkers(id);
-    const analysis = this.getAnalysis(id) ?? undefined;
-    const questions = this.listQuestions(id);
+    const media = await this.listMediaAssets(id);
+    const transcript = await this.listTranscriptSegments(id);
+    const markers = await this.listStepMarkers(id);
+    const analysis = (await this.getAnalysis(id)) ?? undefined;
+    const questions = await this.listQuestions(id);
     const handoff = row.handoff_json
       ? parseJson<HandoffPackage | undefined>(row.handoff_json, undefined)
       : undefined;
@@ -990,48 +1141,46 @@ export class ClonerDatabase {
     };
   }
 
-  public listSessionSummaries(): RecordingSessionSummary[] {
-    const rows = this.db
-      .prepare(
-        `SELECT
-           s.*,
-           a.name AS agent_name,
-           COALESCE(m.media_count, 0) AS media_count,
-           COALESCE(t.transcript_count, 0) AS transcript_count,
-           wa.steps_json AS analysis_steps_json,
-           COALESCE(q.total_questions, 0) AS total_questions,
-           COALESCE(q.answered_questions, 0) AS answered_questions,
-           (
-             SELECT ma2.url
-             FROM media_assets ma2
-             WHERE ma2.session_id = s.id AND ma2.kind = 'keyframe'
-             ORDER BY COALESCE(ma2.timestamp_ms, 0) ASC, ma2.created_at ASC
-             LIMIT 1
-           ) AS thumbnail_url
-         FROM sessions s
-         LEFT JOIN agents a ON s.agent_id = a.id
-         LEFT JOIN (
-           SELECT session_id, COUNT(*) AS media_count
-           FROM media_assets
-           GROUP BY session_id
-         ) m ON m.session_id = s.id
-         LEFT JOIN (
-           SELECT session_id, COUNT(*) AS transcript_count
-           FROM transcript_segments
-           GROUP BY session_id
-         ) t ON t.session_id = s.id
-         LEFT JOIN workflow_analyses wa ON wa.session_id = s.id
-         LEFT JOIN (
-           SELECT
-             session_id,
-             COUNT(*) AS total_questions,
-             SUM(CASE WHEN answer IS NOT NULL AND TRIM(answer) != '' THEN 1 ELSE 0 END) AS answered_questions
-           FROM clarification_questions
-           GROUP BY session_id
-         ) q ON q.session_id = s.id
-         ORDER BY s.updated_at DESC, s.created_at DESC`
-      )
-      .all() as Array<Record<string, unknown>>;
+  public async listSessionSummaries(): Promise<RecordingSessionSummary[]> {
+    const rows = await this.sql.queryAll<Record<string, unknown>>(
+      `SELECT
+         s.*,
+         a.name AS agent_name,
+         COALESCE(m.media_count, 0) AS media_count,
+         COALESCE(t.transcript_count, 0) AS transcript_count,
+         wa.steps_json AS analysis_steps_json,
+         COALESCE(q.total_questions, 0) AS total_questions,
+         COALESCE(q.answered_questions, 0) AS answered_questions,
+         (
+           SELECT ma2.url
+           FROM media_assets ma2
+           WHERE ma2.session_id = s.id AND ma2.kind = 'keyframe'
+           ORDER BY COALESCE(ma2.timestamp_ms, 0) ASC, ma2.created_at ASC
+           LIMIT 1
+         ) AS thumbnail_url
+       FROM sessions s
+       LEFT JOIN agents a ON s.agent_id = a.id
+       LEFT JOIN (
+         SELECT session_id, COUNT(*) AS media_count
+         FROM media_assets
+         GROUP BY session_id
+       ) m ON m.session_id = s.id
+       LEFT JOIN (
+         SELECT session_id, COUNT(*) AS transcript_count
+         FROM transcript_segments
+         GROUP BY session_id
+       ) t ON t.session_id = s.id
+       LEFT JOIN workflow_analyses wa ON wa.session_id = s.id
+       LEFT JOIN (
+         SELECT
+           session_id,
+           COUNT(*) AS total_questions,
+           SUM(CASE WHEN answer IS NOT NULL AND TRIM(answer) != '' THEN 1 ELSE 0 END) AS answered_questions
+         FROM clarification_questions
+         GROUP BY session_id
+       ) q ON q.session_id = s.id
+       ORDER BY s.updated_at DESC, s.created_at DESC`
+    );
 
     return rows.map((row) => {
       const parsedSteps = parseJson<unknown[]>(row.analysis_steps_json, []);
@@ -1063,7 +1212,7 @@ export class ClonerDatabase {
     });
   }
 
-  public updateSession(
+  public async updateSession(
     id: string,
     patch: Partial<
       Pick<
@@ -1079,10 +1228,11 @@ export class ClonerDatabase {
         | 'handoff'
       >
     >
-  ): RecordingSession | null {
-    const existing = this.db.prepare('SELECT * FROM sessions WHERE id = ?').get(id) as
-      | Record<string, unknown>
-      | undefined;
+  ): Promise<RecordingSession | null> {
+    const existing = await this.sql.queryOne<Record<string, unknown>>(
+      'SELECT * FROM sessions WHERE id = ?',
+      [id]
+    );
     if (!existing) return null;
 
     const nextTitle = patch.title !== undefined ? patch.title.trim() : asString(existing.title);
@@ -1110,14 +1260,12 @@ export class ClonerDatabase {
           : null
         : (asOptionalString(existing.handoff_json) ?? null);
 
-    this.db
-      .prepare(
-        `UPDATE sessions SET
-          title = ?, description = ?, platform = ?, stage = ?, status = ?,
-          duration_ms = ?, agent_id = ?, recorded_by = ?, handoff_json = ?, updated_at = ?
-         WHERE id = ?`
-      )
-      .run(
+    await this.sql.execute(
+      `UPDATE sessions SET
+        title = ?, description = ?, platform = ?, stage = ?, status = ?,
+        duration_ms = ?, agent_id = ?, recorded_by = ?, handoff_json = ?, updated_at = ?
+       WHERE id = ?`,
+      [
         nextTitle,
         nextDesc,
         nextPlatform,
@@ -1128,27 +1276,28 @@ export class ClonerDatabase {
         nextRecordedBy,
         nextHandoffJson,
         nowIso(),
-        id
-      );
+        id,
+      ]
+    );
 
     return this.getSession(id);
   }
 
-  public deleteSession(id: string): boolean {
-    const filesToRemove = this.transaction(() => {
-      const existing = this.db.prepare('SELECT id FROM sessions WHERE id = ?').get(id);
+  public async deleteSession(id: string): Promise<boolean> {
+    const filesToRemove = await this.transaction(async () => {
+      const existing = await this.sql.queryOne('SELECT id FROM sessions WHERE id = ?', [id]);
       if (!existing) return null;
 
-      const mediaRows = this.db
-        .prepare('SELECT filename, url FROM media_assets WHERE session_id = ?')
-        .all(id) as Array<Record<string, unknown>>;
-      const questionAudioRows = this.db
-        .prepare(
-          'SELECT answer_audio_url FROM clarification_questions WHERE session_id = ? AND answer_audio_url IS NOT NULL'
-        )
-        .all(id) as Array<Record<string, unknown>>;
+      const mediaRows = await this.sql.queryAll<Record<string, unknown>>(
+        'SELECT filename, url FROM media_assets WHERE session_id = ?',
+        [id]
+      );
+      const questionAudioRows = await this.sql.queryAll<Record<string, unknown>>(
+        'SELECT answer_audio_url FROM clarification_questions WHERE session_id = ? AND answer_audio_url IS NOT NULL',
+        [id]
+      );
 
-      this.db.prepare('DELETE FROM sessions WHERE id = ?').run(id);
+      await this.sql.execute('DELETE FROM sessions WHERE id = ?', [id]);
 
       const files = new Set<string>();
       for (const r of mediaRows) {
@@ -1185,7 +1334,7 @@ export class ClonerDatabase {
 
   // ==================== MEDIA ASSETS ====================
 
-  public addMediaAsset(input: {
+  public async addMediaAsset(input: {
     id?: string;
     sessionId: string;
     kind: MediaKind;
@@ -1197,18 +1346,16 @@ export class ClonerDatabase {
     durationMs?: number;
     timestampMs?: number;
     label?: string;
-  }): MediaAsset {
-    return this.transaction(() => {
+  }): Promise<MediaAsset> {
+    return this.transaction(async () => {
       const id = input.id ?? createId('med');
       const createdAt = nowIso();
-      this.db
-        .prepare(
-          `INSERT INTO media_assets (
-            id, session_id, kind, filename, original_name, mime_type, size_bytes,
-            url, duration_ms, timestamp_ms, label, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-        )
-        .run(
+      await this.sql.execute(
+        `INSERT INTO media_assets (
+          id, session_id, kind, filename, original_name, mime_type, size_bytes,
+          url, duration_ms, timestamp_ms, label, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
           id,
           input.sessionId,
           input.kind,
@@ -1220,13 +1367,15 @@ export class ClonerDatabase {
           input.durationMs !== undefined ? Math.round(input.durationMs) : null,
           input.timestampMs !== undefined ? Math.round(input.timestampMs) : null,
           input.label ?? null,
-          createdAt
-        );
+          createdAt,
+        ]
+      );
 
       // Update session duration & status cleanly if appropriate
-      const sessionRow = this.db
-        .prepare('SELECT duration_ms, status FROM sessions WHERE id = ?')
-        .get(input.sessionId) as Record<string, unknown> | undefined;
+      const sessionRow = await this.sql.queryOne<Record<string, unknown>>(
+        'SELECT duration_ms, status FROM sessions WHERE id = ?',
+        [input.sessionId]
+      );
       if (sessionRow) {
         const currentDuration = asNumber(sessionRow.duration_ms, 0);
         const candidateDuration = Math.max(
@@ -1236,9 +1385,10 @@ export class ClonerDatabase {
         );
         const currentStatus = asString(sessionRow.status);
         const nextStatus = currentStatus === 'recording' ? 'captured' : currentStatus;
-        this.db
-          .prepare('UPDATE sessions SET duration_ms = ?, status = ?, updated_at = ? WHERE id = ?')
-          .run(candidateDuration, nextStatus, nowIso(), input.sessionId);
+        await this.sql.execute(
+          'UPDATE sessions SET duration_ms = ?, status = ?, updated_at = ? WHERE id = ?',
+          [candidateDuration, nextStatus, nowIso(), input.sessionId]
+        );
       }
 
       return {
@@ -1258,14 +1408,13 @@ export class ClonerDatabase {
     });
   }
 
-  public listMediaAssets(sessionId: string): MediaAsset[] {
-    const rows = this.db
-      .prepare(
-        `SELECT * FROM media_assets
-         WHERE session_id = ?
-         ORDER BY COALESCE(timestamp_ms, 0) ASC, created_at ASC`
-      )
-      .all(sessionId) as Array<Record<string, unknown>>;
+  public async listMediaAssets(sessionId: string): Promise<MediaAsset[]> {
+    const rows = await this.sql.queryAll<Record<string, unknown>>(
+      `SELECT * FROM media_assets
+       WHERE session_id = ?
+       ORDER BY COALESCE(timestamp_ms, 0) ASC, created_at ASC`,
+      [sessionId]
+    );
 
     return rows.map((row) => ({
       id: asString(row.id),
@@ -1285,7 +1434,7 @@ export class ClonerDatabase {
 
   // ==================== TRANSCRIPTS ====================
 
-  public addTranscriptSegments(
+  public async addTranscriptSegments(
     sessionId: string,
     segments: Array<{
       id?: string;
@@ -1295,13 +1444,8 @@ export class ClonerDatabase {
       speaker?: 'user' | 'system';
       source?: TranscriptSegment['source'];
     }>
-  ): TranscriptSegment[] {
-    return this.transaction(() => {
-      const stmt = this.db.prepare(
-        `INSERT INTO transcript_segments (id, session_id, start_ms, end_ms, text, speaker, source)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`
-      );
-
+  ): Promise<TranscriptSegment[]> {
+    return this.transaction(async () => {
       let maxEndMs = 0;
       for (const seg of segments) {
         const text = seg.text.trim();
@@ -1309,34 +1453,40 @@ export class ClonerDatabase {
         const startMs = Math.max(0, Math.round(seg.startMs));
         const endMs = Math.max(startMs, Math.round(seg.endMs));
         maxEndMs = Math.max(maxEndMs, endMs);
-        stmt.run(
-          seg.id ?? createId('tr'),
-          sessionId,
-          startMs,
-          endMs,
-          text,
-          seg.speaker ?? 'user',
-          seg.source ?? 'manual'
+        await this.sql.execute(
+          `INSERT INTO transcript_segments (id, session_id, start_ms, end_ms, text, speaker, source)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`,
+          [
+            seg.id ?? createId('tr'),
+            sessionId,
+            startMs,
+            endMs,
+            text,
+            seg.speaker ?? 'user',
+            seg.source ?? 'manual',
+          ]
         );
       }
 
-      const sessionRow = this.db
-        .prepare('SELECT duration_ms, status FROM sessions WHERE id = ?')
-        .get(sessionId) as Record<string, unknown> | undefined;
+      const sessionRow = await this.sql.queryOne<Record<string, unknown>>(
+        'SELECT duration_ms, status FROM sessions WHERE id = ?',
+        [sessionId]
+      );
       if (sessionRow) {
         const nextDuration = Math.max(asNumber(sessionRow.duration_ms, 0), maxEndMs);
         const currentStatus = asString(sessionRow.status);
         const nextStatus = currentStatus === 'recording' ? 'captured' : currentStatus;
-        this.db
-          .prepare('UPDATE sessions SET duration_ms = ?, status = ?, updated_at = ? WHERE id = ?')
-          .run(nextDuration, nextStatus, nowIso(), sessionId);
+        await this.sql.execute(
+          'UPDATE sessions SET duration_ms = ?, status = ?, updated_at = ? WHERE id = ?',
+          [nextDuration, nextStatus, nowIso(), sessionId]
+        );
       }
 
       return this.listTranscriptSegments(sessionId);
     });
   }
 
-  public replaceTranscriptSegments(
+  public async replaceTranscriptSegments(
     sessionId: string,
     segments: Array<{
       id?: string;
@@ -1346,21 +1496,20 @@ export class ClonerDatabase {
       speaker?: 'user' | 'system';
       source?: TranscriptSegment['source'];
     }>
-  ): TranscriptSegment[] {
-    return this.transaction(() => {
-      this.db.prepare('DELETE FROM transcript_segments WHERE session_id = ?').run(sessionId);
+  ): Promise<TranscriptSegment[]> {
+    return this.transaction(async () => {
+      await this.sql.execute('DELETE FROM transcript_segments WHERE session_id = ?', [sessionId]);
       return this.addTranscriptSegments(sessionId, segments);
     });
   }
 
-  public listTranscriptSegments(sessionId: string): TranscriptSegment[] {
-    const rows = this.db
-      .prepare(
-        `SELECT * FROM transcript_segments
-         WHERE session_id = ?
-         ORDER BY start_ms ASC, rowid ASC`
-      )
-      .all(sessionId) as Array<Record<string, unknown>>;
+  public async listTranscriptSegments(sessionId: string): Promise<TranscriptSegment[]> {
+    const rows = await this.sql.queryAll<Record<string, unknown>>(
+      `SELECT * FROM transcript_segments
+       WHERE session_id = ?
+       ORDER BY start_ms ASC, id ASC`,
+      [sessionId]
+    );
 
     return rows.map((row) => ({
       id: asString(row.id),
@@ -1375,7 +1524,7 @@ export class ClonerDatabase {
 
   // ==================== STEP MARKERS ====================
 
-  public addStepMarker(input: {
+  public async addStepMarker(input: {
     id?: string;
     sessionId: string;
     timestampMs: number;
@@ -1387,19 +1536,17 @@ export class ClonerDatabase {
     uiControl?: string;
     hotkey?: string;
     keyframeUrl?: string;
-  }): StepMarker {
-    return this.transaction(() => {
+  }): Promise<StepMarker> {
+    return this.transaction(async () => {
       const id = input.id ?? createId('mrk');
       const timestampMs = Math.max(0, Math.round(input.timestampMs));
-      this.db
-        .prepare(
-          `INSERT INTO step_markers (
-             id, session_id, timestamp_ms, label, note,
-             app_context, window_title, process_name, ui_control, hotkey, keyframe_url
-           )
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-        )
-        .run(
+      await this.sql.execute(
+        `INSERT INTO step_markers (
+           id, session_id, timestamp_ms, label, note,
+           app_context, window_title, process_name, ui_control, hotkey, keyframe_url
+         )
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
           id,
           input.sessionId,
           timestampMs,
@@ -1410,14 +1557,16 @@ export class ClonerDatabase {
           input.processName?.trim() || null,
           input.uiControl?.trim() || null,
           input.hotkey?.trim() || null,
-          input.keyframeUrl?.trim() || null
-        );
+          input.keyframeUrl?.trim() || null,
+        ]
+      );
 
-      this.db
-        .prepare(
-          'UPDATE sessions SET duration_ms = MAX(duration_ms, ?), updated_at = ? WHERE id = ?'
-        )
-        .run(timestampMs, nowIso(), input.sessionId);
+      await this.sql.execute(
+        `UPDATE sessions
+         SET duration_ms = CASE WHEN duration_ms > ? THEN duration_ms ELSE ? END, updated_at = ?
+         WHERE id = ?`,
+        [timestampMs, timestampMs, nowIso(), input.sessionId]
+      );
 
       return {
         id,
@@ -1435,14 +1584,13 @@ export class ClonerDatabase {
     });
   }
 
-  public listStepMarkers(sessionId: string): StepMarker[] {
-    const rows = this.db
-      .prepare(
-        `SELECT * FROM step_markers
-         WHERE session_id = ?
-         ORDER BY timestamp_ms ASC, rowid ASC`
-      )
-      .all(sessionId) as Array<Record<string, unknown>>;
+  public async listStepMarkers(sessionId: string): Promise<StepMarker[]> {
+    const rows = await this.sql.queryAll<Record<string, unknown>>(
+      `SELECT * FROM step_markers
+       WHERE session_id = ?
+       ORDER BY timestamp_ms ASC, id ASC`,
+      [sessionId]
+    );
 
     return rows.map((row) => ({
       id: asString(row.id),
@@ -1461,34 +1609,33 @@ export class ClonerDatabase {
 
   // ==================== WORKFLOW ANALYSIS ====================
 
-  public saveAnalysis(analysis: WorkflowAnalysis): WorkflowAnalysis {
-    return this.transaction(() => {
-      const existing = this.db
-        .prepare('SELECT id, created_at FROM workflow_analyses WHERE session_id = ?')
-        .get(analysis.sessionId) as Record<string, unknown> | undefined;
+  public async saveAnalysis(analysis: WorkflowAnalysis): Promise<WorkflowAnalysis> {
+    return this.transaction(async () => {
+      const existing = await this.sql.queryOne<Record<string, unknown>>(
+        'SELECT id, created_at FROM workflow_analyses WHERE session_id = ?',
+        [analysis.sessionId]
+      );
 
       const ts = nowIso();
       const id = existing ? asString(existing.id) : analysis.id || createId('ana');
       const createdAt = existing ? asString(existing.created_at) : analysis.createdAt || ts;
 
       if (existing) {
-        this.db
-          .prepare(
-            `UPDATE workflow_analyses SET
-              summary = ?,
-              goal_statement = ?,
-              detected_platform = ?,
-              provider_used = ?,
-              steps_json = ?,
-              detected_apps_json = ?,
-              detected_variables_json = ?,
-              ambiguities_json = ?,
-              estimated_time_saved_minutes = ?,
-              automation_feasibility = ?,
-              updated_at = ?
-             WHERE session_id = ?`
-          )
-          .run(
+        await this.sql.execute(
+          `UPDATE workflow_analyses SET
+            summary = ?,
+            goal_statement = ?,
+            detected_platform = ?,
+            provider_used = ?,
+            steps_json = ?,
+            detected_apps_json = ?,
+            detected_variables_json = ?,
+            ambiguities_json = ?,
+            estimated_time_saved_minutes = ?,
+            automation_feasibility = ?,
+            updated_at = ?
+           WHERE session_id = ?`,
+          [
             analysis.summary,
             analysis.goalStatement,
             analysis.detectedPlatform,
@@ -1500,18 +1647,17 @@ export class ClonerDatabase {
             analysis.estimatedTimeSavedMinutes,
             analysis.automationFeasibility,
             ts,
-            analysis.sessionId
-          );
+            analysis.sessionId,
+          ]
+        );
       } else {
-        this.db
-          .prepare(
-            `INSERT INTO workflow_analyses (
-              id, session_id, summary, goal_statement, detected_platform, provider_used,
-              steps_json, detected_apps_json, detected_variables_json, ambiguities_json,
-              estimated_time_saved_minutes, automation_feasibility, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-          )
-          .run(
+        await this.sql.execute(
+          `INSERT INTO workflow_analyses (
+            id, session_id, summary, goal_statement, detected_platform, provider_used,
+            steps_json, detected_apps_json, detected_variables_json, ambiguities_json,
+            estimated_time_saved_minutes, automation_feasibility, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [
             id,
             analysis.sessionId,
             analysis.summary,
@@ -1525,22 +1671,25 @@ export class ClonerDatabase {
             analysis.estimatedTimeSavedMinutes,
             analysis.automationFeasibility,
             createdAt,
-            ts
-          );
+            ts,
+          ]
+        );
       }
 
-      this.db
-        .prepare('UPDATE sessions SET updated_at = ? WHERE id = ?')
-        .run(ts, analysis.sessionId);
+      await this.sql.execute('UPDATE sessions SET updated_at = ? WHERE id = ?', [
+        ts,
+        analysis.sessionId,
+      ]);
 
-      return this.getAnalysis(analysis.sessionId)!;
+      return (await this.getAnalysis(analysis.sessionId))!;
     });
   }
 
-  public getAnalysis(sessionId: string): WorkflowAnalysis | null {
-    const row = this.db
-      .prepare('SELECT * FROM workflow_analyses WHERE session_id = ?')
-      .get(sessionId) as Record<string, unknown> | undefined;
+  public async getAnalysis(sessionId: string): Promise<WorkflowAnalysis | null> {
+    const row = await this.sql.queryOne<Record<string, unknown>>(
+      'SELECT * FROM workflow_analyses WHERE session_id = ?',
+      [sessionId]
+    );
     if (!row) return null;
 
     return {
@@ -1555,10 +1704,10 @@ export class ClonerDatabase {
       detectedVariables: parseJson(row.detected_variables_json, []),
       ambiguities: parseJson(row.ambiguities_json, []),
       estimatedTimeSavedMinutes: asNumber(row.estimated_time_saved_minutes, 15),
-      automationFeasibility: (asString(row.automation_feasibility, 'high') as
+      automationFeasibility: asString(row.automation_feasibility, 'high') as
         | 'high'
         | 'medium'
-        | 'assisted'),
+        | 'assisted',
       createdAt: asString(row.created_at),
       updatedAt: asString(row.updated_at),
     };
@@ -1566,39 +1715,32 @@ export class ClonerDatabase {
 
   // ==================== CLARIFICATION QUESTIONS ====================
 
-  public replaceQuestions(
+  public async replaceQuestions(
     sessionId: string,
     questions: Array<ClarificationQuestion & { ambiguityId?: string }>
-  ): ClarificationQuestion[] {
-    return this.transaction(() => {
-      this.db.prepare('DELETE FROM clarification_questions WHERE session_id = ?').run(sessionId);
+  ): Promise<ClarificationQuestion[]> {
+    return this.transaction(async () => {
+      await this.sql.execute('DELETE FROM clarification_questions WHERE session_id = ?', [
+        sessionId,
+      ]);
       return this.appendQuestions(sessionId, questions);
     });
   }
 
-  public appendQuestions(
+  public async appendQuestions(
     sessionId: string,
     questions: Array<ClarificationQuestion & { ambiguityId?: string }>
-  ): ClarificationQuestion[] {
-    return this.transaction(() => {
-      const analysis = this.getAnalysis(sessionId);
+  ): Promise<ClarificationQuestion[]> {
+    return this.transaction(async () => {
+      const analysis = await this.getAnalysis(sessionId);
+      const existingAmbRows = await this.sql.queryAll<Record<string, unknown>>(
+        'SELECT ambiguity_id FROM clarification_questions WHERE session_id = ? AND ambiguity_id IS NOT NULL',
+        [sessionId]
+      );
       const usedAmbiguityIds = new Set<string>(
-        (
-          this.db
-            .prepare(
-              'SELECT ambiguity_id FROM clarification_questions WHERE session_id = ? AND ambiguity_id IS NOT NULL'
-            )
-            .all(sessionId) as Array<Record<string, unknown>>
-        )
+        existingAmbRows
           .map((r) => asOptionalString(r.ambiguity_id))
           .filter((v): v is string => Boolean(v))
-      );
-
-      const stmt = this.db.prepare(
-        `INSERT INTO clarification_questions (
-          id, session_id, round, order_index, category, question, why_asking,
-          suggested_options_json, required, answer, answer_audio_url, answered_at, ambiguity_id
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       );
 
       for (const q of questions) {
@@ -1612,36 +1754,44 @@ export class ClonerDatabase {
             usedAmbiguityIds.add(match.id);
           }
         }
-        stmt.run(
-          q.id || createId('qst'),
-          sessionId,
-          q.round,
-          q.orderIndex,
-          q.category,
-          q.question,
-          q.whyAsking,
-          JSON.stringify(q.suggestedOptions ?? []),
-          q.required ? 1 : 0,
-          q.answer ?? null,
-          q.answerAudioUrl ?? null,
-          q.answeredAt ?? null,
-          linkedAmbiguityId
+        await this.sql.execute(
+          `INSERT INTO clarification_questions (
+            id, session_id, round, order_index, category, question, why_asking,
+            suggested_options_json, required, answer, answer_audio_url, answered_at, ambiguity_id
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [
+            q.id || createId('qst'),
+            sessionId,
+            q.round,
+            q.orderIndex,
+            q.category,
+            q.question,
+            q.whyAsking,
+            JSON.stringify(q.suggestedOptions ?? []),
+            q.required ? 1 : 0,
+            q.answer ?? null,
+            q.answerAudioUrl ?? null,
+            q.answeredAt ?? null,
+            linkedAmbiguityId,
+          ]
         );
       }
 
-      this.db.prepare('UPDATE sessions SET updated_at = ? WHERE id = ?').run(nowIso(), sessionId);
+      await this.sql.execute('UPDATE sessions SET updated_at = ? WHERE id = ?', [
+        nowIso(),
+        sessionId,
+      ]);
       return this.listQuestions(sessionId);
     });
   }
 
-  public listQuestions(sessionId: string): ClarificationQuestion[] {
-    const rows = this.db
-      .prepare(
-        `SELECT * FROM clarification_questions
-         WHERE session_id = ?
-         ORDER BY round ASC, order_index ASC, rowid ASC`
-      )
-      .all(sessionId) as Array<Record<string, unknown>>;
+  public async listQuestions(sessionId: string): Promise<ClarificationQuestion[]> {
+    const rows = await this.sql.queryAll<Record<string, unknown>>(
+      `SELECT * FROM clarification_questions
+       WHERE session_id = ?
+       ORDER BY round ASC, order_index ASC, id ASC`,
+      [sessionId]
+    );
 
     return rows.map((row) => ({
       id: asString(row.id),
@@ -1659,10 +1809,14 @@ export class ClonerDatabase {
     }));
   }
 
-  public getQuestion(sessionId: string, questionId: string): ClarificationQuestion | null {
-    const row = this.db
-      .prepare('SELECT * FROM clarification_questions WHERE session_id = ? AND id = ?')
-      .get(sessionId, questionId) as Record<string, unknown> | undefined;
+  public async getQuestion(
+    sessionId: string,
+    questionId: string
+  ): Promise<ClarificationQuestion | null> {
+    const row = await this.sql.queryOne<Record<string, unknown>>(
+      'SELECT * FROM clarification_questions WHERE session_id = ? AND id = ?',
+      [sessionId, questionId]
+    );
     if (!row) return null;
 
     return {
@@ -1681,16 +1835,17 @@ export class ClonerDatabase {
     };
   }
 
-  public answerQuestion(
+  public async answerQuestion(
     sessionId: string,
     questionId: string,
     answer: string,
     answerAudioUrl?: string
-  ): ClarificationQuestion | null {
-    return this.transaction(() => {
-      const row = this.db
-        .prepare('SELECT * FROM clarification_questions WHERE session_id = ? AND id = ?')
-        .get(sessionId, questionId) as Record<string, unknown> | undefined;
+  ): Promise<ClarificationQuestion | null> {
+    return this.transaction(async () => {
+      const row = await this.sql.queryOne<Record<string, unknown>>(
+        'SELECT * FROM clarification_questions WHERE session_id = ? AND id = ?',
+        [sessionId, questionId]
+      );
       if (!row) return null;
 
       const existingCategory = asString(row.category);
@@ -1698,16 +1853,15 @@ export class ClonerDatabase {
       const answeredAt = nowIso();
       const audioUrl = answerAudioUrl ?? asOptionalString(row.answer_audio_url) ?? null;
 
-      this.db
-        .prepare(
-          `UPDATE clarification_questions
-           SET answer = ?, answer_audio_url = ?, answered_at = ?
-           WHERE session_id = ? AND id = ?`
-        )
-        .run(answer.trim(), audioUrl, answeredAt, sessionId, questionId);
+      await this.sql.execute(
+        `UPDATE clarification_questions
+         SET answer = ?, answer_audio_url = ?, answered_at = ?
+         WHERE session_id = ? AND id = ?`,
+        [answer.trim(), audioUrl, answeredAt, sessionId, questionId]
+      );
 
       // Resolve ONLY the linked ambiguity (or at most the first unresolved ambiguity in this category)
-      const analysis = this.getAnalysis(sessionId);
+      const analysis = await this.getAnalysis(sessionId);
       if (analysis) {
         let resolvedOne = false;
         const updatedAmbiguities = analysis.ambiguities.map((amb) => {
@@ -1726,44 +1880,48 @@ export class ClonerDatabase {
           return amb;
         });
         if (resolvedOne) {
-          this.saveAnalysis({ ...analysis, ambiguities: updatedAmbiguities });
+          await this.saveAnalysis({ ...analysis, ambiguities: updatedAmbiguities });
         }
       }
 
-      this.db.prepare('UPDATE sessions SET updated_at = ? WHERE id = ?').run(answeredAt, sessionId);
+      await this.sql.execute('UPDATE sessions SET updated_at = ? WHERE id = ?', [
+        answeredAt,
+        sessionId,
+      ]);
       return this.getQuestion(sessionId, questionId);
     });
   }
 
   // ==================== AGENTS ====================
 
-  public saveAgent(agent: AgentSpec & { createdById?: string }): AgentSpec {
-    return this.transaction(() => {
-      const existing = this.db
-        .prepare('SELECT id, created_at, created_by_id FROM agents WHERE id = ?')
-        .get(agent.id) as Record<string, unknown> | undefined;
+  public async saveAgent(agent: AgentSpec & { createdById?: string }): Promise<AgentSpec> {
+    return this.transaction(async () => {
+      const existing = await this.sql.queryOne<Record<string, unknown>>(
+        'SELECT id, created_at, created_by_id FROM agents WHERE id = ?',
+        [agent.id]
+      );
 
       const ts = nowIso();
       const id = agent.id || createId('agt');
       const createdAt = existing ? asString(existing.created_at) : agent.createdAt || ts;
       const createdById =
-        agent.createdById ?? (existing ? asOptionalString(existing.created_by_id) : undefined) ?? null;
+        agent.createdById ??
+        (existing ? asOptionalString(existing.created_by_id) : undefined) ??
+        null;
       const environment: AgentLifecycleStage = agent.environment ?? 'draft';
 
       if (existing) {
-        this.db
-          .prepare(
-            `UPDATE agents SET
-              session_id = ?, name = ?, codename = ?, tagline = ?, description = ?,
-              archetype = ?, avatar_color = ?, avatar_initials = ?, version = ?, status = ?,
-              environment = ?, created_by = ?, created_by_id = ?, approved_by = ?, target_platform = ?,
-              persona_json = ?, system_prompt = ?, trigger_json = ?, inputs_json = ?,
-              tools_json = ?, blueprint_json = ?, guardrails_json = ?,
-              edge_case_rules_json = ?, success_criteria_json = ?, provider_used = ?,
-              updated_at = ?
-             WHERE id = ?`
-          )
-          .run(
+        await this.sql.execute(
+          `UPDATE agents SET
+            session_id = ?, name = ?, codename = ?, tagline = ?, description = ?,
+            archetype = ?, avatar_color = ?, avatar_initials = ?, version = ?, status = ?,
+            environment = ?, created_by = ?, created_by_id = ?, approved_by = ?, target_platform = ?,
+            persona_json = ?, system_prompt = ?, trigger_json = ?, inputs_json = ?,
+            tools_json = ?, blueprint_json = ?, guardrails_json = ?,
+            edge_case_rules_json = ?, success_criteria_json = ?, provider_used = ?,
+            updated_at = ?
+           WHERE id = ?`,
+          [
             agent.sessionId,
             agent.name,
             agent.codename,
@@ -1790,22 +1948,21 @@ export class ClonerDatabase {
             JSON.stringify(agent.successCriteria),
             agent.providerUsed,
             ts,
-            id
-          );
+            id,
+          ]
+        );
       } else {
-        this.db
-          .prepare(
-            `INSERT INTO agents (
-              id, session_id, name, codename, tagline, description,
-              archetype, avatar_color, avatar_initials, version, status,
-              environment, created_by, created_by_id, approved_by, target_platform,
-              persona_json, system_prompt, trigger_json, inputs_json,
-              tools_json, blueprint_json, guardrails_json,
-              edge_case_rules_json, success_criteria_json, provider_used,
-              created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-          )
-          .run(
+        await this.sql.execute(
+          `INSERT INTO agents (
+            id, session_id, name, codename, tagline, description,
+            archetype, avatar_color, avatar_initials, version, status,
+            environment, created_by, created_by_id, approved_by, target_platform,
+            persona_json, system_prompt, trigger_json, inputs_json,
+            tools_json, blueprint_json, guardrails_json,
+            edge_case_rules_json, success_criteria_json, provider_used,
+            created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [
             id,
             agent.sessionId,
             agent.name,
@@ -1833,25 +1990,27 @@ export class ClonerDatabase {
             JSON.stringify(agent.successCriteria),
             agent.providerUsed,
             createdAt,
-            ts
-          );
+            ts,
+          ]
+        );
       }
 
-      return this.getAgent(id)!;
+      return (await this.getAgent(id))!;
     });
   }
 
-  public getAgentCreatedById(id: string): string | undefined {
-    const row = this.db.prepare('SELECT created_by_id FROM agents WHERE id = ?').get(id) as
-      | Record<string, unknown>
-      | undefined;
+  public async getAgentCreatedById(id: string): Promise<string | undefined> {
+    const row = await this.sql.queryOne<Record<string, unknown>>(
+      'SELECT created_by_id FROM agents WHERE id = ?',
+      [id]
+    );
     return asOptionalString(row?.created_by_id);
   }
 
-  public setAgentCreatorId(id: string, createdById: string): void {
+  public async setAgentCreatorId(id: string, createdById: string): Promise<void> {
     const clean = createdById.trim();
     if (!clean) return;
-    this.db.prepare('UPDATE agents SET created_by_id = ? WHERE id = ?').run(clean, id);
+    await this.sql.execute('UPDATE agents SET created_by_id = ? WHERE id = ?', [clean, id]);
   }
 
   private mapAgentRow(row: Record<string, unknown>): AgentSpec {
@@ -1901,39 +2060,36 @@ export class ClonerDatabase {
     };
   }
 
-  public getAgent(id: string): AgentSpec | null {
-    const row = this.db
-      .prepare(
-        `SELECT a.*, w.enabled AS webhook_enabled, w.secret_encrypted AS webhook_secret_encrypted
-         FROM agents a
-         LEFT JOIN agent_webhooks w ON a.id = w.agent_id
-         WHERE a.id = ?`
-      )
-      .get(id) as Record<string, unknown> | undefined;
+  public async getAgent(id: string): Promise<AgentSpec | null> {
+    const row = await this.sql.queryOne<Record<string, unknown>>(
+      `SELECT a.*, w.enabled AS webhook_enabled, w.secret_encrypted AS webhook_secret_encrypted
+       FROM agents a
+       LEFT JOIN agent_webhooks w ON a.id = w.agent_id
+       WHERE a.id = ?`,
+      [id]
+    );
     if (!row) return null;
     return this.mapAgentRow(row);
   }
 
-  public listAgents(): AgentSpec[] {
-    const rows = this.db
-      .prepare(
-        `SELECT a.*, w.enabled AS webhook_enabled, w.secret_encrypted AS webhook_secret_encrypted
-         FROM agents a
-         LEFT JOIN agent_webhooks w ON a.id = w.agent_id
-         ORDER BY a.updated_at DESC, a.created_at DESC`
-      )
-      .all() as Array<Record<string, unknown>>;
+  public async listAgents(): Promise<AgentSpec[]> {
+    const rows = await this.sql.queryAll<Record<string, unknown>>(
+      `SELECT a.*, w.enabled AS webhook_enabled, w.secret_encrypted AS webhook_secret_encrypted
+       FROM agents a
+       LEFT JOIN agent_webhooks w ON a.id = w.agent_id
+       ORDER BY a.updated_at DESC, a.created_at DESC`
+    );
     return rows.map((row) => this.mapAgentRow(row));
   }
 
-  public updateAgent(
+  public async updateAgent(
     id: string,
     patch: Partial<AgentSpec> & { createdById?: string }
-  ): AgentSpec | null {
-    return this.transaction(() => {
-      const current = this.getAgent(id);
+  ): Promise<AgentSpec | null> {
+    return this.transaction(async () => {
+      const current = await this.getAgent(id);
       if (!current) return null;
-      const existingCreatedById = this.getAgentCreatedById(id);
+      const existingCreatedById = await this.getAgentCreatedById(id);
 
       const merged: AgentSpec & { createdById?: string } = {
         ...current,
@@ -1954,32 +2110,33 @@ export class ClonerDatabase {
     });
   }
 
-  public deleteAgent(id: string): boolean {
-    return this.transaction(() => {
-      const existing = this.db.prepare('SELECT id FROM agents WHERE id = ?').get(id);
+  public async deleteAgent(id: string): Promise<boolean> {
+    return this.transaction(async () => {
+      const existing = await this.sql.queryOne('SELECT id FROM agents WHERE id = ?', [id]);
       if (!existing) return false;
-      this.db.prepare('UPDATE sessions SET agent_id = NULL WHERE agent_id = ?').run(id);
-      this.db.prepare('DELETE FROM desktop_worker_jobs WHERE agent_id = ?').run(id);
-      this.db.prepare('DELETE FROM webhook_nonces WHERE agent_id = ?').run(id);
-      this.db.prepare('DELETE FROM scheduler_fires WHERE agent_id = ?').run(id);
-      this.db.prepare('DELETE FROM agents WHERE id = ?').run(id);
+      await this.sql.execute('UPDATE sessions SET agent_id = NULL WHERE agent_id = ?', [id]);
+      await this.sql.execute('DELETE FROM desktop_worker_jobs WHERE agent_id = ?', [id]);
+      await this.sql.execute('DELETE FROM webhook_nonces WHERE agent_id = ?', [id]);
+      await this.sql.execute('DELETE FROM scheduler_fires WHERE agent_id = ?', [id]);
+      await this.sql.execute('DELETE FROM agents WHERE id = ?', [id]);
       return true;
     });
   }
 
   // ==================== AGENT RUNS & PENDING APPROVALS ====================
 
-  public saveAgentRun(run: AgentRun, runtime?: RunRuntimeState): AgentRun {
-    return this.transaction(() => {
-      const existing = this.db
-        .prepare(
-          `SELECT id, initiated_by_id, blueprint_snapshot_json, context_json, deadline_at, waiting_job_id
-           FROM agent_runs WHERE id = ?`
-        )
-        .get(run.id) as Record<string, unknown> | undefined;
+  public async saveAgentRun(run: AgentRun, runtime?: RunRuntimeState): Promise<AgentRun> {
+    return this.transaction(async () => {
+      const existing = await this.sql.queryOne<Record<string, unknown>>(
+        `SELECT id, initiated_by_id, blueprint_snapshot_json, context_json, deadline_at, waiting_job_id
+         FROM agent_runs WHERE id = ?`,
+        [run.id]
+      );
 
       const initiatedById =
-        runtime?.initiatedById ?? (existing ? asOptionalString(existing.initiated_by_id) : undefined) ?? null;
+        runtime?.initiatedById ??
+        (existing ? asOptionalString(existing.initiated_by_id) : undefined) ??
+        null;
       const blueprintSnapshotJson =
         runtime?.blueprintSnapshot !== undefined
           ? JSON.stringify(runtime.blueprintSnapshot)
@@ -1998,21 +2155,19 @@ export class ClonerDatabase {
           : (existing ? asOptionalString(existing.waiting_job_id) : undefined) ?? null;
 
       if (existing) {
-        this.db
-          .prepare(
-            `UPDATE agent_runs SET
-              status = ?, inputs_json = ?, steps_json = ?, summary = ?,
-              initiated_by = COALESCE(?, initiated_by),
-              initiated_by_id = COALESCE(?, initiated_by_id),
-              initiated_role = COALESCE(?, initiated_role),
-              blueprint_snapshot_json = COALESCE(?, blueprint_snapshot_json),
-              context_json = ?,
-              deadline_at = ?,
-              waiting_job_id = ?,
-              finished_at = ?
-             WHERE id = ?`
-          )
-          .run(
+        await this.sql.execute(
+          `UPDATE agent_runs SET
+            status = ?, inputs_json = ?, steps_json = ?, summary = ?,
+            initiated_by = COALESCE(?, initiated_by),
+            initiated_by_id = COALESCE(?, initiated_by_id),
+            initiated_role = COALESCE(?, initiated_role),
+            blueprint_snapshot_json = COALESCE(?, blueprint_snapshot_json),
+            context_json = ?,
+            deadline_at = ?,
+            waiting_job_id = ?,
+            finished_at = ?
+           WHERE id = ?`,
+          [
             run.status,
             JSON.stringify(run.inputs),
             JSON.stringify(run.steps),
@@ -2025,19 +2180,18 @@ export class ClonerDatabase {
             deadlineAt,
             waitingJobId,
             run.finishedAt ?? null,
-            run.id
-          );
+            run.id,
+          ]
+        );
       } else {
-        this.db
-          .prepare(
-            `INSERT INTO agent_runs (
-              id, agent_id, mode, status, inputs_json, steps_json, summary,
-              initiated_by, initiated_by_id, initiated_role,
-              blueprint_snapshot_json, context_json, deadline_at, waiting_job_id,
-              started_at, finished_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-          )
-          .run(
+        await this.sql.execute(
+          `INSERT INTO agent_runs (
+            id, agent_id, mode, status, inputs_json, steps_json, summary,
+            initiated_by, initiated_by_id, initiated_role,
+            blueprint_snapshot_json, context_json, deadline_at, waiting_job_id,
+            started_at, finished_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [
             run.id,
             run.agentId,
             run.mode,
@@ -2053,11 +2207,12 @@ export class ClonerDatabase {
             deadlineAt,
             waitingJobId,
             run.startedAt,
-            run.finishedAt ?? null
-          );
+            run.finishedAt ?? null,
+          ]
+        );
       }
 
-      return this.getAgentRun(run.id)!;
+      return (await this.getAgentRun(run.id))!;
     });
   }
 
@@ -2093,42 +2248,39 @@ export class ClonerDatabase {
     };
   }
 
-  public getAgentRun(runId: string): AgentRun | null {
-    const row = this.db
-      .prepare(
-        `SELECT r.*, a.name AS agent_name
-         FROM agent_runs r
-         LEFT JOIN agents a ON r.agent_id = a.id
-         WHERE r.id = ?`
-      )
-      .get(runId) as Record<string, unknown> | undefined;
+  public async getAgentRun(runId: string): Promise<AgentRun | null> {
+    const row = await this.sql.queryOne<Record<string, unknown>>(
+      `SELECT r.*, a.name AS agent_name
+       FROM agent_runs r
+       LEFT JOIN agents a ON r.agent_id = a.id
+       WHERE r.id = ?`,
+      [runId]
+    );
     if (!row) return null;
     return this.mapRunRow(row);
   }
 
-  public getRunRuntimeState(runId: string): RunRuntimeState | null {
-    const row = this.db
-      .prepare(
-        `SELECT initiated_by_id, blueprint_snapshot_json, context_json, deadline_at, waiting_job_id
-         FROM agent_runs WHERE id = ?`
-      )
-      .get(runId) as Record<string, unknown> | undefined;
+  public async getRunRuntimeState(runId: string): Promise<RunRuntimeState | null> {
+    const row = await this.sql.queryOne<Record<string, unknown>>(
+      `SELECT initiated_by_id, blueprint_snapshot_json, context_json, deadline_at, waiting_job_id
+       FROM agent_runs WHERE id = ?`,
+      [runId]
+    );
     if (!row) return null;
     return this.mapRunRuntimeState(row);
   }
 
-  public findRunByWaitingJobId(
+  public async findRunByWaitingJobId(
     jobId: string
-  ): { run: AgentRun; runtime: RunRuntimeState } | null {
-    const row = this.db
-      .prepare(
-        `SELECT r.*, a.name AS agent_name
-         FROM agent_runs r
-         LEFT JOIN agents a ON r.agent_id = a.id
-         WHERE r.waiting_job_id = ?
-         LIMIT 1`
-      )
-      .get(jobId) as Record<string, unknown> | undefined;
+  ): Promise<{ run: AgentRun; runtime: RunRuntimeState } | null> {
+    const row = await this.sql.queryOne<Record<string, unknown>>(
+      `SELECT r.*, a.name AS agent_name
+       FROM agent_runs r
+       LEFT JOIN agents a ON r.agent_id = a.id
+       WHERE r.waiting_job_id = ?
+       LIMIT 1`,
+      [jobId]
+    );
     if (!row) return null;
     return {
       run: this.mapRunRow(row),
@@ -2136,18 +2288,17 @@ export class ClonerDatabase {
     };
   }
 
-  public listAgentRuns(agentId: string, limit = 100): AgentRun[] {
+  public async listAgentRuns(agentId: string, limit = 100): Promise<AgentRun[]> {
     const safeLimit = Math.max(1, Math.min(500, Math.round(limit)));
-    const rows = this.db
-      .prepare(
-        `SELECT r.*, a.name AS agent_name
-         FROM agent_runs r
-         LEFT JOIN agents a ON r.agent_id = a.id
-         WHERE r.agent_id = ?
-         ORDER BY r.started_at DESC
-         LIMIT ?`
-      )
-      .all(agentId, safeLimit) as Array<Record<string, unknown>>;
+    const rows = await this.sql.queryAll<Record<string, unknown>>(
+      `SELECT r.*, a.name AS agent_name
+       FROM agent_runs r
+       LEFT JOIN agents a ON r.agent_id = a.id
+       WHERE r.agent_id = ?
+       ORDER BY r.started_at DESC
+       LIMIT ?`,
+      [agentId, safeLimit]
+    );
     return rows.map((row) => this.mapRunRow(row));
   }
 
@@ -2156,14 +2307,14 @@ export class ClonerDatabase {
    * Runs actively waiting on a still-live DesktopWorkerJob within deadline are preserved;
    * all other in-flight `running` runs are marked `failed`.
    */
-  public reconcileStaleRuns(
+  public async reconcileStaleRuns(
     reason = 'Run interrupted by server restart before completion'
-  ): number {
-    return this.transaction(() => {
+  ): Promise<number> {
+    return this.transaction(async () => {
       const ts = nowIso();
-      const rows = this.db
-        .prepare("SELECT * FROM agent_runs WHERE status = 'running'")
-        .all() as Array<Record<string, unknown>>;
+      const rows = await this.sql.queryAll<Record<string, unknown>>(
+        "SELECT * FROM agent_runs WHERE status = 'running'"
+      );
 
       let reconciled = 0;
       for (const row of rows) {
@@ -2172,7 +2323,7 @@ export class ClonerDatabase {
         const isExpired = Boolean(deadlineAt && deadlineAt <= ts);
 
         if (waitingJobId && !isExpired) {
-          const job = this.getWorkerJob(waitingJobId);
+          const job = await this.getWorkerJob(waitingJobId);
           if (job && (job.status === 'queued' || job.status === 'claimed')) {
             continue;
           }
@@ -2193,13 +2344,12 @@ export class ClonerDatabase {
             : s
         );
 
-        this.db
-          .prepare(
-            `UPDATE agent_runs
-             SET status = 'failed', steps_json = ?, summary = ?, waiting_job_id = NULL, finished_at = ?
-             WHERE id = ?`
-          )
-          .run(JSON.stringify(updatedSteps), failureText, ts, run.id);
+        await this.sql.execute(
+          `UPDATE agent_runs
+           SET status = 'failed', steps_json = ?, summary = ?, waiting_job_id = NULL, finished_at = ?
+           WHERE id = ?`,
+          [JSON.stringify(updatedSteps), failureText, ts, run.id]
+        );
         reconciled += 1;
       }
 
@@ -2211,15 +2361,14 @@ export class ClonerDatabase {
    * Marks any `running` run whose `deadline_at` has elapsed as `failed`,
    * and fails any linked pending/claimed worker job.
    */
-  public reconcileExpiredRuns(nowMs = Date.now()): number {
-    return this.transaction(() => {
+  public async reconcileExpiredRuns(nowMs = Date.now()): Promise<number> {
+    return this.transaction(async () => {
       const ts = new Date(nowMs).toISOString();
-      const rows = this.db
-        .prepare(
-          `SELECT * FROM agent_runs
-           WHERE status = 'running' AND deadline_at IS NOT NULL AND deadline_at <= ?`
-        )
-        .all(ts) as Array<Record<string, unknown>>;
+      const rows = await this.sql.queryAll<Record<string, unknown>>(
+        `SELECT * FROM agent_runs
+         WHERE status = 'running' AND deadline_at IS NOT NULL AND deadline_at <= ?`,
+        [ts]
+      );
 
       let failedCount = 0;
       for (const row of rows) {
@@ -2237,23 +2386,21 @@ export class ClonerDatabase {
             : s
         );
 
-        this.db
-          .prepare(
-            `UPDATE agent_runs
-             SET status = 'failed', steps_json = ?, summary = ?, waiting_job_id = NULL, finished_at = ?
-             WHERE id = ?`
-          )
-          .run(JSON.stringify(updatedSteps), reason, ts, run.id);
+        await this.sql.execute(
+          `UPDATE agent_runs
+           SET status = 'failed', steps_json = ?, summary = ?, waiting_job_id = NULL, finished_at = ?
+           WHERE id = ?`,
+          [JSON.stringify(updatedSteps), reason, ts, run.id]
+        );
 
         if (waitingJobId) {
-          this.db
-            .prepare(
-              `UPDATE desktop_worker_jobs
-               SET status = 'failed', completed_at = ?, lease_expires_at = NULL,
-                   last_error = ?, output = COALESCE(output, ?)
-               WHERE id = ? AND status IN ('queued', 'claimed')`
-            )
-            .run(ts, reason, reason, waitingJobId);
+          await this.sql.execute(
+            `UPDATE desktop_worker_jobs
+             SET status = 'failed', completed_at = ?, lease_expires_at = NULL,
+                 last_error = ?, output = COALESCE(output, ?)
+             WHERE id = ? AND status IN ('queued', 'claimed')`,
+            [ts, reason, reason, waitingJobId]
+          );
         }
         failedCount += 1;
       }
@@ -2262,32 +2409,29 @@ export class ClonerDatabase {
     });
   }
 
-  public countStaleRunningRuns(staleAfterMs = 10 * 60_000): number {
+  public async countStaleRunningRuns(staleAfterMs = 10 * 60_000): Promise<number> {
     const cutoffIso = new Date(Date.now() - staleAfterMs).toISOString();
     const now = nowIso();
-    const row = this.db
-      .prepare(
-        `SELECT COUNT(*) AS count FROM agent_runs
-         WHERE status = 'running'
-           AND (
-             (deadline_at IS NOT NULL AND deadline_at <= ?)
-             OR (started_at <= ?)
-           )`
-      )
-      .get(now, cutoffIso) as Record<string, unknown> | undefined;
+    const row = await this.sql.queryOne<Record<string, unknown>>(
+      `SELECT COUNT(*) AS count FROM agent_runs
+       WHERE status = 'running'
+         AND (
+           (deadline_at IS NOT NULL AND deadline_at <= ?)
+           OR (started_at <= ?)
+         )`,
+      [now, cutoffIso]
+    );
     return asNumber(row?.count, 0);
   }
 
-  public listPendingApprovals(): PendingApprovalItem[] {
-    const rows = this.db
-      .prepare(
-        `SELECT r.*, a.name AS agent_name, a.codename AS agent_codename
-         FROM agent_runs r
-         INNER JOIN agents a ON r.agent_id = a.id
-         WHERE r.status = 'awaiting_approval'
-         ORDER BY r.started_at DESC`
-      )
-      .all() as Array<Record<string, unknown>>;
+  public async listPendingApprovals(): Promise<PendingApprovalItem[]> {
+    const rows = await this.sql.queryAll<Record<string, unknown>>(
+      `SELECT r.*, a.name AS agent_name, a.codename AS agent_codename
+       FROM agent_runs r
+       INNER JOIN agents a ON r.agent_id = a.id
+       WHERE r.status = 'awaiting_approval'
+       ORDER BY r.started_at DESC`
+    );
 
     const items: PendingApprovalItem[] = [];
     for (const row of rows) {
@@ -2347,44 +2491,47 @@ export class ClonerDatabase {
     };
   }
 
-  public countConnectors(): number {
-    const row = this.db.prepare('SELECT COUNT(*) AS count FROM connectors').get() as
-      | Record<string, unknown>
-      | undefined;
+  public async countConnectors(): Promise<number> {
+    const row = await this.sql.queryOne<Record<string, unknown>>(
+      'SELECT COUNT(*) AS count FROM connectors'
+    );
     return asNumber(row?.count, 0);
   }
 
-  public listConnectors(): EnterpriseConnector[] {
-    const rows = this.db
-      .prepare('SELECT * FROM connectors ORDER BY created_at ASC, name ASC')
-      .all() as Array<Record<string, unknown>>;
+  public async listConnectors(): Promise<EnterpriseConnector[]> {
+    const rows = await this.sql.queryAll<Record<string, unknown>>(
+      'SELECT * FROM connectors ORDER BY created_at ASC, name ASC'
+    );
     return rows.map((row) => this.mapConnectorRow(row));
   }
 
-  public getConnector(id: string): EnterpriseConnector | null {
-    const row = this.db.prepare('SELECT * FROM connectors WHERE id = ?').get(id) as
-      | Record<string, unknown>
-      | undefined;
+  public async getConnector(id: string): Promise<EnterpriseConnector | null> {
+    const row = await this.sql.queryOne<Record<string, unknown>>(
+      'SELECT * FROM connectors WHERE id = ?',
+      [id]
+    );
     if (!row) return null;
     return this.mapConnectorRow(row);
   }
 
-  public getConnectorBySlug(slug: string): EnterpriseConnector | null {
-    const row = this.db.prepare('SELECT * FROM connectors WHERE slug = ?').get(slug) as
-      | Record<string, unknown>
-      | undefined;
+  public async getConnectorBySlug(slug: string): Promise<EnterpriseConnector | null> {
+    const row = await this.sql.queryOne<Record<string, unknown>>(
+      'SELECT * FROM connectors WHERE slug = ?',
+      [slug]
+    );
     if (!row) return null;
     return this.mapConnectorRow(row);
   }
 
-  public getConnectorDecryptedSecret(id: string): string | undefined {
-    const row = this.db.prepare('SELECT secret_value FROM connectors WHERE id = ?').get(id) as
-      | Record<string, unknown>
-      | undefined;
+  public async getConnectorDecryptedSecret(id: string): Promise<string | undefined> {
+    const row = await this.sql.queryOne<Record<string, unknown>>(
+      'SELECT secret_value FROM connectors WHERE id = ?',
+      [id]
+    );
     return decryptSecret(asOptionalString(row?.secret_value));
   }
 
-  public createConnector(
+  public async createConnector(
     payload: CreateConnectorPayload & {
       id?: string;
       slug?: string;
@@ -2392,175 +2539,198 @@ export class ClonerDatabase {
       lastTestedAt?: string;
       lastTestMessage?: string;
     }
-  ): EnterpriseConnector {
-    const id = payload.id ?? createId('conn');
-    const baseSlug = (
-      payload.slug ??
-      payload.name
-        .toLowerCase()
-        .replace(/[^a-z0-9]+/g, '-')
-        .replace(/^-+|-+$/g, '')
-        .slice(0, 48)
-    ) || id;
+  ): Promise<EnterpriseConnector> {
+    return this.transaction(
+      async () => {
+        const id = payload.id ?? createId('conn');
+        const baseSlug =
+          (
+            payload.slug ??
+            payload.name
+              .toLowerCase()
+              .replace(/[^a-z0-9]+/g, '-')
+              .replace(/^-+|-+$/g, '')
+              .slice(0, 48)
+          ) || id;
 
-    let slug = baseSlug;
-    let suffix = 1;
-    while (this.getConnectorBySlug(slug)) {
-      slug = `${baseSlug}-${suffix++}`;
-    }
+        let slug = baseSlug;
+        let suffix = 1;
+        while (await this.getConnectorBySlug(slug)) {
+          slug = `${baseSlug}-${suffix++}`;
+        }
 
-    const ts = nowIso();
-    const enabled = payload.enabled ?? true;
-    const defaultStatus: EnterpriseConnector['status'] =
-      payload.status ??
-      (!enabled
-        ? 'disconnected'
-        : payload.authType === 'local_sandbox'
-          ? 'sandbox_live'
-          : 'connected');
+        const ts = nowIso();
+        const enabled = payload.enabled ?? true;
+        const defaultStatus: EnterpriseConnector['status'] =
+          payload.status ??
+          (!enabled
+            ? 'disconnected'
+            : payload.authType === 'local_sandbox'
+              ? 'sandbox_live'
+              : 'connected');
 
-    const encryptedSecret = payload.secretValue?.trim()
-      ? encryptSecret(payload.secretValue.trim())
-      : null;
+        const encryptedSecret = payload.secretValue?.trim()
+          ? encryptSecret(payload.secretValue.trim())
+          : null;
 
-    this.db
-      .prepare(
-        `INSERT INTO connectors (
-          id, slug, name, vendor, category, description,
-          capabilities_json, risk_tier, auth_type, endpoint_url, vault_secret_path,
-          allowed_domains_json, rate_limit_per_hour, enabled, status,
-          secret_value, last_tested_at, last_test_message, config_json,
-          created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      )
-      .run(
-        id,
-        slug,
-        payload.name.trim(),
-        payload.vendor.trim(),
-        payload.category,
-        payload.description.trim(),
-        JSON.stringify(payload.capabilities),
-        payload.riskTier,
-        payload.authType,
-        payload.endpointUrl.trim(),
-        payload.vaultSecretPath.trim(),
-        JSON.stringify(payload.allowedDomains ?? []),
-        Math.max(1, Math.round(payload.rateLimitPerHour ?? 120)),
-        enabled ? 1 : 0,
-        defaultStatus,
-        encryptedSecret,
-        payload.lastTestedAt ?? null,
-        payload.lastTestMessage ?? null,
-        JSON.stringify(payload.config ?? {}),
-        ts,
-        ts
-      );
+        await this.sql.execute(
+          `INSERT INTO connectors (
+            id, slug, name, vendor, category, description,
+            capabilities_json, risk_tier, auth_type, endpoint_url, vault_secret_path,
+            allowed_domains_json, rate_limit_per_hour, enabled, status,
+            secret_value, last_tested_at, last_test_message, config_json,
+            created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [
+            id,
+            slug,
+            payload.name.trim(),
+            payload.vendor.trim(),
+            payload.category,
+            payload.description.trim(),
+            JSON.stringify(payload.capabilities),
+            payload.riskTier,
+            payload.authType,
+            payload.endpointUrl.trim(),
+            payload.vaultSecretPath.trim(),
+            JSON.stringify(payload.allowedDomains ?? []),
+            Math.max(1, Math.round(payload.rateLimitPerHour ?? 120)),
+            enabled ? 1 : 0,
+            defaultStatus,
+            encryptedSecret,
+            payload.lastTestedAt ?? null,
+            payload.lastTestMessage ?? null,
+            JSON.stringify(payload.config ?? {}),
+            ts,
+            ts,
+          ]
+        );
 
-    return this.getConnector(id)!;
+        return (await this.getConnector(id))!;
+      },
+      { actorRole: 'admin' }
+    );
   }
 
-  public updateConnector(
+  public async updateConnector(
     id: string,
     payload: UpdateConnectorPayload & {
       status?: EnterpriseConnector['status'];
       lastTestedAt?: string;
       lastTestMessage?: string;
     }
-  ): EnterpriseConnector | null {
-    const existing = this.db.prepare('SELECT * FROM connectors WHERE id = ?').get(id) as
-      | Record<string, unknown>
-      | undefined;
-    if (!existing) return null;
+  ): Promise<EnterpriseConnector | null> {
+    return this.transaction(
+      async () => {
+        const existing = await this.sql.queryOne<Record<string, unknown>>(
+          'SELECT * FROM connectors WHERE id = ?',
+          [id]
+        );
+        if (!existing) return null;
 
-    const nextName = payload.name !== undefined ? payload.name.trim() : asString(existing.name);
-    const nextDesc =
-      payload.description !== undefined ? payload.description.trim() : asString(existing.description);
-    const nextRiskTier = payload.riskTier ?? asString(existing.risk_tier);
-    const nextAuthType = payload.authType ?? asString(existing.auth_type);
-    const nextEndpointUrl =
-      payload.endpointUrl !== undefined ? payload.endpointUrl.trim() : asString(existing.endpoint_url);
-    const nextVaultPath =
-      payload.vaultSecretPath !== undefined
-        ? payload.vaultSecretPath.trim()
-        : asString(existing.vault_secret_path);
-    const nextAllowedDomains =
-      payload.allowedDomains !== undefined
-        ? JSON.stringify(payload.allowedDomains)
-        : asString(existing.allowed_domains_json, '[]');
-    const nextRateLimit =
-      payload.rateLimitPerHour !== undefined
-        ? Math.max(1, Math.round(payload.rateLimitPerHour))
-        : asNumber(existing.rate_limit_per_hour, 120);
-    const nextEnabled =
-      payload.enabled !== undefined ? (payload.enabled ? 1 : 0) : asNumber(existing.enabled, 1);
-    const nextStatus =
-      payload.status ??
-      (payload.enabled === false
-        ? 'disconnected'
-        : payload.enabled === true && asString(existing.status) === 'disconnected'
-          ? nextAuthType === 'local_sandbox'
-            ? 'sandbox_live'
-            : 'connected'
-          : asString(existing.status, 'connected'));
-    const existingSecretRaw = asOptionalString(existing.secret_value);
-    const nextSecretValue =
-      payload.secretValue !== undefined
-        ? payload.secretValue.trim()
-          ? encryptSecret(payload.secretValue.trim())
-          : null
-        : existingSecretRaw
-          ? encryptSecret(existingSecretRaw)
-          : null;
-    const nextLastTestedAt =
-      payload.lastTestedAt !== undefined
-        ? payload.lastTestedAt
-        : (asOptionalString(existing.last_tested_at) ?? null);
-    const nextLastTestMessage =
-      payload.lastTestMessage !== undefined
-        ? payload.lastTestMessage
-        : (asOptionalString(existing.last_test_message) ?? null);
-    const nextConfigJson =
-      payload.config !== undefined
-        ? JSON.stringify(payload.config)
-        : asString(existing.config_json, '{}');
+        const nextName = payload.name !== undefined ? payload.name.trim() : asString(existing.name);
+        const nextDesc =
+          payload.description !== undefined
+            ? payload.description.trim()
+            : asString(existing.description);
+        const nextRiskTier = payload.riskTier ?? asString(existing.risk_tier);
+        const nextAuthType = payload.authType ?? asString(existing.auth_type);
+        const nextEndpointUrl =
+          payload.endpointUrl !== undefined
+            ? payload.endpointUrl.trim()
+            : asString(existing.endpoint_url);
+        const nextVaultPath =
+          payload.vaultSecretPath !== undefined
+            ? payload.vaultSecretPath.trim()
+            : asString(existing.vault_secret_path);
+        const nextAllowedDomains =
+          payload.allowedDomains !== undefined
+            ? JSON.stringify(payload.allowedDomains)
+            : asString(existing.allowed_domains_json, '[]');
+        const nextRateLimit =
+          payload.rateLimitPerHour !== undefined
+            ? Math.max(1, Math.round(payload.rateLimitPerHour))
+            : asNumber(existing.rate_limit_per_hour, 120);
+        const nextEnabled =
+          payload.enabled !== undefined
+            ? payload.enabled
+              ? 1
+              : 0
+            : asNumber(existing.enabled, 1);
+        const nextStatus =
+          payload.status ??
+          (payload.enabled === false
+            ? 'disconnected'
+            : payload.enabled === true && asString(existing.status) === 'disconnected'
+              ? nextAuthType === 'local_sandbox'
+                ? 'sandbox_live'
+                : 'connected'
+              : asString(existing.status, 'connected'));
+        const existingSecretRaw = asOptionalString(existing.secret_value);
+        const nextSecretValue =
+          payload.secretValue !== undefined
+            ? payload.secretValue.trim()
+              ? encryptSecret(payload.secretValue.trim())
+              : null
+            : existingSecretRaw
+              ? encryptSecret(existingSecretRaw)
+              : null;
+        const nextLastTestedAt =
+          payload.lastTestedAt !== undefined
+            ? payload.lastTestedAt
+            : (asOptionalString(existing.last_tested_at) ?? null);
+        const nextLastTestMessage =
+          payload.lastTestMessage !== undefined
+            ? payload.lastTestMessage
+            : (asOptionalString(existing.last_test_message) ?? null);
+        const nextConfigJson =
+          payload.config !== undefined
+            ? JSON.stringify(payload.config)
+            : asString(existing.config_json, '{}');
 
-    this.db
-      .prepare(
-        `UPDATE connectors SET
-          name = ?, description = ?, risk_tier = ?, auth_type = ?,
-          endpoint_url = ?, vault_secret_path = ?, allowed_domains_json = ?,
-          rate_limit_per_hour = ?, enabled = ?, status = ?, secret_value = ?,
-          last_tested_at = ?, last_test_message = ?, config_json = ?, updated_at = ?
-         WHERE id = ?`
-      )
-      .run(
-        nextName,
-        nextDesc,
-        nextRiskTier,
-        nextAuthType,
-        nextEndpointUrl,
-        nextVaultPath,
-        nextAllowedDomains,
-        nextRateLimit,
-        nextEnabled,
-        nextStatus,
-        nextSecretValue,
-        nextLastTestedAt,
-        nextLastTestMessage,
-        nextConfigJson,
-        nowIso(),
-        id
-      );
+        await this.sql.execute(
+          `UPDATE connectors SET
+            name = ?, description = ?, risk_tier = ?, auth_type = ?,
+            endpoint_url = ?, vault_secret_path = ?, allowed_domains_json = ?,
+            rate_limit_per_hour = ?, enabled = ?, status = ?, secret_value = ?,
+            last_tested_at = ?, last_test_message = ?, config_json = ?, updated_at = ?
+           WHERE id = ?`,
+          [
+            nextName,
+            nextDesc,
+            nextRiskTier,
+            nextAuthType,
+            nextEndpointUrl,
+            nextVaultPath,
+            nextAllowedDomains,
+            nextRateLimit,
+            nextEnabled,
+            nextStatus,
+            nextSecretValue,
+            nextLastTestedAt,
+            nextLastTestMessage,
+            nextConfigJson,
+            nowIso(),
+            id,
+          ]
+        );
 
-    return this.getConnector(id);
+        return this.getConnector(id);
+      },
+      { actorRole: 'admin' }
+    );
   }
 
-  public deleteConnector(id: string): boolean {
-    const existing = this.db.prepare('SELECT id FROM connectors WHERE id = ?').get(id);
-    if (!existing) return false;
-    this.db.prepare('DELETE FROM connectors WHERE id = ?').run(id);
-    return true;
+  public async deleteConnector(id: string): Promise<boolean> {
+    return this.transaction(
+      async () => {
+        const existing = await this.sql.queryOne('SELECT id FROM connectors WHERE id = ?', [id]);
+        if (!existing) return false;
+        await this.sql.execute('DELETE FROM connectors WHERE id = ?', [id]);
+        return true;
+      },
+      { actorRole: 'admin' }
+    );
   }
 
   // ==================== GOVERNANCE POLICIES ====================
@@ -2585,78 +2755,85 @@ export class ClonerDatabase {
     };
   }
 
-  public countPolicies(): number {
-    const row = this.db.prepare('SELECT COUNT(*) AS count FROM governance_policies').get() as
-      | Record<string, unknown>
-      | undefined;
+  public async countPolicies(): Promise<number> {
+    const row = await this.sql.queryOne<Record<string, unknown>>(
+      'SELECT COUNT(*) AS count FROM governance_policies'
+    );
     return asNumber(row?.count, 0);
   }
 
-  public listPolicies(): GovernancePolicy[] {
-    const rows = this.db
-      .prepare('SELECT * FROM governance_policies ORDER BY rowid ASC')
-      .all() as Array<Record<string, unknown>>;
+  public async listPolicies(): Promise<GovernancePolicy[]> {
+    const rows = await this.sql.queryAll<Record<string, unknown>>(
+      'SELECT * FROM governance_policies ORDER BY id ASC'
+    );
     return rows.map((row) => this.mapPolicyRow(row));
   }
 
-  public getPolicy(id: string): GovernancePolicy | null {
-    const row = this.db.prepare('SELECT * FROM governance_policies WHERE id = ?').get(id) as
-      | Record<string, unknown>
-      | undefined;
+  public async getPolicy(id: string): Promise<GovernancePolicy | null> {
+    const row = await this.sql.queryOne<Record<string, unknown>>(
+      'SELECT * FROM governance_policies WHERE id = ?',
+      [id]
+    );
     if (!row) return null;
     return this.mapPolicyRow(row);
   }
 
-  public upsertPolicy(policy: GovernancePolicy): GovernancePolicy {
-    const existing = this.db.prepare('SELECT id FROM governance_policies WHERE id = ?').get(policy.id);
-    const ts = policy.updatedAt || nowIso();
-
-    if (existing) {
-      this.db
-        .prepare(
-          `UPDATE governance_policies SET
-            name = ?, description = ?, category = ?, enabled = ?, enforcement = ?,
-            threshold_amount = ?, allowed_domains_json = ?, require_four_eyes = ?, updated_at = ?
-           WHERE id = ?`
-        )
-        .run(
-          policy.name,
-          policy.description,
-          policy.category,
-          policy.enabled ? 1 : 0,
-          policy.enforcement,
-          policy.thresholdAmount ?? null,
-          policy.allowedDomains ? JSON.stringify(policy.allowedDomains) : null,
-          policy.requireFourEyes !== undefined ? (policy.requireFourEyes ? 1 : 0) : null,
-          ts,
-          policy.id
+  public async upsertPolicy(policy: GovernancePolicy): Promise<GovernancePolicy> {
+    return this.transaction(
+      async () => {
+        const existing = await this.sql.queryOne(
+          'SELECT id FROM governance_policies WHERE id = ?',
+          [policy.id]
         );
-    } else {
-      this.db
-        .prepare(
-          `INSERT INTO governance_policies (
-            id, name, description, category, enabled, enforcement,
-            threshold_amount, allowed_domains_json, require_four_eyes, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-        )
-        .run(
-          policy.id,
-          policy.name,
-          policy.description,
-          policy.category,
-          policy.enabled ? 1 : 0,
-          policy.enforcement,
-          policy.thresholdAmount ?? null,
-          policy.allowedDomains ? JSON.stringify(policy.allowedDomains) : null,
-          policy.requireFourEyes !== undefined ? (policy.requireFourEyes ? 1 : 0) : null,
-          ts
-        );
-    }
+        const ts = policy.updatedAt || nowIso();
 
-    return this.getPolicy(policy.id)!;
+        if (existing) {
+          await this.sql.execute(
+            `UPDATE governance_policies SET
+              name = ?, description = ?, category = ?, enabled = ?, enforcement = ?,
+              threshold_amount = ?, allowed_domains_json = ?, require_four_eyes = ?, updated_at = ?
+             WHERE id = ?`,
+            [
+              policy.name,
+              policy.description,
+              policy.category,
+              policy.enabled ? 1 : 0,
+              policy.enforcement,
+              policy.thresholdAmount ?? null,
+              policy.allowedDomains ? JSON.stringify(policy.allowedDomains) : null,
+              policy.requireFourEyes !== undefined ? (policy.requireFourEyes ? 1 : 0) : null,
+              ts,
+              policy.id,
+            ]
+          );
+        } else {
+          await this.sql.execute(
+            `INSERT INTO governance_policies (
+              id, name, description, category, enabled, enforcement,
+              threshold_amount, allowed_domains_json, require_four_eyes, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            [
+              policy.id,
+              policy.name,
+              policy.description,
+              policy.category,
+              policy.enabled ? 1 : 0,
+              policy.enforcement,
+              policy.thresholdAmount ?? null,
+              policy.allowedDomains ? JSON.stringify(policy.allowedDomains) : null,
+              policy.requireFourEyes !== undefined ? (policy.requireFourEyes ? 1 : 0) : null,
+              ts,
+            ]
+          );
+        }
+
+        return (await this.getPolicy(policy.id))!;
+      },
+      { actorRole: 'admin' }
+    );
   }
 
-  public updatePolicy(
+  public async updatePolicy(
     id: string,
     patch: Partial<
       Pick<
@@ -2664,8 +2841,8 @@ export class ClonerDatabase {
         'enabled' | 'enforcement' | 'thresholdAmount' | 'allowedDomains' | 'requireFourEyes'
       >
     >
-  ): GovernancePolicy | null {
-    const current = this.getPolicy(id);
+  ): Promise<GovernancePolicy | null> {
+    const current = await this.getPolicy(id);
     if (!current) return null;
     return this.upsertPolicy({
       ...current,
@@ -2676,15 +2853,15 @@ export class ClonerDatabase {
 
   // ==================== SECURITY GOVERNANCE CONFIG ====================
 
-  public hasSecurityConfig(): boolean {
-    const row = this.db.prepare('SELECT id FROM security_governance WHERE id = 1').get();
+  public async hasSecurityConfig(): Promise<boolean> {
+    const row = await this.sql.queryOne('SELECT id FROM security_governance WHERE id = 1');
     return Boolean(row);
   }
 
-  public getSecurityConfig(): SecurityGovernanceConfig {
-    const row = this.db.prepare('SELECT * FROM security_governance WHERE id = 1').get() as
-      | Record<string, unknown>
-      | undefined;
+  public async getSecurityConfig(): Promise<SecurityGovernanceConfig> {
+    const row = await this.sql.queryOne<Record<string, unknown>>(
+      'SELECT * FROM security_governance WHERE id = 1'
+    );
     const defaults = buildDefaultSecurityConfig();
     if (!row) return defaults;
     const parsed = parseJson<Partial<SecurityGovernanceConfig>>(row.config_json, {});
@@ -2695,26 +2872,35 @@ export class ClonerDatabase {
     };
   }
 
-  public saveSecurityConfig(config: SecurityGovernanceConfig): SecurityGovernanceConfig {
-    const ts = nowIso();
-    const merged: SecurityGovernanceConfig = { ...config, updatedAt: ts };
-    const existing = this.db.prepare('SELECT id FROM security_governance WHERE id = 1').get();
-    if (existing) {
-      this.db
-        .prepare('UPDATE security_governance SET config_json = ?, updated_at = ? WHERE id = 1')
-        .run(JSON.stringify(merged), ts);
-    } else {
-      this.db
-        .prepare('INSERT INTO security_governance (id, config_json, updated_at) VALUES (1, ?, ?)')
-        .run(JSON.stringify(merged), ts);
-    }
-    return this.getSecurityConfig();
+  public async saveSecurityConfig(
+    config: SecurityGovernanceConfig
+  ): Promise<SecurityGovernanceConfig> {
+    return this.transaction(
+      async () => {
+        const ts = nowIso();
+        const merged: SecurityGovernanceConfig = { ...config, updatedAt: ts };
+        const existing = await this.sql.queryOne('SELECT id FROM security_governance WHERE id = 1');
+        if (existing) {
+          await this.sql.execute(
+            'UPDATE security_governance SET config_json = ?, updated_at = ? WHERE id = 1',
+            [JSON.stringify(merged), ts]
+          );
+        } else {
+          await this.sql.execute(
+            'INSERT INTO security_governance (id, config_json, updated_at) VALUES (1, ?, ?)',
+            [JSON.stringify(merged), ts]
+          );
+        }
+        return this.getSecurityConfig();
+      },
+      { actorRole: 'admin' }
+    );
   }
 
-  public updateSecurityConfig(
+  public async updateSecurityConfig(
     patch: Partial<SecurityGovernanceConfig>
-  ): SecurityGovernanceConfig {
-    const current = this.getSecurityConfig();
+  ): Promise<SecurityGovernanceConfig> {
+    const current = await this.getSecurityConfig();
     return this.saveSecurityConfig({
       ...current,
       ...patch,
@@ -2743,17 +2929,17 @@ export class ClonerDatabase {
     };
   }
 
-  public countAuditLogs(): number {
-    const row = this.db.prepare('SELECT COUNT(*) AS count FROM audit_logs').get() as
-      | Record<string, unknown>
-      | undefined;
+  public async countAuditLogs(): Promise<number> {
+    const row = await this.sql.queryOne<Record<string, unknown>>(
+      'SELECT COUNT(*) AS count FROM audit_logs'
+    );
     return asNumber(row?.count, 0);
   }
 
-  public getLatestAuditEntry(): { seq: number; entryHash: string } | null {
-    const row = this.db
-      .prepare('SELECT seq, entry_hash FROM audit_logs ORDER BY seq DESC LIMIT 1')
-      .get() as Record<string, unknown> | undefined;
+  public async getLatestAuditEntry(): Promise<{ seq: number; entryHash: string } | null> {
+    const row = await this.sql.queryOne<Record<string, unknown>>(
+      'SELECT seq, entry_hash FROM audit_logs ORDER BY seq DESC LIMIT 1'
+    );
     if (!row) return null;
     return {
       seq: asNumber(row.seq, 0),
@@ -2761,16 +2947,14 @@ export class ClonerDatabase {
     };
   }
 
-  public insertAuditLog(entry: AuditLogEntry): AuditLogEntry {
-    this.db
-      .prepare(
-        `INSERT INTO audit_logs (
-          seq, id, timestamp, actor_id, actor_name, actor_role,
-          app_source, action, resource_type, resource_id, summary,
-          outcome, metadata_json, prev_hash, entry_hash
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      )
-      .run(
+  public async insertAuditLog(entry: AuditLogEntry): Promise<AuditLogEntry> {
+    await this.sql.execute(
+      `INSERT INTO audit_logs (
+        seq, id, timestamp, actor_id, actor_name, actor_role,
+        app_source, action, resource_type, resource_id, summary,
+        outcome, metadata_json, prev_hash, entry_hash
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
         entry.seq,
         entry.id,
         entry.timestamp,
@@ -2785,49 +2969,52 @@ export class ClonerDatabase {
         entry.outcome,
         JSON.stringify(entry.metadata ?? {}),
         entry.prevHash,
-        entry.entryHash
-      );
+        entry.entryHash,
+      ]
+    );
     return entry;
   }
 
-  public listAuditLogs(limit = 100): AuditLogEntry[] {
+  public async listAuditLogs(limit = 100): Promise<AuditLogEntry[]> {
     const safeLimit = Math.max(1, Math.min(500, Math.round(limit)));
-    const rows = this.db
-      .prepare('SELECT * FROM audit_logs ORDER BY seq DESC LIMIT ?')
-      .all(safeLimit) as Array<Record<string, unknown>>;
+    const rows = await this.sql.queryAll<Record<string, unknown>>(
+      'SELECT * FROM audit_logs ORDER BY seq DESC LIMIT ?',
+      [safeLimit]
+    );
     return rows.map((row) => this.mapAuditRow(row));
   }
 
-  public listAllAuditLogsAsc(): AuditLogEntry[] {
-    const rows = this.db
-      .prepare('SELECT * FROM audit_logs ORDER BY seq ASC')
-      .all() as Array<Record<string, unknown>>;
+  public async listAllAuditLogsAsc(): Promise<AuditLogEntry[]> {
+    const rows = await this.sql.queryAll<Record<string, unknown>>(
+      'SELECT * FROM audit_logs ORDER BY seq ASC'
+    );
     return rows.map((row) => this.mapAuditRow(row));
   }
 
-  public listAuditLogsAfter(afterSeq: number, limit = 500): AuditLogEntry[] {
+  public async listAuditLogsAfter(afterSeq: number, limit = 500): Promise<AuditLogEntry[]> {
     const safeLimit = Math.max(1, Math.min(2000, Math.round(limit)));
-    const rows = this.db
-      .prepare('SELECT * FROM audit_logs WHERE seq > ? ORDER BY seq ASC LIMIT ?')
-      .all(afterSeq, safeLimit) as Array<Record<string, unknown>>;
+    const rows = await this.sql.queryAll<Record<string, unknown>>(
+      'SELECT * FROM audit_logs WHERE seq > ? ORDER BY seq ASC LIMIT ?',
+      [afterSeq, safeLimit]
+    );
     return rows.map((row) => this.mapAuditRow(row));
   }
 
   // ==================== LIVE STATEFUL BANK-OPS SANDBOX ====================
 
-  public clearLiveSandbox(): void {
-    this.transaction(() => {
-      this.db.prepare('DELETE FROM sandbox_mails').run();
-      this.db.prepare('DELETE FROM sandbox_wires').run();
-      this.db.prepare('DELETE FROM sandbox_recon').run();
-      this.db.prepare('DELETE FROM sandbox_compliance').run();
+  public async clearLiveSandbox(): Promise<void> {
+    await this.transaction(async () => {
+      await this.sql.execute('DELETE FROM sandbox_mails');
+      await this.sql.execute('DELETE FROM sandbox_wires');
+      await this.sql.execute('DELETE FROM sandbox_recon');
+      await this.sql.execute('DELETE FROM sandbox_compliance');
     });
   }
 
-  public countSandboxWires(): number {
-    const row = this.db.prepare('SELECT COUNT(*) AS count FROM sandbox_wires').get() as
-      | Record<string, unknown>
-      | undefined;
+  public async countSandboxWires(): Promise<number> {
+    const row = await this.sql.queryOne<Record<string, unknown>>(
+      'SELECT COUNT(*) AS count FROM sandbox_wires'
+    );
     return asNumber(row?.count, 0);
   }
 
@@ -2847,25 +3034,35 @@ export class ClonerDatabase {
     };
   }
 
-  public listSandboxMails(folder?: 'inbox' | 'sent'): SandboxMailMessage[] {
+  public async listSandboxMails(folder?: 'inbox' | 'sent'): Promise<SandboxMailMessage[]> {
     const rows = folder
-      ? (this.db
-          .prepare('SELECT * FROM sandbox_mails WHERE folder = ? ORDER BY received_at DESC')
-          .all(folder) as Array<Record<string, unknown>>)
-      : (this.db
-          .prepare('SELECT * FROM sandbox_mails ORDER BY received_at DESC')
-          .all() as Array<Record<string, unknown>>);
+      ? await this.sql.queryAll<Record<string, unknown>>(
+          'SELECT * FROM sandbox_mails WHERE folder = ? ORDER BY received_at DESC',
+          [folder]
+        )
+      : await this.sql.queryAll<Record<string, unknown>>(
+          'SELECT * FROM sandbox_mails ORDER BY received_at DESC'
+        );
     return rows.map((row) => this.mapMailRow(row));
   }
 
-  public insertSandboxMail(mail: SandboxMailMessage): SandboxMailMessage {
-    this.db
-      .prepare(
-        `INSERT OR REPLACE INTO sandbox_mails (
-          id, folder, sender, recipient, cc, subject, body, wire_ref, severity, received_at, is_read
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      )
-      .run(
+  public async insertSandboxMail(mail: SandboxMailMessage): Promise<SandboxMailMessage> {
+    await this.sql.execute(
+      `INSERT INTO sandbox_mails (
+        id, folder, sender, recipient, cc, subject, body, wire_ref, severity, received_at, is_read
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT (id) DO UPDATE SET
+        folder = EXCLUDED.folder,
+        sender = EXCLUDED.sender,
+        recipient = EXCLUDED.recipient,
+        cc = EXCLUDED.cc,
+        subject = EXCLUDED.subject,
+        body = EXCLUDED.body,
+        wire_ref = EXCLUDED.wire_ref,
+        severity = EXCLUDED.severity,
+        received_at = EXCLUDED.received_at,
+        is_read = EXCLUDED.is_read`,
+      [
         mail.id,
         mail.folder,
         mail.from,
@@ -2876,12 +3073,13 @@ export class ClonerDatabase {
         mail.wireRef ?? null,
         mail.severity ?? null,
         mail.receivedAt,
-        mail.read ? 1 : 0
-      );
+        mail.read ? 1 : 0,
+      ]
+    );
     return mail;
   }
 
-  public insertSentMail(input: {
+  public async insertSentMail(input: {
     from: string;
     to: string;
     cc?: string;
@@ -2889,7 +3087,7 @@ export class ClonerDatabase {
     body: string;
     wireRef?: string;
     severity?: 'urgent' | 'normal';
-  }): SandboxMailMessage {
+  }): Promise<SandboxMailMessage> {
     const mail: SandboxMailMessage = {
       id: createId('mail'),
       folder: 'sent',
@@ -2906,15 +3104,17 @@ export class ClonerDatabase {
     return this.insertSandboxMail(mail);
   }
 
-  public markMailRead(id: string): SandboxMailMessage | null {
-    const existing = this.db.prepare('SELECT * FROM sandbox_mails WHERE id = ?').get(id) as
-      | Record<string, unknown>
-      | undefined;
+  public async markMailRead(id: string): Promise<SandboxMailMessage | null> {
+    const existing = await this.sql.queryOne<Record<string, unknown>>(
+      'SELECT * FROM sandbox_mails WHERE id = ?',
+      [id]
+    );
     if (!existing) return null;
-    this.db.prepare('UPDATE sandbox_mails SET is_read = 1 WHERE id = ?').run(id);
-    const updated = this.db.prepare('SELECT * FROM sandbox_mails WHERE id = ?').get(id) as
-      | Record<string, unknown>
-      | undefined;
+    await this.sql.execute('UPDATE sandbox_mails SET is_read = 1 WHERE id = ?', [id]);
+    const updated = await this.sql.queryOne<Record<string, unknown>>(
+      'SELECT * FROM sandbox_mails WHERE id = ?',
+      [id]
+    );
     return updated ? this.mapMailRow(updated) : null;
   }
 
@@ -2937,17 +3137,29 @@ export class ClonerDatabase {
     };
   }
 
-  public upsertSandboxWire(wire: SandboxWireRecord): SandboxWireRecord {
-    this.db
-      .prepare(
-        `INSERT OR REPLACE INTO sandbox_wires (
-          wire_ref, account_number, counterparty, currency,
-          instructed_amount, settled_amount, variance_amount,
-          value_date, cutoff_window, status,
-          hold_reference, hold_placed_by, hold_placed_at, notes
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      )
-      .run(
+  public async upsertSandboxWire(wire: SandboxWireRecord): Promise<SandboxWireRecord> {
+    await this.sql.execute(
+      `INSERT INTO sandbox_wires (
+        wire_ref, account_number, counterparty, currency,
+        instructed_amount, settled_amount, variance_amount,
+        value_date, cutoff_window, status,
+        hold_reference, hold_placed_by, hold_placed_at, notes
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT (wire_ref) DO UPDATE SET
+        account_number = EXCLUDED.account_number,
+        counterparty = EXCLUDED.counterparty,
+        currency = EXCLUDED.currency,
+        instructed_amount = EXCLUDED.instructed_amount,
+        settled_amount = EXCLUDED.settled_amount,
+        variance_amount = EXCLUDED.variance_amount,
+        value_date = EXCLUDED.value_date,
+        cutoff_window = EXCLUDED.cutoff_window,
+        status = EXCLUDED.status,
+        hold_reference = EXCLUDED.hold_reference,
+        hold_placed_by = EXCLUDED.hold_placed_by,
+        hold_placed_at = EXCLUDED.hold_placed_at,
+        notes = EXCLUDED.notes`,
+      [
         wire.wireRef,
         wire.accountNumber,
         wire.counterparty,
@@ -2961,32 +3173,34 @@ export class ClonerDatabase {
         wire.holdReference ?? null,
         wire.holdPlacedBy ?? null,
         wire.holdPlacedAt ?? null,
-        wire.notes ?? null
-      );
-    return this.getWire(wire.wireRef)!;
+        wire.notes ?? null,
+      ]
+    );
+    return (await this.getWire(wire.wireRef))!;
   }
 
-  public getWire(wireRef: string): SandboxWireRecord | null {
-    const row = this.db
-      .prepare('SELECT * FROM sandbox_wires WHERE UPPER(wire_ref) = UPPER(?)')
-      .get(wireRef.trim()) as Record<string, unknown> | undefined;
+  public async getWire(wireRef: string): Promise<SandboxWireRecord | null> {
+    const row = await this.sql.queryOne<Record<string, unknown>>(
+      'SELECT * FROM sandbox_wires WHERE UPPER(wire_ref) = UPPER(?)',
+      [wireRef.trim()]
+    );
     if (!row) return null;
     return this.mapWireRow(row);
   }
 
-  public listSandboxWires(): SandboxWireRecord[] {
-    const rows = this.db
-      .prepare('SELECT * FROM sandbox_wires ORDER BY wire_ref DESC')
-      .all() as Array<Record<string, unknown>>;
+  public async listSandboxWires(): Promise<SandboxWireRecord[]> {
+    const rows = await this.sql.queryAll<Record<string, unknown>>(
+      'SELECT * FROM sandbox_wires ORDER BY wire_ref DESC'
+    );
     return rows.map((row) => this.mapWireRow(row));
   }
 
-  public placeWireHold(
+  public async placeWireHold(
     wireRef: string,
     placedBy: string,
     notes?: string
-  ): SandboxWireRecord | null {
-    const existing = this.getWire(wireRef);
+  ): Promise<SandboxWireRecord | null> {
+    const existing = await this.getWire(wireRef);
     if (!existing) return null;
 
     const holdReference =
@@ -2996,17 +3210,16 @@ export class ClonerDatabase {
       ? `${existing.notes ? `${existing.notes} | ` : ''}${notes}`
       : existing.notes;
 
-    this.db
-      .prepare(
-        `UPDATE sandbox_wires SET
-          status = 'HOLD_PLACED',
-          hold_reference = ?,
-          hold_placed_by = ?,
-          hold_placed_at = ?,
-          notes = ?
-         WHERE wire_ref = ?`
-      )
-      .run(holdReference, placedBy, holdPlacedAt, combinedNotes ?? null, existing.wireRef);
+    await this.sql.execute(
+      `UPDATE sandbox_wires SET
+        status = 'HOLD_PLACED',
+        hold_reference = ?,
+        hold_placed_by = ?,
+        hold_placed_at = ?,
+        notes = ?
+       WHERE wire_ref = ?`,
+      [holdReference, placedBy, holdPlacedAt, combinedNotes ?? null, existing.wireRef]
+    );
 
     return this.getWire(existing.wireRef);
   }
@@ -3026,9 +3239,9 @@ export class ClonerDatabase {
     };
   }
 
-  public insertReconEntry(
+  public async insertReconEntry(
     entry: Omit<SandboxReconEntry, 'id' | 'reconciledAt'> & { id?: string; reconciledAt?: string }
-  ): SandboxReconEntry {
+  ): Promise<SandboxReconEntry> {
     const record: SandboxReconEntry = {
       id: entry.id ?? createId('rec'),
       batchId: entry.batchId,
@@ -3041,14 +3254,12 @@ export class ClonerDatabase {
       reconciledAt: entry.reconciledAt ?? nowIso(),
       status: entry.status,
     };
-    this.db
-      .prepare(
-        `INSERT INTO sandbox_recon (
-          id, batch_id, wire_ref, instructed_amount, settled_amount,
-          variance_amount, threshold_exceeded, reconciled_by, reconciled_at, status
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      )
-      .run(
+    await this.sql.execute(
+      `INSERT INTO sandbox_recon (
+        id, batch_id, wire_ref, instructed_amount, settled_amount,
+        variance_amount, threshold_exceeded, reconciled_by, reconciled_at, status
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
         record.id,
         record.batchId,
         record.wireRef,
@@ -3058,15 +3269,16 @@ export class ClonerDatabase {
         record.thresholdExceeded ? 1 : 0,
         record.reconciledBy,
         record.reconciledAt,
-        record.status
-      );
+        record.status,
+      ]
+    );
     return record;
   }
 
-  public listReconEntries(): SandboxReconEntry[] {
-    const rows = this.db
-      .prepare('SELECT * FROM sandbox_recon ORDER BY reconciled_at DESC')
-      .all() as Array<Record<string, unknown>>;
+  public async listReconEntries(): Promise<SandboxReconEntry[]> {
+    const rows = await this.sql.queryAll<Record<string, unknown>>(
+      'SELECT * FROM sandbox_recon ORDER BY reconciled_at DESC'
+    );
     return rows.map((row) => this.mapReconRow(row));
   }
 
@@ -3088,13 +3300,13 @@ export class ClonerDatabase {
     };
   }
 
-  public insertComplianceCase(
+  public async insertComplianceCase(
     input: Omit<SandboxComplianceCase, 'caseId' | 'filedAt' | 'sanctionsScreenResult'> & {
       caseId?: string;
       filedAt?: string;
       sanctionsScreenResult: SandboxComplianceCase['sanctionsScreenResult'] | 'PENDING_SCREENING';
     }
-  ): SandboxComplianceCase {
+  ): Promise<SandboxComplianceCase> {
     const record: SandboxComplianceCase = {
       caseId: input.caseId ?? `EXC-2026-${crypto.randomBytes(2).toString('hex').toUpperCase()}`,
       wireRef: input.wireRef,
@@ -3108,14 +3320,12 @@ export class ClonerDatabase {
       filedAt: input.filedAt ?? nowIso(),
       summary: input.summary,
     };
-    this.db
-      .prepare(
-        `INSERT INTO sandbox_compliance (
-          case_id, wire_ref, counterparty, variance_amount, severity,
-          status, sanctions_screen_result, filed_by, filed_at, summary
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      )
-      .run(
+    await this.sql.execute(
+      `INSERT INTO sandbox_compliance (
+        case_id, wire_ref, counterparty, variance_amount, severity,
+        status, sanctions_screen_result, filed_by, filed_at, summary
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
         record.caseId,
         record.wireRef,
         record.counterparty,
@@ -3125,24 +3335,31 @@ export class ClonerDatabase {
         record.sanctionsScreenResult,
         record.filedBy,
         record.filedAt,
-        record.summary
-      );
+        record.summary,
+      ]
+    );
     return record;
   }
 
-  public listComplianceCases(): SandboxComplianceCase[] {
-    const rows = this.db
-      .prepare('SELECT * FROM sandbox_compliance ORDER BY filed_at DESC')
-      .all() as Array<Record<string, unknown>>;
+  public async listComplianceCases(): Promise<SandboxComplianceCase[]> {
+    const rows = await this.sql.queryAll<Record<string, unknown>>(
+      'SELECT * FROM sandbox_compliance ORDER BY filed_at DESC'
+    );
     return rows.map((row) => this.mapComplianceRow(row));
   }
 
-  public getLiveSandboxState(): LiveSandboxState {
+  public async getLiveSandboxState(): Promise<LiveSandboxState> {
+    const [mails, wires, reconEntries, complianceCases] = await Promise.all([
+      this.listSandboxMails(),
+      this.listSandboxWires(),
+      this.listReconEntries(),
+      this.listComplianceCases(),
+    ]);
     return {
-      mails: this.listSandboxMails(),
-      wires: this.listSandboxWires(),
-      reconEntries: this.listReconEntries(),
-      complianceCases: this.listComplianceCases(),
+      mails,
+      wires,
+      reconEntries,
+      complianceCases,
       lastUpdatedAt: nowIso(),
     };
   }
@@ -3172,106 +3389,118 @@ export class ClonerDatabase {
     };
   }
 
-  public countUsers(): number {
-    const row = this.db.prepare('SELECT COUNT(*) AS count FROM users').get() as
-      | Record<string, unknown>
-      | undefined;
+  public async countUsers(): Promise<number> {
+    const row = await this.sql.queryOne<Record<string, unknown>>(
+      'SELECT COUNT(*) AS count FROM users'
+    );
     return asNumber(row?.count, 0);
   }
 
   /** Never includes passwordHash or tokenVersion. */
-  public listUsers(): DbAuthUser[] {
-    const rows = this.db
-      .prepare('SELECT * FROM users ORDER BY created_at ASC, name ASC')
-      .all() as Array<Record<string, unknown>>;
+  public async listUsers(): Promise<DbAuthUser[]> {
+    const rows = await this.sql.queryAll<Record<string, unknown>>(
+      'SELECT * FROM users ORDER BY created_at ASC, name ASC'
+    );
     return rows.map((row) => this.mapUserRow(row));
   }
 
-  public getUserById(id: string): DbAuthUserWithSecrets | null {
-    const row = this.db.prepare('SELECT * FROM users WHERE id = ?').get(id) as
-      | Record<string, unknown>
-      | undefined;
+  public async getUserById(id: string): Promise<DbAuthUserWithSecrets | null> {
+    const row = await this.sql.queryOne<Record<string, unknown>>(
+      'SELECT * FROM users WHERE id = ?',
+      [id]
+    );
     if (!row) return null;
     return this.mapUserRowWithSecrets(row);
   }
 
-  public getUserByEmail(email: string): DbAuthUserWithSecrets | null {
-    const row = this.db
-      .prepare('SELECT * FROM users WHERE LOWER(email) = LOWER(?)')
-      .get(email.trim()) as Record<string, unknown> | undefined;
+  public async getUserByEmail(email: string): Promise<DbAuthUserWithSecrets | null> {
+    const row = await this.sql.queryOne<Record<string, unknown>>(
+      'SELECT * FROM users WHERE LOWER(email) = LOWER(?)',
+      [email.trim()]
+    );
     if (!row) return null;
     return this.mapUserRowWithSecrets(row);
   }
 
-  public getUserByOidcIdentity(issuer: string, sub: string): DbAuthUserWithSecrets | null {
+  public async getUserByOidcIdentity(
+    issuer: string,
+    sub: string
+  ): Promise<DbAuthUserWithSecrets | null> {
     const cleanIssuer = issuer.trim();
     const cleanSub = sub.trim();
     if (!cleanIssuer || !cleanSub) return null;
-    const row = this.db
-      .prepare('SELECT * FROM users WHERE oidc_issuer = ? AND oidc_sub = ?')
-      .get(cleanIssuer, cleanSub) as Record<string, unknown> | undefined;
+    const row = await this.sql.queryOne<Record<string, unknown>>(
+      'SELECT * FROM users WHERE oidc_issuer = ? AND oidc_sub = ?',
+      [cleanIssuer, cleanSub]
+    );
     if (!row) return null;
     return this.mapUserRowWithSecrets(row);
   }
 
-  public linkUserOidcIdentity(id: string, issuer: string, sub: string): void {
+  public async linkUserOidcIdentity(id: string, issuer: string, sub: string): Promise<void> {
     const cleanIssuer = issuer.trim();
     const cleanSub = sub.trim();
     if (!cleanIssuer || !cleanSub) return;
-    this.db
-      .prepare('UPDATE users SET oidc_issuer = ?, oidc_sub = ? WHERE id = ?')
-      .run(cleanIssuer, cleanSub, id);
+    await this.sql.execute('UPDATE users SET oidc_issuer = ?, oidc_sub = ? WHERE id = ?', [
+      cleanIssuer,
+      cleanSub,
+      id,
+    ]);
   }
 
   /** Atomically replaces the password hash and revokes all existing sessions (token_version++). */
-  public updateUserPassword(
+  public async updateUserPassword(
     id: string,
     passwordHash: string,
     mustChangePassword: boolean
-  ): DbAuthUser | null {
-    const result = this.db
-      .prepare(
-        `UPDATE users
-         SET password_hash = ?, must_change_password = ?, token_version = token_version + 1
-         WHERE id = ?`
-      )
-      .run(passwordHash, mustChangePassword ? 1 : 0, id);
-    if (asNumber(result.changes, 0) === 0) return null;
-    const row = this.db.prepare('SELECT * FROM users WHERE id = ?').get(id) as
-      | Record<string, unknown>
-      | undefined;
+  ): Promise<DbAuthUser | null> {
+    const result = await this.sql.execute(
+      `UPDATE users
+       SET password_hash = ?, must_change_password = ?, token_version = token_version + 1
+       WHERE id = ?`,
+      [passwordHash, mustChangePassword ? 1 : 0, id]
+    );
+    if (result.changes === 0) return null;
+    const row = await this.sql.queryOne<Record<string, unknown>>(
+      'SELECT * FROM users WHERE id = ?',
+      [id]
+    );
     return row ? this.mapUserRow(row) : null;
   }
 
   /** Activates/deactivates a user and revokes all existing sessions (token_version++). */
-  public setUserActive(id: string, active: boolean): DbAuthUser | null {
-    const result = this.db
-      .prepare('UPDATE users SET active = ?, token_version = token_version + 1 WHERE id = ?')
-      .run(active ? 1 : 0, id);
-    if (asNumber(result.changes, 0) === 0) return null;
-    const row = this.db.prepare('SELECT * FROM users WHERE id = ?').get(id) as
-      | Record<string, unknown>
-      | undefined;
+  public async setUserActive(id: string, active: boolean): Promise<DbAuthUser | null> {
+    const result = await this.sql.execute(
+      'UPDATE users SET active = ?, token_version = token_version + 1 WHERE id = ?',
+      [active ? 1 : 0, id]
+    );
+    if (result.changes === 0) return null;
+    const row = await this.sql.queryOne<Record<string, unknown>>(
+      'SELECT * FROM users WHERE id = ?',
+      [id]
+    );
     return row ? this.mapUserRow(row) : null;
   }
 
   /** Increments token_version (logout / revoke-all) and returns the new version, or -1 if unknown user. */
-  public bumpUserTokenVersion(id: string): number {
-    const row = this.db
-      .prepare('UPDATE users SET token_version = token_version + 1 WHERE id = ? RETURNING token_version')
-      .get(id) as Record<string, unknown> | undefined;
+  public async bumpUserTokenVersion(id: string): Promise<number> {
+    const row = await this.sql.queryOne<Record<string, unknown>>(
+      'UPDATE users SET token_version = token_version + 1 WHERE id = ? RETURNING token_version',
+      [id]
+    );
     return row ? asNumber(row.token_version, 0) : -1;
   }
 
-  public getUserByRole(role: UserRole): DbAuthUser | null {
-    const row = this.db
-      .prepare('SELECT * FROM users WHERE role = ? AND active = 1 ORDER BY created_at ASC LIMIT 1')
-      .get(role) as Record<string, unknown> | undefined;
+  public async getUserByRole(role: UserRole): Promise<DbAuthUser | null> {
+    const row = await this.sql.queryOne<Record<string, unknown>>(
+      'SELECT * FROM users WHERE role = ? AND active = 1 ORDER BY created_at ASC LIMIT 1',
+      [role]
+    );
     if (!row) return null;
     return this.mapUserRow(row);
   }
 
-  public createUser(input: {
+  public async createUser(input: {
     id?: string;
     email: string;
     name: string;
@@ -3283,17 +3512,15 @@ export class ClonerDatabase {
     mustChangePassword?: boolean;
     oidcIssuer?: string;
     oidcSub?: string;
-  }): DbAuthUser {
+  }): Promise<DbAuthUser> {
     const id = input.id ?? createId('usr');
     const createdAt = nowIso();
-    this.db
-      .prepare(
-        `INSERT INTO users (
-          id, email, name, password_hash, role, title, department, active, created_at, last_login_at,
-          must_change_password, token_version, oidc_issuer, oidc_sub
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, 0, ?, ?)`
-      )
-      .run(
+    await this.sql.execute(
+      `INSERT INTO users (
+        id, email, name, password_hash, role, title, department, active, created_at, last_login_at,
+        must_change_password, token_version, oidc_issuer, oidc_sub
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, 0, ?, ?)`,
+      [
         id,
         input.email.trim().toLowerCase(),
         input.name.trim(),
@@ -3305,19 +3532,23 @@ export class ClonerDatabase {
         createdAt,
         input.mustChangePassword ? 1 : 0,
         input.oidcIssuer?.trim() || null,
-        input.oidcSub?.trim() || null
-      );
-    return this.mapUserRow(
-      this.db.prepare('SELECT * FROM users WHERE id = ?').get(id) as Record<string, unknown>
+        input.oidcSub?.trim() || null,
+      ]
     );
+    const row = (await this.sql.queryOne<Record<string, unknown>>(
+      'SELECT * FROM users WHERE id = ?',
+      [id]
+    ))!;
+    return this.mapUserRow(row);
   }
 
-  public updateUserLastLogin(id: string): AuthUser | null {
+  public async updateUserLastLogin(id: string): Promise<AuthUser | null> {
     const ts = nowIso();
-    this.db.prepare('UPDATE users SET last_login_at = ? WHERE id = ?').run(ts, id);
-    const row = this.db.prepare('SELECT * FROM users WHERE id = ?').get(id) as
-      | Record<string, unknown>
-      | undefined;
+    await this.sql.execute('UPDATE users SET last_login_at = ? WHERE id = ?', [ts, id]);
+    const row = await this.sql.queryOne<Record<string, unknown>>(
+      'SELECT * FROM users WHERE id = ?',
+      [id]
+    );
     return row ? this.mapUserRow(row) : null;
   }
 
@@ -3337,14 +3568,15 @@ export class ClonerDatabase {
     };
   }
 
-  public listKnowledgeDocs(agentId: string): AgentKnowledgeDoc[] {
-    const rows = this.db
-      .prepare('SELECT * FROM agent_knowledge_docs WHERE agent_id = ? ORDER BY created_at DESC')
-      .all(agentId) as Array<Record<string, unknown>>;
+  public async listKnowledgeDocs(agentId: string): Promise<AgentKnowledgeDoc[]> {
+    const rows = await this.sql.queryAll<Record<string, unknown>>(
+      'SELECT * FROM agent_knowledge_docs WHERE agent_id = ? ORDER BY created_at DESC',
+      [agentId]
+    );
     return rows.map((row) => this.mapKnowledgeRow(row));
   }
 
-  public addKnowledgeDoc(input: {
+  public async addKnowledgeDoc(input: {
     id?: string;
     agentId: string;
     title: string;
@@ -3352,18 +3584,16 @@ export class ClonerDatabase {
     content: string;
     chunkCount: number;
     createdBy: string;
-  }): AgentKnowledgeDoc {
+  }): Promise<AgentKnowledgeDoc> {
     const id = input.id ?? createId('kdoc');
     const createdAt = nowIso();
     const content = input.content.trim();
     const sizeBytes = Buffer.byteLength(content, 'utf8');
-    this.db
-      .prepare(
-        `INSERT INTO agent_knowledge_docs (
-          id, agent_id, title, source_type, content, chunk_count, size_bytes, created_by, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      )
-      .run(
+    await this.sql.execute(
+      `INSERT INTO agent_knowledge_docs (
+        id, agent_id, title, source_type, content, chunk_count, size_bytes, created_by, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
         id,
         input.agentId,
         input.title.trim(),
@@ -3372,23 +3602,26 @@ export class ClonerDatabase {
         Math.max(1, Math.round(input.chunkCount)),
         sizeBytes,
         input.createdBy,
-        createdAt
-      );
-    const row = this.db.prepare('SELECT * FROM agent_knowledge_docs WHERE id = ?').get(id) as Record<
-      string,
-      unknown
-    >;
+        createdAt,
+      ]
+    );
+    const row = (await this.sql.queryOne<Record<string, unknown>>(
+      'SELECT * FROM agent_knowledge_docs WHERE id = ?',
+      [id]
+    ))!;
     return this.mapKnowledgeRow(row);
   }
 
-  public deleteKnowledgeDoc(agentId: string, docId: string): boolean {
-    const existing = this.db
-      .prepare('SELECT id FROM agent_knowledge_docs WHERE id = ? AND agent_id = ?')
-      .get(docId, agentId);
+  public async deleteKnowledgeDoc(agentId: string, docId: string): Promise<boolean> {
+    const existing = await this.sql.queryOne(
+      'SELECT id FROM agent_knowledge_docs WHERE id = ? AND agent_id = ?',
+      [docId, agentId]
+    );
     if (!existing) return false;
-    this.db
-      .prepare('DELETE FROM agent_knowledge_docs WHERE id = ? AND agent_id = ?')
-      .run(docId, agentId);
+    await this.sql.execute('DELETE FROM agent_knowledge_docs WHERE id = ? AND agent_id = ?', [
+      docId,
+      agentId,
+    ]);
     return true;
   }
 
@@ -3406,65 +3639,67 @@ export class ClonerDatabase {
     };
   }
 
-  public listAgentMemories(agentId: string): AgentMemoryItem[] {
-    const rows = this.db
-      .prepare('SELECT * FROM agent_memories WHERE agent_id = ? ORDER BY updated_at DESC')
-      .all(agentId) as Array<Record<string, unknown>>;
+  public async listAgentMemories(agentId: string): Promise<AgentMemoryItem[]> {
+    const rows = await this.sql.queryAll<Record<string, unknown>>(
+      'SELECT * FROM agent_memories WHERE agent_id = ? ORDER BY updated_at DESC',
+      [agentId]
+    );
     return rows.map((row) => this.mapMemoryRow(row));
   }
 
-  public upsertAgentMemory(input: {
+  public async upsertAgentMemory(input: {
     agentId: string;
     key: string;
     value: string;
     kind: AgentMemoryItem['kind'];
     updatedBy: string;
-  }): AgentMemoryItem {
+  }): Promise<AgentMemoryItem> {
     const key = input.key.trim();
     const value = input.value.trim();
     const updatedAt = nowIso();
-    const existing = this.db
-      .prepare('SELECT id FROM agent_memories WHERE agent_id = ? AND mem_key = ?')
-      .get(input.agentId, key) as Record<string, unknown> | undefined;
+    const existing = await this.sql.queryOne<Record<string, unknown>>(
+      'SELECT id FROM agent_memories WHERE agent_id = ? AND mem_key = ?',
+      [input.agentId, key]
+    );
 
     if (existing) {
       const id = asString(existing.id);
-      this.db
-        .prepare(
-          `UPDATE agent_memories
-           SET mem_value = ?, kind = ?, updated_by = ?, updated_at = ?
-           WHERE id = ?`
-        )
-        .run(value, input.kind, input.updatedBy, updatedAt, id);
-      const row = this.db.prepare('SELECT * FROM agent_memories WHERE id = ?').get(id) as Record<
-        string,
-        unknown
-      >;
+      await this.sql.execute(
+        `UPDATE agent_memories
+         SET mem_value = ?, kind = ?, updated_by = ?, updated_at = ?
+         WHERE id = ?`,
+        [value, input.kind, input.updatedBy, updatedAt, id]
+      );
+      const row = (await this.sql.queryOne<Record<string, unknown>>(
+        'SELECT * FROM agent_memories WHERE id = ?',
+        [id]
+      ))!;
       return this.mapMemoryRow(row);
     }
 
     const id = createId('mem');
-    this.db
-      .prepare(
-        `INSERT INTO agent_memories (id, agent_id, mem_key, mem_value, kind, updated_by, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`
-      )
-      .run(id, input.agentId, key, value, input.kind, input.updatedBy, updatedAt);
-    const row = this.db.prepare('SELECT * FROM agent_memories WHERE id = ?').get(id) as Record<
-      string,
-      unknown
-    >;
+    await this.sql.execute(
+      `INSERT INTO agent_memories (id, agent_id, mem_key, mem_value, kind, updated_by, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      [id, input.agentId, key, value, input.kind, input.updatedBy, updatedAt]
+    );
+    const row = (await this.sql.queryOne<Record<string, unknown>>(
+      'SELECT * FROM agent_memories WHERE id = ?',
+      [id]
+    ))!;
     return this.mapMemoryRow(row);
   }
 
-  public deleteAgentMemory(agentId: string, memoryId: string): boolean {
-    const existing = this.db
-      .prepare('SELECT id FROM agent_memories WHERE id = ? AND agent_id = ?')
-      .get(memoryId, agentId);
+  public async deleteAgentMemory(agentId: string, memoryId: string): Promise<boolean> {
+    const existing = await this.sql.queryOne(
+      'SELECT id FROM agent_memories WHERE id = ? AND agent_id = ?',
+      [memoryId, agentId]
+    );
     if (!existing) return false;
-    this.db
-      .prepare('DELETE FROM agent_memories WHERE id = ? AND agent_id = ?')
-      .run(memoryId, agentId);
+    await this.sql.execute('DELETE FROM agent_memories WHERE id = ? AND agent_id = ?', [
+      memoryId,
+      agentId,
+    ]);
     return true;
   }
 
@@ -3487,39 +3722,36 @@ export class ClonerDatabase {
     };
   }
 
-  public listChatMessages(agentId: string, limit = 200): AgentChatMessage[] {
+  public async listChatMessages(agentId: string, limit = 200): Promise<AgentChatMessage[]> {
     const safeLimit = Math.max(1, Math.min(500, Math.round(limit)));
-    const rows = this.db
-      .prepare(
-        `SELECT * FROM (
-           SELECT * FROM agent_chat_messages
-           WHERE agent_id = ?
-           ORDER BY created_at DESC, rowid DESC
-           LIMIT ?
-         ) sub
-         ORDER BY created_at ASC, rowid ASC`
-      )
-      .all(agentId, safeLimit) as Array<Record<string, unknown>>;
+    const rows = await this.sql.queryAll<Record<string, unknown>>(
+      `SELECT * FROM (
+         SELECT * FROM agent_chat_messages
+         WHERE agent_id = ?
+         ORDER BY created_at DESC, id DESC
+         LIMIT ?
+       ) sub
+       ORDER BY created_at ASC, id ASC`,
+      [agentId, safeLimit]
+    );
     return rows.map((row) => this.mapChatMessageRow(row));
   }
 
-  public addChatMessage(input: {
+  public async addChatMessage(input: {
     agentId: string;
     role: 'user' | 'assistant';
     content: string;
     citations?: AgentChatCitation[];
     triggeredRunId?: string;
     memoryUpdates?: string[];
-  }): AgentChatMessage {
+  }): Promise<AgentChatMessage> {
     const id = createId('msg');
     const createdAt = nowIso();
-    this.db
-      .prepare(
-        `INSERT INTO agent_chat_messages (
-          id, agent_id, role, content, citations_json, triggered_run_id, memory_updates_json, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-      )
-      .run(
+    await this.sql.execute(
+      `INSERT INTO agent_chat_messages (
+        id, agent_id, role, content, citations_json, triggered_run_id, memory_updates_json, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
         id,
         input.agentId,
         input.role,
@@ -3529,25 +3761,27 @@ export class ClonerDatabase {
         input.memoryUpdates && input.memoryUpdates.length > 0
           ? JSON.stringify(input.memoryUpdates)
           : null,
-        createdAt
-      );
-    const row = this.db.prepare('SELECT * FROM agent_chat_messages WHERE id = ?').get(id) as Record<
-      string,
-      unknown
-    >;
+        createdAt,
+      ]
+    );
+    const row = (await this.sql.queryOne<Record<string, unknown>>(
+      'SELECT * FROM agent_chat_messages WHERE id = ?',
+      [id]
+    ))!;
     return this.mapChatMessageRow(row);
   }
 
-  public clearChatHistory(agentId: string): void {
-    this.db.prepare('DELETE FROM agent_chat_messages WHERE agent_id = ?').run(agentId);
+  public async clearChatHistory(agentId: string): Promise<void> {
+    await this.sql.execute('DELETE FROM agent_chat_messages WHERE agent_id = ?', [agentId]);
   }
 
   // ==================== AGENT SIGNED WEBHOOKS & SCHEDULER STATE ====================
 
-  public getWebhookConfig(agentId: string): WebhookConfigInfo {
-    const row = this.db
-      .prepare('SELECT * FROM agent_webhooks WHERE agent_id = ?')
-      .get(agentId) as Record<string, unknown> | undefined;
+  public async getWebhookConfig(agentId: string): Promise<WebhookConfigInfo> {
+    const row = await this.sql.queryOne<Record<string, unknown>>(
+      'SELECT * FROM agent_webhooks WHERE agent_id = ?',
+      [agentId]
+    );
 
     if (!row) {
       return {
@@ -3570,21 +3804,23 @@ export class ClonerDatabase {
     };
   }
 
-  public getWebhookSecretDecrypted(agentId: string): string | undefined {
-    const row = this.db
-      .prepare('SELECT secret_encrypted FROM agent_webhooks WHERE agent_id = ?')
-      .get(agentId) as Record<string, unknown> | undefined;
+  public async getWebhookSecretDecrypted(agentId: string): Promise<string | undefined> {
+    const row = await this.sql.queryOne<Record<string, unknown>>(
+      'SELECT secret_encrypted FROM agent_webhooks WHERE agent_id = ?',
+      [agentId]
+    );
     return decryptSecret(asOptionalString(row?.secret_encrypted));
   }
 
-  public upsertWebhookConfig(
+  public async upsertWebhookConfig(
     agentId: string,
     patch: { enabled?: boolean; plainSecret?: string }
-  ): WebhookConfigInfo {
-    return this.transaction(() => {
-      const existing = this.db
-        .prepare('SELECT * FROM agent_webhooks WHERE agent_id = ?')
-        .get(agentId) as Record<string, unknown> | undefined;
+  ): Promise<WebhookConfigInfo> {
+    return this.transaction(async () => {
+      const existing = await this.sql.queryOne<Record<string, unknown>>(
+        'SELECT * FROM agent_webhooks WHERE agent_id = ?',
+        [agentId]
+      );
 
       const ts = nowIso();
       const nextEnabled =
@@ -3605,36 +3841,33 @@ export class ClonerDatabase {
           : (asOptionalString(existing?.secret_preview) ?? null);
 
       if (existing) {
-        this.db
-          .prepare(
-            `UPDATE agent_webhooks
-             SET enabled = ?, secret_encrypted = ?, secret_preview = ?, updated_at = ?
-             WHERE agent_id = ?`
-          )
-          .run(nextEnabled, nextEncrypted, nextPreview, ts, agentId);
+        await this.sql.execute(
+          `UPDATE agent_webhooks
+           SET enabled = ?, secret_encrypted = ?, secret_preview = ?, updated_at = ?
+           WHERE agent_id = ?`,
+          [nextEnabled, nextEncrypted, nextPreview, ts, agentId]
+        );
       } else {
-        this.db
-          .prepare(
-            `INSERT INTO agent_webhooks (
-              agent_id, enabled, secret_encrypted, secret_preview, last_triggered_at, trigger_count, updated_at
-            ) VALUES (?, ?, ?, ?, NULL, 0, ?)`
-          )
-          .run(agentId, nextEnabled, nextEncrypted, nextPreview, ts);
+        await this.sql.execute(
+          `INSERT INTO agent_webhooks (
+            agent_id, enabled, secret_encrypted, secret_preview, last_triggered_at, trigger_count, updated_at
+          ) VALUES (?, ?, ?, ?, NULL, 0, ?)`,
+          [agentId, nextEnabled, nextEncrypted, nextPreview, ts]
+        );
       }
 
       return this.getWebhookConfig(agentId);
     });
   }
 
-  public recordWebhookTrigger(agentId: string): WebhookConfigInfo {
+  public async recordWebhookTrigger(agentId: string): Promise<WebhookConfigInfo> {
     const ts = nowIso();
-    this.db
-      .prepare(
-        `UPDATE agent_webhooks
-         SET last_triggered_at = ?, trigger_count = trigger_count + 1, updated_at = ?
-         WHERE agent_id = ?`
-      )
-      .run(ts, ts, agentId);
+    await this.sql.execute(
+      `UPDATE agent_webhooks
+       SET last_triggered_at = ?, trigger_count = trigger_count + 1, updated_at = ?
+       WHERE agent_id = ?`,
+      [ts, ts, agentId]
+    );
     return this.getWebhookConfig(agentId);
   }
 
@@ -3642,23 +3875,23 @@ export class ClonerDatabase {
    * DB-backed webhook replay protection. Returns true if the nonce is fresh and recorded,
    * or false if an unexpired matching nonce already exists (replay detected).
    */
-  public recordWebhookNonce(
+  public async recordWebhookNonce(
     agentId: string,
     nonce: string,
     ttlMs: number,
     nowMs = Date.now()
-  ): boolean {
-    return this.transaction(() => {
+  ): Promise<boolean> {
+    return this.transaction(async () => {
       const nowStr = new Date(nowMs).toISOString();
       const expiresStr = new Date(nowMs + Math.max(1_000, ttlMs)).toISOString();
-      this.db.prepare('DELETE FROM webhook_nonces WHERE expires_at <= ?').run(nowStr);
-      const res = this.db
-        .prepare(
-          `INSERT OR IGNORE INTO webhook_nonces (agent_id, nonce, expires_at)
-           VALUES (?, ?, ?)`
-        )
-        .run(agentId, nonce, expiresStr);
-      return asNumber(res.changes, 0) === 1;
+      await this.sql.execute('DELETE FROM webhook_nonces WHERE expires_at <= ?', [nowStr]);
+      const res = await this.sql.execute(
+        `INSERT INTO webhook_nonces (agent_id, nonce, expires_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT (agent_id, nonce) DO NOTHING`,
+        [agentId, nonce, expiresStr]
+      );
+      return res.changes === 1;
     });
   }
 
@@ -3666,34 +3899,38 @@ export class ClonerDatabase {
    * Persists a cron fire claim for `(agentId, minuteKey)` so restarts or multiple nodes
    * never double-fire the same scheduled minute. Returns true if claimed by this caller.
    */
-  public claimSchedulerFire(agentId: string, minuteKey: string, firedAtIso: string): boolean {
-    return this.transaction(() => {
+  public async claimSchedulerFire(
+    agentId: string,
+    minuteKey: string,
+    firedAtIso: string
+  ): Promise<boolean> {
+    return this.transaction(async () => {
       const pruneCutoff = new Date(Date.now() - 7 * 24 * 60 * 60_000).toISOString();
-      this.db.prepare('DELETE FROM scheduler_fires WHERE fired_at < ?').run(pruneCutoff);
-      const res = this.db
-        .prepare(
-          `INSERT OR IGNORE INTO scheduler_fires (agent_id, minute_key, fired_at)
-           VALUES (?, ?, ?)`
-        )
-        .run(agentId, minuteKey, firedAtIso);
-      return asNumber(res.changes, 0) === 1;
+      await this.sql.execute('DELETE FROM scheduler_fires WHERE fired_at < ?', [pruneCutoff]);
+      const res = await this.sql.execute(
+        `INSERT INTO scheduler_fires (agent_id, minute_key, fired_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT (agent_id, minute_key) DO NOTHING`,
+        [agentId, minuteKey, firedAtIso]
+      );
+      return res.changes === 1;
     });
   }
 
-  public recordManualSchedulerFire(agentId: string, firedAtIso: string): void {
+  public async recordManualSchedulerFire(agentId: string, firedAtIso: string): Promise<void> {
     const key = `manual:${firedAtIso}:${createId('sf')}`;
-    this.db
-      .prepare(
-        `INSERT OR IGNORE INTO scheduler_fires (agent_id, minute_key, fired_at)
-         VALUES (?, ?, ?)`
-      )
-      .run(agentId, key, firedAtIso);
+    await this.sql.execute(
+      `INSERT INTO scheduler_fires (agent_id, minute_key, fired_at)
+       VALUES (?, ?, ?)
+       ON CONFLICT (agent_id, minute_key) DO NOTHING`,
+      [agentId, key, firedAtIso]
+    );
   }
 
-  public getLastSchedulerFires(): Map<string, string> {
-    const rows = this.db
-      .prepare('SELECT agent_id, MAX(fired_at) AS last_fired_at FROM scheduler_fires GROUP BY agent_id')
-      .all() as Array<Record<string, unknown>>;
+  public async getLastSchedulerFires(): Promise<Map<string, string>> {
+    const rows = await this.sql.queryAll<Record<string, unknown>>(
+      'SELECT agent_id, MAX(fired_at) AS last_fired_at FROM scheduler_fires GROUP BY agent_id'
+    );
     const map = new Map<string, string>();
     for (const r of rows) {
       const id = asOptionalString(r.agent_id);
@@ -3726,19 +3963,18 @@ export class ClonerDatabase {
    * Reaps expired worker leases: re-queues jobs with remaining attempts or permanently
    * fails jobs that exhausted `max_attempts` (and fails any run waiting on them).
    */
-  public reapExpiredWorkerJobs(nowMs = Date.now()): {
+  public async reapExpiredWorkerJobs(nowMs = Date.now()): Promise<{
     requeuedIds: string[];
     failedJobs: DesktopWorkerJob[];
-  } {
-    return this.transaction(() => {
+  }> {
+    return this.transaction(async () => {
       const nowStr = new Date(nowMs).toISOString();
-      const expiredRows = this.db
-        .prepare(
-          `SELECT * FROM desktop_worker_jobs
-           WHERE status = 'claimed' AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?
-           ORDER BY created_at ASC, rowid ASC`
-        )
-        .all(nowStr) as Array<Record<string, unknown>>;
+      const expiredRows = await this.sql.queryAll<Record<string, unknown>>(
+        `SELECT * FROM desktop_worker_jobs
+         WHERE status = 'claimed' AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?
+         ORDER BY created_at ASC, id ASC`,
+        [nowStr]
+      );
 
       const requeuedIds: string[] = [];
       const failedJobs: DesktopWorkerJob[] = [];
@@ -3750,24 +3986,22 @@ export class ClonerDatabase {
 
         if (attempts >= maxAttempts) {
           const reason = `Worker lease expired after ${attempts}/${maxAttempts} attempt(s); job permanently failed.`;
-          this.db
-            .prepare(
-              `UPDATE desktop_worker_jobs
-               SET status = 'failed', completed_at = ?, lease_expires_at = NULL,
-                   last_error = ?, output = COALESCE(output, ?)
-               WHERE id = ? AND status = 'claimed'`
-            )
-            .run(nowStr, reason, reason, id);
+          await this.sql.execute(
+            `UPDATE desktop_worker_jobs
+             SET status = 'failed', completed_at = ?, lease_expires_at = NULL,
+                 last_error = ?, output = COALESCE(output, ?)
+             WHERE id = ? AND status = 'claimed'`,
+            [nowStr, reason, reason, id]
+          );
 
-          const updated = this.getWorkerJob(id);
+          const updated = await this.getWorkerJob(id);
           if (updated) failedJobs.push(updated);
 
           // Fail any run actively waiting on this permanently-failed job
-          const waitingRunRow = this.db
-            .prepare(
-              `SELECT * FROM agent_runs WHERE waiting_job_id = ? AND status = 'running' LIMIT 1`
-            )
-            .get(id) as Record<string, unknown> | undefined;
+          const waitingRunRow = await this.sql.queryOne<Record<string, unknown>>(
+            `SELECT * FROM agent_runs WHERE waiting_job_id = ? AND status = 'running' LIMIT 1`,
+            [id]
+          );
           if (waitingRunRow) {
             const run = this.mapRunRow(waitingRunRow);
             const updatedSteps = run.steps.map((s) =>
@@ -3780,24 +4014,22 @@ export class ClonerDatabase {
                   }
                 : s
             );
-            this.db
-              .prepare(
-                `UPDATE agent_runs
-                 SET status = 'failed', steps_json = ?, summary = ?, waiting_job_id = NULL, finished_at = ?
-                 WHERE id = ?`
-              )
-              .run(JSON.stringify(updatedSteps), reason, nowStr, run.id);
+            await this.sql.execute(
+              `UPDATE agent_runs
+               SET status = 'failed', steps_json = ?, summary = ?, waiting_job_id = NULL, finished_at = ?
+               WHERE id = ?`,
+              [JSON.stringify(updatedSteps), reason, nowStr, run.id]
+            );
           }
         } else {
           const reason = `Worker lease expired on attempt ${attempts}/${maxAttempts}; re-queued for retry.`;
-          this.db
-            .prepare(
-              `UPDATE desktop_worker_jobs
-               SET status = 'queued', worker_id = NULL, claimed_at = NULL,
-                   lease_expires_at = NULL, last_error = ?
-               WHERE id = ? AND status = 'claimed'`
-            )
-            .run(reason, id);
+          await this.sql.execute(
+            `UPDATE desktop_worker_jobs
+             SET status = 'queued', worker_id = NULL, claimed_at = NULL,
+                 lease_expires_at = NULL, last_error = ?
+             WHERE id = ? AND status = 'claimed'`,
+            [reason, id]
+          );
           requeuedIds.push(id);
         }
       }
@@ -3806,12 +4038,12 @@ export class ClonerDatabase {
     });
   }
 
-  public listWorkerJobs(
+  public async listWorkerJobs(
     filter?:
       | DesktopWorkerJob['status']
       | { status?: DesktopWorkerJob['status']; runId?: string; limit?: number }
-  ): DesktopWorkerJob[] {
-    this.reapExpiredWorkerJobs();
+  ): Promise<DesktopWorkerJob[]> {
+    await this.reapExpiredWorkerJobs();
 
     const status = typeof filter === 'string' ? filter : filter?.status;
     const runId = typeof filter === 'object' ? filter?.runId?.trim() : undefined;
@@ -3834,34 +4066,33 @@ export class ClonerDatabase {
     params.push(safeLimit);
 
     // FIFO ordering so older queued jobs are never starved
-    const rows = this.db
-      .prepare(
-        `SELECT * FROM desktop_worker_jobs ${whereSql} ORDER BY created_at ASC, rowid ASC LIMIT ?`
-      )
-      .all(...params) as Array<Record<string, unknown>>;
+    const rows = await this.sql.queryAll<Record<string, unknown>>(
+      `SELECT * FROM desktop_worker_jobs ${whereSql} ORDER BY created_at ASC, id ASC LIMIT ?`,
+      params
+    );
 
     return rows.map((row) => this.mapWorkerJobRow(row));
   }
 
-  public getWorkerJob(id: string): DesktopWorkerJob | null {
-    const row = this.db.prepare('SELECT * FROM desktop_worker_jobs WHERE id = ?').get(id) as
-      | Record<string, unknown>
-      | undefined;
+  public async getWorkerJob(id: string): Promise<DesktopWorkerJob | null> {
+    const row = await this.sql.queryOne<Record<string, unknown>>(
+      'SELECT * FROM desktop_worker_jobs WHERE id = ?',
+      [id]
+    );
     return row ? this.mapWorkerJobRow(row) : null;
   }
 
-  public getWorkerJobMetadata(id: string): {
+  public async getWorkerJobMetadata(id: string): Promise<{
     claimedAt?: string;
     leaseExpiresAt?: string;
     attempts: number;
     maxAttempts: number;
     lastError?: string;
-  } | null {
-    const row = this.db
-      .prepare(
-        'SELECT claimed_at, lease_expires_at, attempts, max_attempts, last_error FROM desktop_worker_jobs WHERE id = ?'
-      )
-      .get(id) as Record<string, unknown> | undefined;
+  } | null> {
+    const row = await this.sql.queryOne<Record<string, unknown>>(
+      'SELECT claimed_at, lease_expires_at, attempts, max_attempts, last_error FROM desktop_worker_jobs WHERE id = ?',
+      [id]
+    );
     if (!row) return null;
     return {
       claimedAt: asOptionalString(row.claimed_at),
@@ -3872,7 +4103,7 @@ export class ClonerDatabase {
     };
   }
 
-  public createWorkerJob(input: {
+  public async createWorkerJob(input: {
     agentId: string;
     runId: string;
     stepId: string;
@@ -3880,18 +4111,16 @@ export class ClonerDatabase {
     targetApp: string;
     actionScript: string;
     maxAttempts?: number;
-  }): DesktopWorkerJob {
+  }): Promise<DesktopWorkerJob> {
     const id = createId('wjob');
     const createdAt = nowIso();
     const maxAttempts = Math.max(1, Math.min(10, Math.round(input.maxAttempts ?? 3)));
-    this.db
-      .prepare(
-        `INSERT INTO desktop_worker_jobs (
-          id, agent_id, run_id, step_id, platform, target_app, action_script,
-          status, attempts, max_attempts, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', 0, ?, ?)`
-      )
-      .run(
+    await this.sql.execute(
+      `INSERT INTO desktop_worker_jobs (
+        id, agent_id, run_id, step_id, platform, target_app, action_script,
+        status, attempts, max_attempts, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', 0, ?, ?)`,
+      [
         id,
         input.agentId,
         input.runId,
@@ -3900,24 +4129,25 @@ export class ClonerDatabase {
         input.targetApp,
         input.actionScript,
         maxAttempts,
-        createdAt
-      );
-    return this.getWorkerJob(id)!;
+        createdAt,
+      ]
+    );
+    return (await this.getWorkerJob(id))!;
   }
 
   /**
    * Atomically claims a `queued` job with a lease. Returns `conflict` if already
    * claimed, completed, or failed (caller responds HTTP 409).
    */
-  public claimWorkerJob(
+  public async claimWorkerJob(
     id: string,
     workerId: string,
     leaseMs = DEFAULT_WORKER_LEASE_MS
-  ): ClaimWorkerJobResult {
-    return this.transaction(() => {
-      this.reapExpiredWorkerJobs();
+  ): Promise<ClaimWorkerJobResult> {
+    return this.transaction(async () => {
+      await this.reapExpiredWorkerJobs();
 
-      const existing = this.getWorkerJob(id);
+      const existing = await this.getWorkerJob(id);
       if (!existing) return { outcome: 'not_found' };
 
       const cleanWorker = workerId.trim();
@@ -3925,17 +4155,16 @@ export class ClonerDatabase {
       const claimedAt = new Date(nowMs).toISOString();
       const leaseExpiresAt = new Date(nowMs + Math.max(1_000, leaseMs)).toISOString();
 
-      const res = this.db
-        .prepare(
-          `UPDATE desktop_worker_jobs
-           SET status = 'claimed', worker_id = ?, claimed_at = ?, lease_expires_at = ?,
-               attempts = attempts + 1
-           WHERE id = ? AND status = 'queued'`
-        )
-        .run(cleanWorker, claimedAt, leaseExpiresAt, id);
+      const res = await this.sql.execute(
+        `UPDATE desktop_worker_jobs
+         SET status = 'claimed', worker_id = ?, claimed_at = ?, lease_expires_at = ?,
+             attempts = attempts + 1
+         WHERE id = ? AND status = 'queued'`,
+        [cleanWorker, claimedAt, leaseExpiresAt, id]
+      );
 
-      if (asNumber(res.changes, 0) !== 1) {
-        const current = this.getWorkerJob(id)!;
+      if (res.changes !== 1) {
+        const current = (await this.getWorkerJob(id))!;
         return {
           outcome: 'conflict',
           reason: `Job ${id} cannot be claimed because its status is "${current.status}"${
@@ -3945,32 +4174,31 @@ export class ClonerDatabase {
         };
       }
 
-      return { outcome: 'claimed', job: this.getWorkerJob(id)! };
+      return { outcome: 'claimed', job: (await this.getWorkerJob(id))! };
     });
   }
 
   /** Renews the lease on a currently claimed job, only for the worker that claimed it. */
-  public heartbeatWorkerJob(
+  public async heartbeatWorkerJob(
     id: string,
     workerId: string,
     leaseMs = DEFAULT_WORKER_LEASE_MS
-  ): ClaimWorkerJobResult {
-    return this.transaction(() => {
-      const existing = this.getWorkerJob(id);
+  ): Promise<ClaimWorkerJobResult> {
+    return this.transaction(async () => {
+      const existing = await this.getWorkerJob(id);
       if (!existing) return { outcome: 'not_found' };
 
       const cleanWorker = workerId.trim();
       const leaseExpiresAt = new Date(Date.now() + Math.max(1_000, leaseMs)).toISOString();
-      const res = this.db
-        .prepare(
-          `UPDATE desktop_worker_jobs
-           SET lease_expires_at = ?
-           WHERE id = ? AND status = 'claimed' AND worker_id = ?`
-        )
-        .run(leaseExpiresAt, id, cleanWorker);
+      const res = await this.sql.execute(
+        `UPDATE desktop_worker_jobs
+         SET lease_expires_at = ?
+         WHERE id = ? AND status = 'claimed' AND worker_id = ?`,
+        [leaseExpiresAt, id, cleanWorker]
+      );
 
-      if (asNumber(res.changes, 0) !== 1) {
-        const current = this.getWorkerJob(id)!;
+      if (res.changes !== 1) {
+        const current = (await this.getWorkerJob(id))!;
         return {
           outcome: 'conflict',
           reason: `Cannot renew lease on job ${id} (status="${current.status}", owner="${current.workerId ?? 'none'}").`,
@@ -3978,7 +4206,7 @@ export class ClonerDatabase {
         };
       }
 
-      return { outcome: 'claimed', job: this.getWorkerJob(id)! };
+      return { outcome: 'claimed', job: (await this.getWorkerJob(id))! };
     });
   }
 
@@ -3987,12 +4215,12 @@ export class ClonerDatabase {
    * Re-submitting the identical terminal status from the same worker is idempotent.
    * All other state/owner mismatches return `conflict` (HTTP 409).
    */
-  public completeWorkerJob(
+  public async completeWorkerJob(
     id: string,
     input: { status: 'completed' | 'failed'; output?: string; workerId?: string }
-  ): CompleteWorkerJobResult {
-    return this.transaction(() => {
-      const existing = this.getWorkerJob(id);
+  ): Promise<CompleteWorkerJobResult> {
+    return this.transaction(async () => {
+      const existing = await this.getWorkerJob(id);
       if (!existing) return { outcome: 'not_found' };
 
       const cleanWorker = input.workerId?.trim() ?? '';
@@ -4034,16 +4262,15 @@ export class ClonerDatabase {
       const completedAt = nowIso();
       const lastError =
         input.status === 'failed' ? (input.output?.slice(0, 500) ?? 'Worker reported failure') : null;
-      const res = this.db
-        .prepare(
-          `UPDATE desktop_worker_jobs
-           SET status = ?, output = ?, completed_at = ?, lease_expires_at = NULL, last_error = ?
-           WHERE id = ? AND status = 'claimed' AND worker_id = ?`
-        )
-        .run(input.status, input.output ?? null, completedAt, lastError, id, cleanWorker);
+      const res = await this.sql.execute(
+        `UPDATE desktop_worker_jobs
+         SET status = ?, output = ?, completed_at = ?, lease_expires_at = NULL, last_error = ?
+         WHERE id = ? AND status = 'claimed' AND worker_id = ?`,
+        [input.status, input.output ?? null, completedAt, lastError, id, cleanWorker]
+      );
 
-      if (asNumber(res.changes, 0) !== 1) {
-        const current = this.getWorkerJob(id)!;
+      if (res.changes !== 1) {
+        const current = (await this.getWorkerJob(id))!;
         return {
           outcome: 'conflict',
           reason: `Job ${id} changed state concurrently while submitting result.`,
@@ -4051,24 +4278,23 @@ export class ClonerDatabase {
         };
       }
 
-      return { outcome: 'completed', job: this.getWorkerJob(id)!, idempotent: false };
+      return { outcome: 'completed', job: (await this.getWorkerJob(id))!, idempotent: false };
     });
   }
 
-  public getWorkerQueueStats(): WorkerQueueStats {
+  public async getWorkerQueueStats(): Promise<WorkerQueueStats> {
     const nowStr = nowIso();
-    const row = this.db
-      .prepare(
-        `SELECT
-           COUNT(*) AS total,
-           SUM(CASE WHEN status = 'queued' THEN 1 ELSE 0 END) AS queued,
-           SUM(CASE WHEN status = 'claimed' THEN 1 ELSE 0 END) AS claimed,
-           SUM(CASE WHEN status = 'claimed' AND lease_expires_at IS NOT NULL AND lease_expires_at <= ? THEN 1 ELSE 0 END) AS expired_leases,
-           SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed,
-           SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END) AS completed
-         FROM desktop_worker_jobs`
-      )
-      .get(nowStr) as Record<string, unknown> | undefined;
+    const row = await this.sql.queryOne<Record<string, unknown>>(
+      `SELECT
+         COUNT(*) AS total,
+         SUM(CASE WHEN status = 'queued' THEN 1 ELSE 0 END) AS queued,
+         SUM(CASE WHEN status = 'claimed' THEN 1 ELSE 0 END) AS claimed,
+         SUM(CASE WHEN status = 'claimed' AND lease_expires_at IS NOT NULL AND lease_expires_at <= ? THEN 1 ELSE 0 END) AS expired_leases,
+         SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed,
+         SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END) AS completed
+       FROM desktop_worker_jobs`,
+      [nowStr]
+    );
 
     return {
       total: asNumber(row?.total, 0),
@@ -4079,7 +4305,269 @@ export class ClonerDatabase {
       completed: asNumber(row?.completed, 0),
     };
   }
+
+  // ==================== DEDICATED WORKER API TOKENS ====================
+
+  private mapWorkerTokenRow(row: Record<string, unknown>): WorkerTokenSummary {
+    return {
+      id: asString(row.id),
+      name: asString(row.name),
+      workerIdPrefix: asOptionalString(row.worker_id_prefix),
+      tokenPrefix: asString(row.token_prefix),
+      scopes: parseJson<string[]>(row.scopes_json, ['worker:jobs']),
+      createdBy: asString(row.created_by),
+      createdAt: asString(row.created_at),
+      lastUsedAt: asOptionalString(row.last_used_at),
+      expiresAt: asOptionalString(row.expires_at),
+      revokedAt: asOptionalString(row.revoked_at),
+    };
+  }
+
+  public async createWorkerToken(input: {
+    name: string;
+    workerIdPrefix?: string;
+    tokenHash: string;
+    tokenPrefix: string;
+    scopes?: string[];
+    createdBy: string;
+    expiresAt?: string;
+  }): Promise<WorkerTokenSummary> {
+    const id = createId('wktok');
+    const createdAt = nowIso();
+    const scopes = input.scopes && input.scopes.length > 0 ? input.scopes : ['worker:jobs'];
+    const cleanPrefix = input.workerIdPrefix?.trim() || null;
+
+    await this.sql.execute(
+      `INSERT INTO worker_tokens (
+        id, name, worker_id_prefix, token_hash, token_prefix, scopes_json,
+        created_by, created_at, expires_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        id,
+        input.name.trim(),
+        cleanPrefix,
+        input.tokenHash,
+        input.tokenPrefix,
+        JSON.stringify(scopes),
+        input.createdBy,
+        createdAt,
+        input.expiresAt ?? null,
+      ]
+    );
+
+    return (await this.getWorkerToken(id))!;
+  }
+
+  public async getWorkerToken(id: string): Promise<WorkerTokenSummary | null> {
+    const row = await this.sql.queryOne<Record<string, unknown>>(
+      `SELECT id, name, worker_id_prefix, token_prefix, scopes_json,
+              created_by, created_at, last_used_at, expires_at, revoked_at
+       FROM worker_tokens WHERE id = ?`,
+      [id]
+    );
+    return row ? this.mapWorkerTokenRow(row) : null;
+  }
+
+  public async listWorkerTokens(): Promise<WorkerTokenSummary[]> {
+    const rows = await this.sql.queryAll<Record<string, unknown>>(
+      `SELECT id, name, worker_id_prefix, token_prefix, scopes_json,
+              created_by, created_at, last_used_at, expires_at, revoked_at
+       FROM worker_tokens
+       ORDER BY created_at DESC, id DESC`
+    );
+    return rows.map((row) => this.mapWorkerTokenRow(row));
+  }
+
+  public async verifyWorkerToken(
+    plaintextToken: string,
+    nowMs = Date.now()
+  ): Promise<WorkerTokenSummary | null> {
+    const trimmed = plaintextToken.trim();
+    if (!trimmed.startsWith('efw_') || trimmed.length < 16) {
+      return null;
+    }
+
+    const digestHex = crypto.createHash('sha256').update(trimmed, 'utf8').digest('hex');
+    const row = await this.sql.queryOne<Record<string, unknown>>(
+      'SELECT * FROM worker_tokens WHERE token_hash = ?',
+      [digestHex]
+    );
+    if (!row) return null;
+
+    const storedHash = asString(row.token_hash);
+    const a = Buffer.from(digestHex, 'utf8');
+    const b = Buffer.from(storedHash, 'utf8');
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+      return null;
+    }
+
+    if (asOptionalString(row.revoked_at)) {
+      return null;
+    }
+
+    const expiresAt = asOptionalString(row.expires_at);
+    if (expiresAt) {
+      const expMs = Date.parse(expiresAt);
+      if (!Number.isFinite(expMs) || expMs <= nowMs) {
+        return null;
+      }
+    }
+
+    const usedAt = new Date(nowMs).toISOString();
+    const tokenId = asString(row.id);
+    await this.sql.execute('UPDATE worker_tokens SET last_used_at = ? WHERE id = ?', [
+      usedAt,
+      tokenId,
+    ]);
+
+    return this.mapWorkerTokenRow({ ...row, last_used_at: usedAt });
+  }
+
+  public async revokeWorkerToken(id: string): Promise<WorkerTokenSummary | null> {
+    const existing = await this.getWorkerToken(id);
+    if (!existing) return null;
+    if (!existing.revokedAt) {
+      await this.sql.execute(
+        'UPDATE worker_tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL',
+        [nowIso(), id]
+      );
+    }
+    return this.getWorkerToken(id);
+  }
+
+  public async countActiveWorkerTokens(nowMs = Date.now()): Promise<number> {
+    const nowStr = new Date(nowMs).toISOString();
+    const row = await this.sql.queryOne<Record<string, unknown>>(
+      `SELECT COUNT(*) AS count
+       FROM worker_tokens
+       WHERE revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)`,
+      [nowStr]
+    );
+    return asNumber(row?.count, 0);
+  }
+
+  // ==================== DATA RETENTION & COLD ARCHIVE ====================
+
+  public async listAgedTerminalRuns(cutoffIso: string): Promise<AgentRun[]> {
+    const rows = await this.sql.queryAll<Record<string, unknown>>(
+      `SELECT r.*, a.name AS agent_name
+       FROM agent_runs r
+       LEFT JOIN agents a ON a.id = r.agent_id
+       WHERE r.status IN ('completed', 'failed', 'cancelled')
+         AND COALESCE(r.finished_at, r.started_at) < ?
+       ORDER BY r.started_at ASC`,
+      [cutoffIso]
+    );
+    return rows.map((row) => this.mapRunRow(row));
+  }
+
+  public async listAgedTerminalWorkerJobs(cutoffIso: string): Promise<DesktopWorkerJob[]> {
+    const rows = await this.sql.queryAll<Record<string, unknown>>(
+      `SELECT * FROM desktop_worker_jobs
+       WHERE status IN ('completed', 'failed')
+         AND COALESCE(completed_at, created_at) < ?
+       ORDER BY created_at ASC, id ASC`,
+      [cutoffIso]
+    );
+    return rows.map((row) => this.mapWorkerJobRow(row));
+  }
+
+  public async listAgedAuditLogsForArchive(
+    cutoffIso: string,
+    afterSeq = 0
+  ): Promise<AuditLogEntry[]> {
+    const rows = await this.sql.queryAll<Record<string, unknown>>(
+      `SELECT * FROM audit_logs
+       WHERE timestamp < ? AND seq > ?
+       ORDER BY seq ASC`,
+      [cutoffIso, Math.max(0, Math.floor(afterSeq))]
+    );
+    return rows.map((row) => this.mapAuditRow(row));
+  }
+
+  public async pruneArchivedTerminalRecords(
+    runIds: string[],
+    jobIds: string[]
+  ): Promise<{ prunedRuns: number; prunedJobs: number }> {
+    return this.transaction(async () => {
+      let prunedRuns = 0;
+      let prunedJobs = 0;
+
+      for (const id of runIds) {
+        const res = await this.sql.execute(
+          `DELETE FROM agent_runs
+           WHERE id = ? AND status IN ('completed', 'failed', 'cancelled')`,
+          [id]
+        );
+        prunedRuns += res.changes;
+      }
+
+      for (const id of jobIds) {
+        const res = await this.sql.execute(
+          `DELETE FROM desktop_worker_jobs
+           WHERE id = ? AND status IN ('completed', 'failed')`,
+          [id]
+        );
+        prunedJobs += res.changes;
+      }
+
+      return { prunedRuns, prunedJobs };
+    });
+  }
+
+  public async recordRetentionRun(
+    summary: RetentionRunSummary,
+    lastArchivedAuditSeq: number
+  ): Promise<void> {
+    const id = createId('ret');
+    await this.transaction(async () => {
+      const seqRow = await this.sql.queryOne<Record<string, unknown>>(
+        'SELECT COALESCE(MAX(seq), 0) AS max_seq FROM retention_runs'
+      );
+      const nextSeq = asNumber(seqRow?.max_seq, 0) + 1;
+      await this.sql.execute(
+        `INSERT INTO retention_runs (
+          id, seq, archived_runs, pruned_runs, archived_jobs, pruned_jobs,
+          archived_audit_rows, last_archived_audit_seq, archive_path, ran_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          id,
+          nextSeq,
+          summary.archivedRuns,
+          summary.prunedRuns,
+          summary.archivedJobs,
+          summary.prunedJobs,
+          summary.archivedAuditRows,
+          Math.max(0, Math.floor(lastArchivedAuditSeq)),
+          summary.archivePath,
+          summary.ranAt,
+        ]
+      );
+    });
+  }
+
+  public async getLastRetentionRun(): Promise<{
+    summary: RetentionRunSummary;
+    lastArchivedAuditSeq: number;
+  } | null> {
+    const row = await this.sql.queryOne<Record<string, unknown>>(
+      'SELECT * FROM retention_runs ORDER BY seq DESC, ran_at DESC, id DESC LIMIT 1'
+    );
+    if (!row) return null;
+    return {
+      summary: {
+        archivedRuns: asNumber(row.archived_runs, 0),
+        prunedRuns: asNumber(row.pruned_runs, 0),
+        archivedJobs: asNumber(row.archived_jobs, 0),
+        prunedJobs: asNumber(row.pruned_jobs, 0),
+        archivedAuditRows: asNumber(row.archived_audit_rows, 0),
+        archivePath:
+          typeof row.archive_path === 'string' && row.archive_path.length > 0
+            ? row.archive_path
+            : null,
+        ranAt: asString(row.ran_at),
+      },
+      lastArchivedAuditSeq: asNumber(row.last_archived_audit_seq, 0),
+    };
+  }
 }
-
-
-

@@ -13,6 +13,8 @@ import {
 } from 'lucide-react';
 import type { AuditLogEntry, AuditVerificationResult } from '@cloner/shared';
 import { api } from '../api/client';
+import '../styles/forge.css';
+import '../styles/enterprise.css';
 
 export interface AuditTrailViewProps {
   onToast: (message: string, isError?: boolean) => void;

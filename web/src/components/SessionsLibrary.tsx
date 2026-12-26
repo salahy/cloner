@@ -17,6 +17,7 @@ import type {
   RecordingSessionSummary,
   SessionStage,
 } from '@cloner/shared';
+import '../styles/forge.css';
 
 export interface SessionsLibraryProps {
   sessions: RecordingSessionSummary[];

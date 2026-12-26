@@ -1,5 +1,5 @@
 import type { Request } from 'express';
-import type { UserRole } from '@cloner/shared';
+import type { UserRole, WorkerTokenSummary } from '@cloner/shared';
 import type { ClonerDatabase } from '../db/database.js';
 import { appendAudit } from './auditService.js';
 import { verifySessionToken, type SessionTokenPayload } from './cryptoService.js';
@@ -24,12 +24,35 @@ export interface ActorContext {
   role: UserRole;
   email?: string;
   authenticated?: boolean;
-  authSource?: 'cookie' | 'header' | 'default' | 'system';
+  authSource?: 'cookie' | 'header' | 'default' | 'system' | 'worker_token';
   mustChangePassword?: boolean;
   tokenVersion?: number;
   sessionExp?: number;
   sessionIdleExp?: number;
   sessionJti?: string;
+}
+
+export type WorkerAuthenticatedRequest = Request & {
+  workerToken?: WorkerTokenSummary;
+};
+
+/**
+ * Extracts a dedicated worker API token from `X-Echoform-Worker-Token` or
+ * `Authorization: Bearer <token>`.
+ */
+export function extractWorkerTokenFromRequest(req: Request): string | undefined {
+  const headerToken = req.header('x-echoform-worker-token')?.trim();
+  if (headerToken && headerToken.length > 0) {
+    return headerToken;
+  }
+  const authHeader = req.header('authorization')?.trim();
+  if (authHeader && /^Bearer\s+/i.test(authHeader)) {
+    const token = authHeader.replace(/^Bearer\s+/i, '').trim();
+    if (token.length > 0) {
+      return token;
+    }
+  }
+  return undefined;
 }
 
 export const DEFAULT_ACTOR: ActorContext = {
@@ -165,12 +188,15 @@ export function extractActorContext(req: Request): ActorContext {
  *   and per-user `tokenVersion` (for immediate logout/password-change/deactivation revocation).
  * - Revoked, deactivated, or mismatched-tokenVersion cookie users are rejected as unauthenticated `auditor`.
  */
-export function resolveVerifiedActor(req: Request, db: ClonerDatabase): ActorContext {
+export async function resolveVerifiedActor(
+  req: Request,
+  db: ClonerDatabase
+): Promise<ActorContext> {
   const rawToken = extractSessionTokenFromRequest(req);
   if (rawToken) {
     const verified = verifySessionToken(rawToken);
     if (verified) {
-      const dbUser = db.getUserById(verified.sub);
+      const dbUser = await db.getUserById(verified.sub);
       if (!dbUser || !dbUser.active || dbUser.tokenVersion !== verified.tv) {
         return {
           id: 'usr_unauthenticated',
@@ -209,14 +235,14 @@ export function resolveVerifiedActor(req: Request, db: ClonerDatabase): ActorCon
   return extractActorContext(req);
 }
 
-export function requireAdminRole(
+export async function requireAdminRole(
   actor: ActorContext,
   db: ClonerDatabase,
   actionDesc: string
-): void {
+): Promise<void> {
   if (actor.role !== 'admin') {
     const msg = `Admin RBAC Enforcement: ${actor.name} (${actor.role}) is not authorized to ${actionDesc}. Sign in as an Admin.`;
-    appendAudit(db, {
+    await appendAudit(db, {
       actorId: actor.id,
       actorName: actor.name,
       actorRole: actor.role,
@@ -232,14 +258,14 @@ export function requireAdminRole(
   }
 }
 
-export function requireAdminOrAuditorRole(
+export async function requireAdminOrAuditorRole(
   actor: ActorContext,
   db: ClonerDatabase,
   actionDesc: string
-): void {
+): Promise<void> {
   if (actor.role !== 'admin' && actor.role !== 'auditor') {
     const msg = `RBAC Enforcement: ${actor.name} (${actor.role}) is not authorized to ${actionDesc}. Sign in as an Admin or Auditor.`;
-    appendAudit(db, {
+    await appendAudit(db, {
       actorId: actor.id,
       actorName: actor.name,
       actorRole: actor.role,
@@ -255,14 +281,14 @@ export function requireAdminOrAuditorRole(
   }
 }
 
-export function forbidAuditorRole(
+export async function forbidAuditorRole(
   actor: ActorContext,
   db: ClonerDatabase,
   actionDesc: string
-): void {
+): Promise<void> {
   if (actor.role === 'auditor') {
     const msg = `RBAC Read-Only Enforcement: Auditor ${actor.name} cannot ${actionDesc}.`;
-    appendAudit(db, {
+    await appendAudit(db, {
       actorId: actor.id,
       actorName: actor.name,
       actorRole: actor.role,

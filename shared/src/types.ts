@@ -861,3 +861,33 @@ export interface ProductionReadinessReport {
   generatedAt: string;
 }
 
+export interface WorkerTokenSummary {
+  id: string;
+  name: string;
+  workerIdPrefix?: string;
+  tokenPrefix: string;
+  scopes: string[];
+  createdBy: string;
+  createdAt: string;
+  lastUsedAt?: string;
+  expiresAt?: string;
+  revokedAt?: string;
+}
+
+export interface RetentionRunSummary {
+  archivedRuns: number;
+  prunedRuns: number;
+  archivedJobs: number;
+  prunedJobs: number;
+  archivedAuditRows: number;
+  archivePath: string | null;
+  ranAt: string;
+}
+
+export interface RetentionStatus {
+  runsRetentionDays: number;
+  jobsRetentionDays: number;
+  auditArchiveDays: number;
+  archiveDir: string;
+  lastRun: RetentionRunSummary | null;
+}

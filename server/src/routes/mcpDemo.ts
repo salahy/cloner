@@ -102,10 +102,10 @@ const HIGH_RISK_WATCHLIST_PATTERNS = [
   /\bfront[- ]?corp\b/i,
 ];
 
-function executeSwiftParseMt103(
+async function executeSwiftParseMt103(
   db: ClonerDatabase,
   args: Record<string, unknown>
-): Record<string, unknown> {
+): Promise<Record<string, unknown>> {
   const rawMessage = typeof args.rawMessage === 'string' ? args.rawMessage : '';
   const argWireRef = typeof args.wireRef === 'string' ? args.wireRef.trim() : '';
 
@@ -117,7 +117,7 @@ function executeSwiftParseMt103(
   const inlineWireMatch = `${argWireRef} ${rawMessage}`.match(/\b(WR-\d+)\b/i);
 
   const wireRef = (tag20 || inlineWireMatch?.[1] || argWireRef || 'WR-88412').toUpperCase();
-  const liveWire = db.getWire(wireRef);
+  const liveWire = await db.getWire(wireRef);
 
   const currency = (tag32A?.[2] ?? liveWire?.currency ?? 'USD').toUpperCase();
   const parsedAmount = tag32A?.[3]
@@ -227,10 +227,10 @@ function executeSanctionsScreenEntity(args: Record<string, unknown>): Record<str
  * Used both over HTTP (`POST /api/mcp/demo`) and in-process by `mcpClient.ts`
  * so live HTTP deployments and `:memory:` Vitest runs share identical behavior.
  */
-export function dispatchDemoMcpJsonRpc(
+export async function dispatchDemoMcpJsonRpc(
   db: ClonerDatabase,
   request: JsonRpcRequest
-): JsonRpcResponse {
+): Promise<JsonRpcResponse> {
   const id = request.id ?? null;
   if (!request || typeof request !== 'object' || typeof request.method !== 'string') {
     return {
@@ -284,7 +284,7 @@ export function dispatchDemoMcpJsonRpc(
       try {
         let output: Record<string, unknown>;
         if (toolName === 'swift_parse_mt103') {
-          output = executeSwiftParseMt103(db, toolArgs);
+          output = await executeSwiftParseMt103(db, toolArgs);
         } else if (toolName === 'fx_convert_currency') {
           output = executeFxConvertCurrency(toolArgs);
         } else if (toolName === 'sanctions_screen_entity') {
@@ -339,11 +339,15 @@ export function dispatchDemoMcpJsonRpc(
 export function createMcpDemoRouter(db: ClonerDatabase): Router {
   const router = Router();
 
-  router.post('/demo', (req, res) => {
-    const rpcBody = (req.body ?? {}) as JsonRpcRequest;
-    const rpcResponse = dispatchDemoMcpJsonRpc(db, rpcBody);
-    res.setHeader('Content-Type', 'application/json');
-    res.status(200).json(rpcResponse);
+  router.post('/demo', async (req, res, next) => {
+    try {
+      const rpcBody = (req.body ?? {}) as JsonRpcRequest;
+      const rpcResponse = await dispatchDemoMcpJsonRpc(db, rpcBody);
+      res.setHeader('Content-Type', 'application/json');
+      res.status(200).json(rpcResponse);
+    } catch (err) {
+      next(err);
+    }
   });
 
   return router;

@@ -9,8 +9,10 @@ const {
   session,
 } = require('electron');
 const { execFile, spawn } = require('node:child_process');
+const crypto = require('node:crypto');
 const fs = require('node:fs');
 const http = require('node:http');
+const https = require('node:https');
 const os = require('node:os');
 const path = require('node:path');
 
@@ -37,6 +39,7 @@ const WORKER_MODE =
   process.env.ECHOFORM_WORKER === '1' ||
   APP_MODE === 'workforce';
 const WORKER_POLL_MS = 1500;
+const WORKER_HEARTBEAT_MS = 20000;
 const SERVER_PORT = Number(
   process.env.ECHOFORM_PORT || process.env.CLONER_PORT || 4100
 );
@@ -47,6 +50,34 @@ const DEV_URL =
 const PROD_URL = `http://127.0.0.1:${SERVER_PORT}`;
 const BASE_URL = (IS_DEV ? DEV_URL : PROD_URL).replace(/\/$/, '');
 const WORKER_ID = `echoform-desktop-${os.hostname()}`;
+
+function getWorkerBearerToken() {
+  return String(process.env.ECHOFORM_WORKER_TOKEN || '').trim();
+}
+
+function describeWorkerAuthMode() {
+  return getWorkerBearerToken()
+    ? 'dedicated bearer token (ECHOFORM_WORKER_TOKEN)'
+    : 'session cookies';
+}
+
+function isWorkerJobsPath(pathname) {
+  return (
+    typeof pathname === 'string' &&
+    (pathname === '/api/worker/jobs' || pathname.startsWith('/api/worker/jobs/'))
+  );
+}
+
+function isTrustedWorkerAuthHost(parsedUrl) {
+  if (!parsedUrl) return false;
+  try {
+    const prodOrigin = new URL(PROD_URL).origin;
+    if (parsedUrl.origin === prodOrigin) return true;
+  } catch {
+    // Fall through to loopback check
+  }
+  return parsedUrl.hostname === '127.0.0.1' || parsedUrl.hostname === 'localhost';
+}
 
 // Give each mode its own Chromium profile. Running `desktop:capture` and
 // `desktop:workforce:live` side by side otherwise shares one userData dir,
@@ -93,6 +124,7 @@ let normalBounds = null;
 let sensitiveWindowBlocklist = [...DEFAULT_SENSITIVE_BLOCKLIST];
 let workerPollTimer = null;
 let workerPollInFlight = false;
+let activeJobHeartbeat = null;
 let liveDesktopExecution =
   CLI_LIVE_EXEC || process.env.ECHOFORM_DESKTOP_EXECUTE === '1';
 let overlayMode = 'act';
@@ -165,18 +197,1196 @@ function annotateWindowPrivacy(info) {
   };
 }
 
-// PowerShell cold start + Add-Type C# compile + UIAutomation load routinely takes
-// 1-3s on Windows, so probes need a generous timeout or they silently return null.
+// Per-request timeouts for the persistent PowerShell host (active window probe vs live UIA action).
 const ACTIVE_WINDOW_TIMEOUT_MS = 5000;
 const PS_ACTION_TIMEOUT_MS = 15000;
+const PS_BOOT_TIMEOUT_MS = 10000;
 
-// Emit UTF-8 from PowerShell so non-ASCII window titles survive (default is the
-// OEM codepage when stdout is redirected, which garbles them for Node).
-const PS_UTF8_PREAMBLE = `
+const PS_READY_SENTINEL = '__ECHOFORM_PS_READY__';
+const PS_BOOT_ERROR_PREFIX = '__ECHOFORM_PS_BOOT_ERROR__';
+const PS_RES_PREFIX = '__ECHOFORM_PS_RES_';
+const PS_DONE_PREFIX = '__ECHOFORM_PS_DONE_';
+
+function makeEmergencyStopError() {
+  const err = new Error('emergency_stop');
+  err.code = 'EMERGENCY_STOP';
+  return err;
+}
+
+/**
+ * Serializes any JSON-compatible value into a single-line, pure 7-bit ASCII JSON string
+ * using \uXXXX escapes for non-ASCII characters. Prevents mojibake over redirected
+ * Windows PowerShell 5.1 stdin pipes and guarantees zero string interpolation.
+ */
+function serializeJsonAsciiSafe(value) {
+  return JSON.stringify(value).replace(/[\u007F-\uFFFF]/g, (ch) =>
+    `\\u${ch.charCodeAt(0).toString(16).padStart(4, '0')}`
+  );
+}
+
+/**
+ * Wraps a PowerShell script as a single-line Base64 UTF-8 invocation for `powershell.exe -Command -`.
+ * Executing as one line avoids multi-line console parser / here-string edge cases on redirected stdin.
+ */
+function buildPsHostBootstrapCommand(scriptSource) {
+  const b64 = Buffer.from(scriptSource, 'utf8').toString('base64');
+  return `& ([scriptblock]::Create([System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${b64}'))))\r\n`;
+}
+
+/**
+ * Extracts the framed JSON response envelope emitted before `__ECHOFORM_PS_DONE_<id>__`,
+ * ignoring any stray warnings or unrelated stdout lines.
+ */
+function parseFramedPsResponse(lines, reqId) {
+  const resPrefix = `${PS_RES_PREFIX}${reqId}__`;
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const line = String(lines[i] || '').replace(/^\uFEFF/, '').trim();
+    if (!line) continue;
+    if (line.startsWith(resPrefix)) {
+      return JSON.parse(line.slice(resPrefix.length));
+    }
+  }
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const line = String(lines[i] || '').replace(/^\uFEFF/, '').trim();
+    if (!line || !line.startsWith('{') || !line.endsWith('}')) continue;
+    try {
+      const parsed = JSON.parse(line);
+      if (parsed && typeof parsed === 'object') {
+        return parsed;
+      }
+    } catch {
+      // Ignore stray non-JSON stdout line
+    }
+  }
+  throw new Error(`Malformed or missing JSON response for PowerShell request ${reqId}`);
+}
+
+// Shared PowerShell host runtime compiled ONCE at persistent host startup (and reused by the
+// one-shot fallback if persistent host initialization ever fails on a constrained workstation).
+const PS_HOST_CORE_SCRIPT = `
 $ProgressPreference = 'SilentlyContinue'
-try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}
-$OutputEncoding = [System.Text.Encoding]::UTF8
+$ErrorActionPreference = 'Stop'
+$script:EchoformUtf8 = New-Object System.Text.UTF8Encoding($false)
+try { [Console]::InputEncoding = $script:EchoformUtf8 } catch {}
+try { [Console]::OutputEncoding = $script:EchoformUtf8 } catch {}
+$OutputEncoding = $script:EchoformUtf8
+
+Add-Type -AssemblyName System.Windows.Forms -ErrorAction SilentlyContinue
+Add-Type -AssemblyName UIAutomationClient -ErrorAction SilentlyContinue
+Add-Type -AssemblyName UIAutomationTypes -ErrorAction SilentlyContinue
+
+if (-not ('EchoformWin32' -as [type])) {
+  Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+public class EchoformWin32 {
+  [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
+  [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X; public int Y; }
+  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr hWnd, StringBuilder text, int count);
+  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
+  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+  [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+  [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr hWnd);
+  [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
+  [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr hWnd);
+  [DllImport("user32.dll")] public static extern IntPtr GetAncestor(IntPtr hWnd, uint gaFlags);
+  [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
+  [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
+  [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT lpPoint);
+  [DllImport("user32.dll")] public static extern bool SetCursorPos(int X, int Y);
+  [DllImport("user32.dll")] public static extern void mouse_event(uint dwFlags, int dx, int dy, uint dwData, UIntPtr dwExtraInfo);
+  [DllImport("user32.dll")] public static extern IntPtr SetProcessDpiAwarenessContext(IntPtr value);
+  [DllImport("shcore.dll")] public static extern int SetProcessDpiAwareness(int awareness);
+  [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+  public static void EnableDpiAwareness() {
+    try { if (SetProcessDpiAwarenessContext(new IntPtr(-4)) != IntPtr.Zero) return; } catch {}
+    try { if (SetProcessDpiAwareness(2) == 0) return; } catch {}
+    try { SetProcessDPIAware(); } catch {}
+  }
+  public static bool IsWindowActiveOrOwned(IntPtr target) {
+    IntPtr fg = GetForegroundWindow();
+    if (fg == IntPtr.Zero) return false;
+    if (fg == target) return true;
+    if (GetAncestor(fg, 2) == target) return true;
+    if (GetAncestor(fg, 3) == target) return true;
+    return false;
+  }
+  public static bool TryFocusWindow(IntPtr target) {
+    if (!IsWindow(target)) return false;
+    if (IsIconic(target)) ShowWindow(target, 9);
+    if (IsWindowActiveOrOwned(target)) return true;
+    SetForegroundWindow(target);
+    if (IsWindowActiveOrOwned(target)) return true;
+    IntPtr fg = GetForegroundWindow();
+    uint curTid = GetCurrentThreadId();
+    uint dummy;
+    uint fgTid = fg != IntPtr.Zero ? GetWindowThreadProcessId(fg, out dummy) : 0;
+    uint targetTid = GetWindowThreadProcessId(target, out dummy);
+    bool attachedFg = false;
+    bool attachedTarget = false;
+    try {
+      if (fgTid != 0 && fgTid != curTid) attachedFg = AttachThreadInput(curTid, fgTid, true);
+      if (targetTid != 0 && targetTid != curTid && targetTid != fgTid) attachedTarget = AttachThreadInput(curTid, targetTid, true);
+      BringWindowToTop(target);
+      SetForegroundWindow(target);
+    } finally {
+      if (attachedTarget) AttachThreadInput(curTid, targetTid, false);
+      if (attachedFg) AttachThreadInput(curTid, fgTid, false);
+    }
+    for (int i = 0; i < 6; i++) {
+      if (IsWindowActiveOrOwned(target)) return true;
+      Thread.Sleep(25);
+    }
+    return IsWindowActiveOrOwned(target);
+  }
+}
+"@
+}
+
+[EchoformWin32]::EnableDpiAwareness()
+
+function Invoke-EchoformOp {
+  param(
+    [string]$Op,
+    $Params
+  )
+
+  if ($Op -eq 'ping') {
+    return @{ pong = $true }
+  }
+
+  if ($Op -eq 'get_active_window') {
+    $hwnd = [EchoformWin32]::GetForegroundWindow()
+    $sb = New-Object System.Text.StringBuilder 512
+    [void][EchoformWin32]::GetWindowText($hwnd, $sb, $sb.Capacity)
+    [uint32]$pidOut = 0
+    [void][EchoformWin32]::GetWindowThreadProcessId($hwnd, [ref]$pidOut)
+    $proc = if ($pidOut -gt 0) { Get-Process -Id $pidOut -ErrorAction SilentlyContinue } else { $null }
+    $procName = if ($proc -and $proc.ProcessName) { [string]$proc.ProcessName } else { '' }
+    $uiControl = ''
+    try {
+      $el = [System.Windows.Automation.AutomationElement]::FocusedElement
+      if ($null -ne $el -and $el.Current.Name) {
+        $uiControl = [string]$el.Current.Name
+      }
+    } catch {
+      $uiControl = ''
+    }
+    return @{
+      processName = $procName
+      windowTitle = $sb.ToString()
+      uiControl = $uiControl
+    }
+  }
+
+  if ($Op -eq 'locate_window') {
+    $targetApp = if ($null -ne $Params -and $null -ne $Params.targetApp) { [string]$Params.targetApp } else { '' }
+    $targetProc = if ($null -ne $Params -and $null -ne $Params.targetProc) { [string]$Params.targetProc } else { '' }
+    $targetWin = if ($null -ne $Params -and $null -ne $Params.targetWin) { [string]$Params.targetWin } else { '' }
+    $targetEl = if ($null -ne $Params -and $null -ne $Params.targetEl) { [string]$Params.targetEl } else { '' }
+
+    $procToken = ($targetProc -replace '\\.exe$', '').Trim()
+    $winFull = $targetWin.Trim()
+    $appFull = $targetApp.Trim()
+
+    $escProc = if ($procToken) { [System.Management.Automation.WildcardPattern]::Escape($procToken) } else { '' }
+    $escWin = if ($winFull) { [System.Management.Automation.WildcardPattern]::Escape($winFull) } else { '' }
+    $escApp = if ($appFull) { [System.Management.Automation.WildcardPattern]::Escape($appFull) } else { '' }
+
+    $candidates = @(Get-Process | Where-Object {
+      $_.MainWindowHandle -ne 0 -and
+      $_.MainWindowTitle -notlike 'Echoform Capture*' -and
+      $_.MainWindowTitle -notlike 'Echoform Workforce*'
+    })
+
+    $matches = @()
+    if ($procToken) {
+      $matches = @($candidates | Where-Object { $_.ProcessName -ieq $procToken })
+      if ($matches.Count -eq 0) {
+        $matches = @($candidates | Where-Object { $_.ProcessName -like "*$escProc*" })
+      }
+      if ($matches.Count -gt 1 -and $winFull) {
+        $narrowed = @($matches | Where-Object { $_.MainWindowTitle -like "*$escWin*" })
+        if ($narrowed.Count -gt 0) { $matches = $narrowed }
+      }
+    }
+    if ($matches.Count -eq 0 -and $winFull) {
+      $matches = @($candidates | Where-Object { $_.MainWindowTitle -like "*$escWin*" })
+    }
+    if ($matches.Count -eq 0 -and $appFull -and $appFull -ine 'Desktop Application') {
+      $matches = @($candidates | Where-Object { $_.ProcessName -ieq $appFull })
+      if ($matches.Count -eq 0) {
+        $matches = @($candidates | Where-Object { $_.MainWindowTitle -like "*$escApp*" -or $_.ProcessName -like "*$escApp*" })
+      }
+    }
+
+    if ($matches.Count -eq 0) {
+      return @{ found = $false; reason = ('No running window matched ' + $targetApp) }
+    }
+
+    $distinctProcs = @($matches | Select-Object -ExpandProperty ProcessName -Unique)
+    if ($distinctProcs.Count -gt 1) {
+      return @{
+        found = $false
+        ambiguous = $true
+        reason = ("Ambiguous target '{0}' matched multiple applications: {1}" -f $targetApp, ($distinctProcs -join ', '))
+      }
+    }
+
+    $match = $matches[0]
+    $hwnd = $match.MainWindowHandle
+    $rect = New-Object EchoformWin32+RECT
+    [void][EchoformWin32]::GetWindowRect($hwnd, [ref]$rect)
+    $boxLeft = $rect.Left
+    $boxTop = $rect.Top
+    $boxWidth = [Math]::Max(80, $rect.Right - $rect.Left)
+    $boxHeight = [Math]::Max(40, $rect.Bottom - $rect.Top)
+    $tx = [int](($rect.Left + $rect.Right) / 2)
+    $ty = [int](($rect.Top + $rect.Bottom) / 2)
+    $uiaMatched = $false
+    $hasUiaRect = $false
+
+    if ($targetEl) {
+      try {
+        $root = [System.Windows.Automation.AutomationElement]::FromHandle($hwnd)
+        if ($root) {
+          $nameCond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::NameProperty, $targetEl)
+          $el = $root.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $nameCond)
+          if (-not $el) {
+            $idCond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::AutomationIdProperty, $targetEl)
+            $el = $root.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $idCond)
+          }
+          if ($el) {
+            $uiaMatched = $true
+            $b = $el.Current.BoundingRectangle
+            if (-not [double]::IsInfinity($b.Width) -and -not [double]::IsNaN($b.Width) -and $b.Width -gt 0 -and $b.Height -gt 0) {
+              $hasUiaRect = $true
+              $boxLeft = [int]$b.Left
+              $boxTop = [int]$b.Top
+              $boxWidth = [int]$b.Width
+              $boxHeight = [int]$b.Height
+              $tx = [int]($b.Left + ($b.Width / 2))
+              $ty = [int]($b.Top + ($b.Height / 2))
+            }
+          }
+        }
+      } catch {
+        $uiaMatched = $false
+        $hasUiaRect = $false
+      }
+    }
+
+    return @{
+      found = $true
+      hwnd = [int64]$hwnd
+      processName = [string]$match.ProcessName
+      windowTitle = [string]$match.MainWindowTitle
+      uiaMatched = $uiaMatched
+      hasUiaRect = $hasUiaRect
+      tx = $tx
+      ty = $ty
+      boxLeft = $boxLeft
+      boxTop = $boxTop
+      boxWidth = $boxWidth
+      boxHeight = $boxHeight
+    }
+  }
+
+  if ($Op -eq 'execute_action') {
+    $hwndNum = if ($null -ne $Params -and $null -ne $Params.hwnd) { [int64]$Params.hwnd } else { [int64]0 }
+    $hwnd = [IntPtr]$hwndNum
+    $tx = if ($null -ne $Params -and $null -ne $Params.tx) { [int]$Params.tx } else { 0 }
+    $ty = if ($null -ne $Params -and $null -ne $Params.ty) { [int]$Params.ty } else { 0 }
+    $targetEl = if ($null -ne $Params -and $null -ne $Params.targetEl) { [string]$Params.targetEl } else { '' }
+    $hotkey = if ($null -ne $Params -and $null -ne $Params.hotkey) { [string]$Params.hotkey } else { '' }
+    $sendKeysRaw = if ($null -ne $Params -and $null -ne $Params.sendKeysRaw) { [string]$Params.sendKeysRaw } else { '' }
+    $lookupVal = if ($null -ne $Params -and $null -ne $Params.lookupVal) { [string]$Params.lookupVal } else { '' }
+    $hasUiaRect = if ($null -ne $Params -and $null -ne $Params.hasUiaRect) { [bool]$Params.hasUiaRect } else { $false }
+
+    $invokedVia = 'none'
+    $physicalMouseMoved = $false
+    $windowFocused = $false
+    $keysSent = ''
+    $uiaDone = $false
+    $failed = $false
+    $failReason = ''
+
+    if ($hwnd -eq [IntPtr]::Zero) {
+      return @{
+        mode = 'twin_cursor_uia'
+        failed = $true
+        reason = 'Invalid target window handle (0); OS input aborted.'
+        windowFocused = $false
+        physicalMouseMoved = $false
+        invokedVia = 'none'
+        keysSent = ''
+      }
+    }
+
+    # Tier 1: Background UIA patterns (Invoke / Value / Toggle / SelectionItem) — ZERO physical mouse hijack!
+    if ($targetEl) {
+      try {
+        $root = [System.Windows.Automation.AutomationElement]::FromHandle($hwnd)
+        if ($root) {
+          $nameCond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::NameProperty, $targetEl)
+          $el = $root.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $nameCond)
+          if (-not $el) {
+            $idCond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::AutomationIdProperty, $targetEl)
+            $el = $root.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $idCond)
+          }
+          if ($el) {
+            if ($lookupVal) {
+              $valPat = $null
+              if ($el.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$valPat)) {
+                $valPat.SetValue($lookupVal)
+                $invokedVia = 'uia_value_pattern_background'
+                $uiaDone = $true
+              }
+            }
+            $invPat = $null
+            if (-not $uiaDone -and $el.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$invPat)) {
+              $invPat.Invoke()
+              $invokedVia = 'uia_invoke_pattern_background'
+              $uiaDone = $true
+            }
+            $togPat = $null
+            if (-not $uiaDone -and $el.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref]$togPat)) {
+              $togPat.Toggle()
+              $invokedVia = 'uia_toggle_pattern_background'
+              $uiaDone = $true
+            }
+            $selPat = $null
+            if (-not $uiaDone -and $el.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$selPat)) {
+              $selPat.Select()
+              $invokedVia = 'uia_selection_pattern_background'
+              $uiaDone = $true
+            }
+          }
+        }
+      } catch {
+        $uiaDone = $false
+      }
+    }
+
+    # Tier 2: TwinCursor <40ms micro-slice borrow & immediate restore (waits for human mouse idle gap first)
+    if (-not $uiaDone -or $sendKeysRaw) {
+      if (-not $uiaDone -and -not $hasUiaRect -and -not $sendKeysRaw) {
+        $failed = $true
+        $failReason = "UIA control '$targetEl' has no clickable bounding rectangle; aborted instead of blind center click."
+      } else {
+        $p1 = New-Object EchoformWin32+POINT
+        $p2 = New-Object EchoformWin32+POINT
+        $waited = 0
+        while ($waited -lt 1200) {
+          [void][EchoformWin32]::GetCursorPos([ref]$p1)
+          Start-Sleep -Milliseconds 120
+          [void][EchoformWin32]::GetCursorPos([ref]$p2)
+          if ($p1.X -eq $p2.X -and $p1.Y -eq $p2.Y) { break }
+          $waited += 120
+        }
+
+        $origCursor = New-Object EchoformWin32+POINT
+        [void][EchoformWin32]::GetCursorPos([ref]$origCursor)
+        $origFg = [EchoformWin32]::GetForegroundWindow()
+
+        try {
+          $windowFocused = [EchoformWin32]::TryFocusWindow($hwnd)
+          if (-not $windowFocused) {
+            $failed = $true
+            $failReason = 'Failed to bring target window to foreground (Windows foreground lock or elevated UIPI target); OS input aborted.'
+          } else {
+            if (-not $uiaDone -and $hasUiaRect) {
+              [void][EchoformWin32]::SetCursorPos($tx, $ty)
+              [EchoformWin32]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)
+              Start-Sleep -Milliseconds 15
+              [EchoformWin32]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
+              $invokedVia = 'twin_cursor_micro_slice_restore'
+              $physicalMouseMoved = $true
+            }
+
+            if ($sendKeysRaw) {
+              $codes = $sendKeysRaw.Split([string[]]@('|||'), [System.StringSplitOptions]::RemoveEmptyEntries)
+              $sentAny = $false
+              foreach ($code in $codes) {
+                if (-not [EchoformWin32]::IsWindowActiveOrOwned($hwnd)) {
+                  $failed = $true
+                  $failReason = 'Target window lost foreground focus before SendKeys completed; remaining keys aborted.'
+                  break
+                }
+                [System.Windows.Forms.SendKeys]::SendWait($code)
+                $sentAny = $true
+                Start-Sleep -Milliseconds 40
+              }
+              if ($sentAny) {
+                $keysSent = $hotkey.Trim()
+                if ($invokedVia -eq 'none') {
+                  $invokedVia = 'sendkeys_hotkey'
+                }
+              }
+            }
+
+            if (-not $failed -and -not $uiaDone -and $hasUiaRect -and $lookupVal) {
+              if (-not [EchoformWin32]::IsWindowActiveOrOwned($hwnd)) {
+                $failed = $true
+                $failReason = 'Target window lost foreground focus before typing value; input aborted.'
+              } else {
+                $escaped = ($lookupVal -replace '([+^%~(){}\\[\\]])', '{$1}')
+                [System.Windows.Forms.SendKeys]::SendWait($escaped)
+                $keysSent = if ($keysSent) { "$keysSent + value" } else { 'typed_value' }
+              }
+            }
+          }
+        } finally {
+          # Always restore the human's real pointer and active foreground window, even on error
+          if ($physicalMouseMoved) {
+            [void][EchoformWin32]::SetCursorPos($origCursor.X, $origCursor.Y)
+          }
+          if ($windowFocused -and $origFg -ne [IntPtr]::Zero -and $origFg -ne $hwnd) {
+            [void][EchoformWin32]::SetForegroundWindow($origFg)
+          }
+        }
+      }
+    }
+
+    return @{
+      mode = 'twin_cursor_uia'
+      failed = $failed
+      reason = $failReason
+      windowFocused = $windowFocused
+      physicalMouseMoved = $physicalMouseMoved
+      invokedVia = $invokedVia
+      keysSent = $keysSent
+    }
+  }
+
+  throw ("Unknown PowerShell host operation: " + $Op)
+}
 `;
+
+const PS_HOST_PERSISTENT_SCRIPT = `
+try {
+${PS_HOST_CORE_SCRIPT}
+} catch {
+  $bootErr = if ($_.Exception -and $_.Exception.Message) { [string]$_.Exception.Message } else { [string]$_ }
+  $bootErr = ($bootErr -replace '[\\r\\n]+', ' ').Trim()
+  [Console]::Out.WriteLine('${PS_BOOT_ERROR_PREFIX}' + $bootErr)
+  [Console]::Out.Flush()
+  exit 1
+}
+
+[Console]::Out.WriteLine('${PS_READY_SENTINEL}')
+[Console]::Out.Flush()
+
+while ($true) {
+  $rawLine = [Console]::In.ReadLine()
+  if ($null -eq $rawLine) { break }
+  $trimmed = $rawLine.Trim()
+  if (-not $trimmed) { continue }
+  $reqId = 'unknown'
+  try {
+    $req = $trimmed | ConvertFrom-Json
+    if ($null -ne $req.id) { $reqId = [string]$req.id }
+    $op = if ($null -ne $req.op) { [string]$req.op } else { '' }
+    $data = Invoke-EchoformOp -Op $op -Params $req.params
+    $envelope = @{ ok = $true; id = $reqId; data = $data }
+  } catch {
+    $errMsg = if ($_.Exception -and $_.Exception.Message) { [string]$_.Exception.Message } else { [string]$_ }
+    $envelope = @{ ok = $false; id = $reqId; error = $errMsg }
+  }
+  $jsonOut = $envelope | ConvertTo-Json -Compress -Depth 6
+  [Console]::Out.WriteLine(('${PS_RES_PREFIX}' + $reqId + '__') + $jsonOut)
+  [Console]::Out.WriteLine(('${PS_DONE_PREFIX}' + $reqId + '__'))
+  [Console]::Out.Flush()
+}
+`;
+
+const PS_HOST_ONESHOT_SCRIPT = `
+${PS_HOST_CORE_SCRIPT}
+$reqId = 'oneshot'
+try {
+  $req = [string]($env:ECHOFORM_PS_REQ_JSON) | ConvertFrom-Json
+  if ($null -ne $req.id) { $reqId = [string]$req.id }
+  $op = if ($null -ne $req.op) { [string]$req.op } else { '' }
+  $data = Invoke-EchoformOp -Op $op -Params $req.params
+  $envelope = @{ ok = $true; id = $reqId; data = $data }
+} catch {
+  $errMsg = if ($_.Exception -and $_.Exception.Message) { [string]$_.Exception.Message } else { [string]$_ }
+  $envelope = @{ ok = $false; id = $reqId; error = $errMsg }
+}
+$jsonOut = $envelope | ConvertTo-Json -Compress -Depth 6
+[Console]::Out.WriteLine(('${PS_RES_PREFIX}' + $reqId + '__') + $jsonOut)
+[Console]::Out.WriteLine(('${PS_DONE_PREFIX}' + $reqId + '__'))
+[Console]::Out.Flush()
+`;
+
+function killChildProcessSafely(child) {
+  if (!child) return;
+  try {
+    if (child.stdin && !child.stdin.destroyed) {
+      child.stdin.destroy();
+    }
+  } catch {
+    // Ignore stream teardown errors
+  }
+  try {
+    if (!child.killed) {
+      child.kill(process.platform === 'win32' ? undefined : 'SIGKILL');
+    }
+  } catch {
+    // Best-effort process termination
+  }
+}
+
+/**
+ * One-shot JSON-framed PowerShell fallback (used only if persistent host startup fails for a
+ * non-ENOENT reason). Shares PS_HOST_CORE_SCRIPT with zero string interpolation and tracks
+ * the child in `activePsChildren` so emergency stop / shutdown kills it immediately.
+ */
+function execPowerShellOneShot(op, params = {}, timeoutMs = PS_ACTION_TIMEOUT_MS, isAction = true) {
+  return new Promise((resolve, reject) => {
+    if (isAction && emergencyStopActive) {
+      reject(makeEmergencyStopError());
+      return;
+    }
+
+    const reqId = `fallback_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+    const reqJson = serializeJsonAsciiSafe({ id: reqId, op, params });
+
+    let child;
+    try {
+      child = spawn(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', '-'],
+        {
+          windowsHide: true,
+          stdio: ['pipe', 'pipe', 'pipe'],
+          env: { ...process.env, ECHOFORM_PS_REQ_JSON: reqJson },
+        }
+      );
+    } catch (err) {
+      reject(
+        new Error(
+          `PowerShell executable (powershell.exe) could not be spawned: ${err instanceof Error ? err.message : String(err)}`
+        )
+      );
+      return;
+    }
+
+    activePsChildren.add(child);
+    let settled = false;
+    let stdout = '';
+    let stderr = '';
+
+    const finish = (err, val) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      activePsChildren.delete(child);
+      if (err) reject(err);
+      else resolve(val);
+    };
+
+    const timer = setTimeout(() => {
+      killChildProcessSafely(child);
+      finish(new Error(`PowerShell fallback operation "${op}" timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+    child.stdin.on('error', () => {});
+    child.stdout.on('data', (chunk) => {
+      stdout += chunk;
+    });
+    child.stderr.on('data', (chunk) => {
+      if (stderr.length < 4096) stderr += chunk;
+    });
+
+    child.on('error', (err) => {
+      const spawnErr = new Error(
+        `PowerShell executable (powershell.exe) could not be spawned (${err?.code || 'ERR'}): ${err?.message || String(err)}`
+      );
+      spawnErr.code = err?.code || 'PS_SPAWN_ERROR';
+      finish(spawnErr);
+    });
+
+    child.on('exit', (code) => {
+      if (isAction && emergencyStopActive) {
+        finish(makeEmergencyStopError());
+        return;
+      }
+      const doneSentinel = `${PS_DONE_PREFIX}${reqId}__`;
+      const lines = stdout.split(/\r?\n/);
+      const doneIdx = lines.findIndex((l) => l.replace(/^\uFEFF/, '').trim() === doneSentinel);
+      if (doneIdx !== -1) {
+        try {
+          const envelope = parseFramedPsResponse(lines.slice(0, doneIdx), reqId);
+          if (envelope && envelope.ok === false) {
+            finish(new Error(envelope.error || `PowerShell fallback operation "${op}" failed`));
+            return;
+          }
+          finish(null, envelope && envelope.ok === true && 'data' in envelope ? envelope.data : envelope);
+          return;
+        } catch (parseErr) {
+          finish(parseErr instanceof Error ? parseErr : new Error(String(parseErr)));
+          return;
+        }
+      }
+      const errDetail = stderr.trim() || `PowerShell fallback exited with code ${code ?? 'null'}`;
+      finish(new Error(errDetail));
+    });
+
+    try {
+      child.stdin.end(buildPsHostBootstrapCommand(PS_HOST_ONESHOT_SCRIPT));
+    } catch (writeErr) {
+      killChildProcessSafely(child);
+      finish(writeErr instanceof Error ? writeErr : new Error(String(writeErr)));
+    }
+  });
+}
+
+/**
+ * Persistent PowerShell host for Windows Win32/UIA automation and active-window telemetry.
+ * Pre-loads .NET assemblies and compiles EchoformWin32 C# helpers ONCE at startup, then
+ * serves sequential JSON requests over stdin/stdout delimited by unique per-request sentinels.
+ */
+class PsHostSession {
+  constructor(options = {}) {
+    this.command = options.command || 'powershell.exe';
+    this.args = options.args || [
+      '-NoProfile',
+      '-NonInteractive',
+      '-ExecutionPolicy',
+      'Bypass',
+      '-Command',
+      '-',
+    ];
+    this.spawnFn = options.spawnFn || spawn;
+    this.bootstrapScript =
+      options.bootstrapScript !== undefined
+        ? options.bootstrapScript
+        : PS_HOST_PERSISTENT_SCRIPT;
+    this.useRawBootstrap = Boolean(options.useRawBootstrap);
+    this.bootTimeoutMs = options.bootTimeoutMs ?? PS_BOOT_TIMEOUT_MS;
+    this.isEmergencyStoppedFn =
+      options.isEmergencyStoppedFn || (() => emergencyStopActive);
+    this.fallbackExecFn = options.fallbackExecFn || null;
+
+    this.proc = null;
+    this.ready = false;
+    this.booting = false;
+    this.bootTimer = null;
+    this.disposed = false;
+    this.stdoutBuf = '';
+    this.recentStderr = '';
+    this.reqSeq = 0;
+    this.queue = [];
+    this.inFlight = null;
+    this.activeWindowCoalesced = null;
+    this.spawnCount = 0;
+    this.lastSpawnError = null;
+  }
+
+  warmup() {
+    if (this.disposed || this.proc || this.booting) return;
+    this._startProcess();
+  }
+
+  isRunning() {
+    return Boolean(this.proc && !this.proc.killed);
+  }
+
+  _nextRequestId() {
+    this.reqSeq += 1;
+    return `${this.reqSeq}_${crypto.randomBytes(4).toString('hex')}`;
+  }
+
+  _clearBootTimer() {
+    if (this.bootTimer !== null) {
+      clearTimeout(this.bootTimer);
+      this.bootTimer = null;
+    }
+  }
+
+  _resolveItem(item, value) {
+    if (!item || item.settled) return;
+    item.settled = true;
+    if (item.timer) {
+      clearTimeout(item.timer);
+      item.timer = null;
+    }
+    if (item.queueTimer) {
+      clearTimeout(item.queueTimer);
+      item.queueTimer = null;
+    }
+    item.resolve(value);
+  }
+
+  _rejectItem(item, err) {
+    if (!item || item.settled) return;
+    item.settled = true;
+    if (item.timer) {
+      clearTimeout(item.timer);
+      item.timer = null;
+    }
+    if (item.queueTimer) {
+      clearTimeout(item.queueTimer);
+      item.queueTimer = null;
+    }
+    item.reject(err);
+  }
+
+  _killCurrentProc() {
+    this._clearBootTimer();
+    const proc = this.proc;
+    this.proc = null;
+    this.ready = false;
+    this.booting = false;
+    this.stdoutBuf = '';
+    this.recentStderr = '';
+    if (proc) {
+      killChildProcessSafely(proc);
+    }
+  }
+
+  _failAllQueued(err) {
+    const queued = this.queue.splice(0, this.queue.length);
+    for (const item of queued) {
+      this._rejectItem(item, err);
+    }
+  }
+
+  _startProcess() {
+    if (this.disposed || this.proc || this.booting) return;
+    this.booting = true;
+    this.ready = false;
+    this.stdoutBuf = '';
+    this.recentStderr = '';
+    this.lastSpawnError = null;
+    this.spawnCount += 1;
+
+    let child;
+    try {
+      child = this.spawnFn(this.command, this.args, {
+        windowsHide: true,
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+    } catch (err) {
+      this.booting = false;
+      this.lastSpawnError = err;
+      const spawnErr = new Error(
+        `PowerShell host could not spawn (${err?.code || 'ERR'}): ${err?.message || String(err)}`
+      );
+      spawnErr.code = err?.code || 'PS_SPAWN_ERROR';
+      spawnErr.isSpawnError = true;
+      this._failAllQueued(spawnErr);
+      return;
+    }
+
+    this.proc = child;
+    if (child.stdout && typeof child.stdout.setEncoding === 'function') {
+      child.stdout.setEncoding('utf8');
+    }
+    if (child.stderr && typeof child.stderr.setEncoding === 'function') {
+      child.stderr.setEncoding('utf8');
+    }
+    if (child.stdin) {
+      child.stdin.on('error', () => {
+        // Broken pipe is handled via process exit/error cleanup
+      });
+    }
+
+    child.stdout.on('data', (chunk) => {
+      this._onStdout(child, String(chunk));
+    });
+    child.stderr.on('data', (chunk) => {
+      this._onStderr(child, String(chunk));
+    });
+    child.on('error', (err) => {
+      this._onProcessError(child, err);
+    });
+    child.on('exit', (code, signal) => {
+      this._onProcessExit(child, code, signal);
+    });
+
+    this.bootTimer = setTimeout(() => {
+      if (this.proc !== child || this.ready) return;
+      const bootErr = new Error(
+        `PowerShell host did not become ready within ${this.bootTimeoutMs}ms`
+      );
+      bootErr.code = 'PS_BOOT_TIMEOUT';
+      this._killCurrentProc();
+      if (this.inFlight) {
+        const cur = this.inFlight;
+        this.inFlight = null;
+        this._rejectItem(cur, bootErr);
+      }
+      this._failAllQueued(bootErr);
+    }, this.bootTimeoutMs);
+    if (typeof this.bootTimer.unref === 'function') {
+      this.bootTimer.unref();
+    }
+
+    if (this.bootstrapScript) {
+      const bootstrapLine = this.useRawBootstrap
+        ? this.bootstrapScript
+        : buildPsHostBootstrapCommand(this.bootstrapScript);
+      try {
+        if (child.stdin && !child.stdin.destroyed) {
+          child.stdin.write(bootstrapLine);
+        }
+      } catch (err) {
+        this._onProcessError(child, err);
+      }
+    }
+  }
+
+  _onStderr(child, chunk) {
+    if (child !== this.proc) return;
+    this.recentStderr = (this.recentStderr + chunk).slice(-2048);
+  }
+
+  _onStdout(child, chunk) {
+    if (child !== this.proc) return;
+    this.stdoutBuf += chunk;
+    let nlIdx;
+    while ((nlIdx = this.stdoutBuf.indexOf('\n')) !== -1) {
+      const rawLine = this.stdoutBuf.slice(0, nlIdx).replace(/\r$/, '');
+      this.stdoutBuf = this.stdoutBuf.slice(nlIdx + 1);
+      this._handleStdoutLine(child, rawLine);
+      if (this.proc !== child) break;
+    }
+  }
+
+  _handleStdoutLine(child, rawLine) {
+    if (child !== this.proc) return;
+    const clean = rawLine.replace(/^\uFEFF/, '');
+    const trimmed = clean.trim();
+
+    if (!this.ready) {
+      if (trimmed === PS_READY_SENTINEL) {
+        this.ready = true;
+        this.booting = false;
+        this._clearBootTimer();
+        this._pump();
+        return;
+      }
+      if (trimmed.startsWith(PS_BOOT_ERROR_PREFIX)) {
+        const msg =
+          trimmed.slice(PS_BOOT_ERROR_PREFIX.length).trim() ||
+          'PowerShell host bootstrap failed';
+        const bootErr = new Error(msg);
+        bootErr.code = 'PS_BOOT_ERROR';
+        this._killCurrentProc();
+        this._failAllQueued(bootErr);
+      }
+      return;
+    }
+
+    if (!this.inFlight) return;
+    const doneSentinel = `${PS_DONE_PREFIX}${this.inFlight.id}__`;
+    if (trimmed === doneSentinel) {
+      const item = this.inFlight;
+      this.inFlight = null;
+      try {
+        const envelope = parseFramedPsResponse(item.lines, item.id);
+        if (envelope && envelope.ok === false) {
+          this._rejectItem(
+            item,
+            new Error(envelope.error || `PowerShell operation "${item.op}" failed`)
+          );
+        } else {
+          const payload =
+            envelope && envelope.ok === true && 'data' in envelope
+              ? envelope.data
+              : envelope;
+          this._resolveItem(item, payload);
+        }
+      } catch (parseErr) {
+        this._rejectItem(
+          item,
+          parseErr instanceof Error ? parseErr : new Error(String(parseErr))
+        );
+      }
+      this._pump();
+      return;
+    }
+
+    if (this.inFlight.lines.length < 5000) {
+      this.inFlight.lines.push(clean);
+    }
+  }
+
+  _onProcessError(child, err) {
+    if (child !== this.proc) return;
+    this.lastSpawnError = err;
+    const spawnErr = new Error(
+      `PowerShell host could not spawn (${err?.code || 'ERR'}): ${err?.message || String(err)}`
+    );
+    spawnErr.code = err?.code || 'PS_SPAWN_ERROR';
+    spawnErr.isSpawnError = true;
+    this._killCurrentProc();
+    if (this.inFlight) {
+      const cur = this.inFlight;
+      this.inFlight = null;
+      this._rejectItem(cur, spawnErr);
+    }
+    this._failAllQueued(spawnErr);
+  }
+
+  _onProcessExit(child, code, signal) {
+    if (child !== this.proc) return;
+    const wasReady = this.ready;
+    const stderrSummary = this.recentStderr.trim();
+    this._clearBootTimer();
+    this.proc = null;
+    this.ready = false;
+    this.booting = false;
+    this.stdoutBuf = '';
+    this.recentStderr = '';
+
+    const detail = stderrSummary ? `: ${stderrSummary.slice(-400)}` : '';
+    const exitErr = new Error(
+      `PowerShell host exited unexpectedly (code=${code ?? 'null'}, signal=${signal || 'none'})${detail}`
+    );
+    exitErr.code = wasReady ? 'PS_HOST_CRASH' : 'PS_BOOT_EXIT';
+
+    if (this.inFlight) {
+      const cur = this.inFlight;
+      this.inFlight = null;
+      this._rejectItem(cur, exitErr);
+    }
+
+    if (!wasReady) {
+      this._failAllQueued(exitErr);
+      return;
+    }
+
+    if (!this.disposed && this.queue.length > 0) {
+      this._pump();
+    }
+  }
+
+  _onInFlightTimeout(item) {
+    if (this.inFlight !== item || item.settled) return;
+    this.inFlight = null;
+    const timeoutErr = new Error(
+      `PowerShell operation "${item.op}" timed out after ${item.timeoutMs}ms`
+    );
+    timeoutErr.code = 'PS_TIMEOUT';
+    this._killCurrentProc();
+    this._rejectItem(item, timeoutErr);
+    if (!this.disposed && this.queue.length > 0) {
+      this._pump();
+    }
+  }
+
+  _pump() {
+    if (this.disposed || this.inFlight || this.queue.length === 0) return;
+
+    if (!this.proc) {
+      this._startProcess();
+      return;
+    }
+    if (!this.ready) return;
+
+    while (this.queue.length > 0) {
+      const item = this.queue.shift();
+      if (!item || item.settled) continue;
+      if (item.queueTimer) {
+        clearTimeout(item.queueTimer);
+        item.queueTimer = null;
+      }
+      if (item.isAction && this.isEmergencyStoppedFn()) {
+        this._rejectItem(item, makeEmergencyStopError());
+        continue;
+      }
+
+      this.inFlight = item;
+      item.lines = [];
+      item.timer = setTimeout(() => {
+        this._onInFlightTimeout(item);
+      }, item.timeoutMs);
+      if (typeof item.timer.unref === 'function') {
+        item.timer.unref();
+      }
+
+      const payloadLine = serializeJsonAsciiSafe({
+        id: item.id,
+        op: item.op,
+        params: item.params,
+      });
+
+      try {
+        if (!this.proc || !this.proc.stdin || this.proc.stdin.destroyed) {
+          throw new Error('PowerShell host stdin is not writable');
+        }
+        this.proc.stdin.write(`${payloadLine}\r\n`);
+      } catch (writeErr) {
+        this.inFlight = null;
+        this._rejectItem(
+          item,
+          writeErr instanceof Error ? writeErr : new Error(String(writeErr))
+        );
+        this._killCurrentProc();
+        if (!this.disposed && this.queue.length > 0) {
+          this._pump();
+        }
+      }
+      return;
+    }
+  }
+
+  _enqueueRequest(op, params, options) {
+    const priority = options.priority || (op === 'get_active_window' ? 'normal' : 'high');
+    const timeoutMs =
+      options.timeoutMs ??
+      (op === 'get_active_window' ? ACTIVE_WINDOW_TIMEOUT_MS : PS_ACTION_TIMEOUT_MS);
+    const isAction =
+      options.isAction !== undefined
+        ? Boolean(options.isAction)
+        : op === 'locate_window' || op === 'execute_action';
+
+    if (this.disposed) {
+      const err = new Error('PowerShell host is shut down');
+      err.code = 'PS_DISPOSED';
+      return Promise.reject(err);
+    }
+    if (isAction && this.isEmergencyStoppedFn()) {
+      return Promise.reject(makeEmergencyStopError());
+    }
+
+    return new Promise((resolve, reject) => {
+      const item = {
+        id: this._nextRequestId(),
+        op,
+        params: params || {},
+        priority,
+        timeoutMs,
+        isAction,
+        resolve,
+        reject,
+        settled: false,
+        timer: null,
+        queueTimer: null,
+        lines: [],
+      };
+
+      // Queue-wait timeout protects callers (e.g. 5s active window probes) from waiting
+      // indefinitely behind a slow action or cold boot without killing the host process.
+      item.queueTimer = setTimeout(() => {
+        if (item.settled || this.inFlight === item) return;
+        const idx = this.queue.indexOf(item);
+        if (idx !== -1) {
+          this.queue.splice(idx, 1);
+        }
+        const err = new Error(
+          `PowerShell operation "${op}" timed out waiting in queue after ${timeoutMs}ms`
+        );
+        err.code = 'PS_QUEUE_TIMEOUT';
+        this._rejectItem(item, err);
+      }, timeoutMs);
+      if (typeof item.queueTimer.unref === 'function') {
+        item.queueTimer.unref();
+      }
+
+      if (priority === 'high') {
+        let insertAt = 0;
+        while (insertAt < this.queue.length && this.queue[insertAt].priority === 'high') {
+          insertAt += 1;
+        }
+        this.queue.splice(insertAt, 0, item);
+      } else {
+        this.queue.push(item);
+      }
+
+      this._pump();
+    });
+  }
+
+  async request(op, params = {}, options = {}) {
+    const isActiveWindow = op === 'get_active_window';
+    const isAction =
+      options.isAction !== undefined
+        ? Boolean(options.isAction)
+        : op === 'locate_window' || op === 'execute_action';
+    const timeoutMs =
+      options.timeoutMs ??
+      (isActiveWindow ? ACTIVE_WINDOW_TIMEOUT_MS : PS_ACTION_TIMEOUT_MS);
+
+    if (isActiveWindow && this.activeWindowCoalesced) {
+      return this.activeWindowCoalesced;
+    }
+
+    const run = async () => {
+      try {
+        return await this._enqueueRequest(op, params, { ...options, isAction, timeoutMs });
+      } catch (err) {
+        const canFallback =
+          typeof this.fallbackExecFn === 'function' &&
+          !this.disposed &&
+          !err?.isSpawnError &&
+          err?.code !== 'EMERGENCY_STOP' &&
+          (err?.code === 'PS_BOOT_EXIT' ||
+            err?.code === 'PS_BOOT_ERROR' ||
+            err?.code === 'PS_BOOT_TIMEOUT') &&
+          !(isAction && this.isEmergencyStoppedFn());
+        if (canFallback) {
+          console.warn(
+            `[Echoform Desktop] Persistent PowerShell host unavailable (${err.message}); falling back to one-shot execution for "${op}".`
+          );
+          return this.fallbackExecFn(op, params, timeoutMs, isAction);
+        }
+        throw err;
+      }
+    };
+
+    const promise = run();
+    if (isActiveWindow) {
+      this.activeWindowCoalesced = promise.finally(() => {
+        if (this.activeWindowCoalesced === promise) {
+          this.activeWindowCoalesced = null;
+        }
+      });
+      return this.activeWindowCoalesced;
+    }
+    return promise;
+  }
+
+  emergencyStop() {
+    const stopErr = makeEmergencyStopError();
+    this._killCurrentProc();
+    if (this.inFlight) {
+      const cur = this.inFlight;
+      this.inFlight = null;
+      this._rejectItem(cur, stopErr);
+    }
+    this._failAllQueued(stopErr);
+    this.activeWindowCoalesced = null;
+  }
+
+  dispose() {
+    this.disposed = true;
+    const shutdownErr = new Error('PowerShell host shut down');
+    shutdownErr.code = 'PS_DISPOSED';
+    this._killCurrentProc();
+    if (this.inFlight) {
+      const cur = this.inFlight;
+      this.inFlight = null;
+      this._rejectItem(cur, shutdownErr);
+    }
+    this._failAllQueued(shutdownErr);
+    this.activeWindowCoalesced = null;
+  }
+}
+
+const psHost = new PsHostSession({
+  fallbackExecFn: execPowerShellOneShot,
+  isEmergencyStoppedFn: () => emergencyStopActive,
+});
 
 function execFileAsync(command, args, timeoutMs = ACTIVE_WINDOW_TIMEOUT_MS) {
   return new Promise((resolve, reject) => {
@@ -199,7 +1409,7 @@ let activeWindowProbe = null;
 
 /**
  * Single-flight wrapper: the renderer poller, global hotkeys and the worker can
- * all ask at once; share one PowerShell probe instead of piling up processes.
+ * all ask at once; share one OS probe instead of piling up requests.
  */
 function getActiveWindowInfo() {
   if (activeWindowProbe) return activeWindowProbe;
@@ -284,47 +1494,14 @@ async function getActiveWindowInfoUncached() {
     }
 
     if (platform === 'win32') {
-      const psScript = PS_UTF8_PREAMBLE + `
-Add-Type @"
-using System;
-using System.Runtime.InteropServices;
-using System.Text;
-public class Win32Focus {
-  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
-  [DllImport("user32.dll")] public static extern int GetWindowText(IntPtr hWnd, StringBuilder text, int count);
-  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
-}
-"@
-$hwnd = [Win32Focus]::GetForegroundWindow()
-$sb = New-Object System.Text.StringBuilder 512
-[void][Win32Focus]::GetWindowText($hwnd, $sb, $sb.Capacity)
-$pidOut = 0
-[void][Win32Focus]::GetWindowThreadProcessId($hwnd, [ref]$pidOut)
-$proc = Get-Process -Id $pidOut -ErrorAction SilentlyContinue
-$procName = if ($proc -and $proc.ProcessName) { $proc.ProcessName } else { "" }
-$uiControl = ""
-try {
-  Add-Type -AssemblyName UIAutomationClient -ErrorAction Stop
-  $el = [System.Windows.Automation.AutomationElement]::FocusedElement
-  if ($null -ne $el -and $el.Current.Name) {
-    $uiControl = [string]$el.Current.Name
-  }
-} catch {
-  $uiControl = ""
-}
-Write-Output ("{0}|||{1}|||{2}" -f $procName, $sb.ToString(), $uiControl)
-`;
-      const output = await execFileAsync('powershell.exe', [
-        '-NoProfile',
-        '-NonInteractive',
-        '-Command',
-        psScript,
-      ]);
-      const [processName = '', windowTitle = '', uiControl = ''] =
-        output.split('|||');
-      const trimmedProc = processName.trim();
-      const trimmedTitle = windowTitle.trim();
-      const trimmedControl = uiControl.trim();
+      const info = await psHost.request(
+        'get_active_window',
+        {},
+        { priority: 'normal', timeoutMs: ACTIVE_WINDOW_TIMEOUT_MS, isAction: false }
+      );
+      const trimmedProc = String(info?.processName || '').trim();
+      const trimmedTitle = String(info?.windowTitle || '').trim();
+      const trimmedControl = String(info?.uiControl || '').trim();
       if (trimmedProc || trimmedTitle) {
         return annotateWindowPrivacy({
           appName: trimmedProc || 'Desktop App',
@@ -670,11 +1847,20 @@ async function httpJsonRequest(urlString, method = 'GET', bodyObj = null, timeou
     if (cookieHeader) {
       headers.Cookie = cookieHeader;
     }
+    const workerToken = getWorkerBearerToken();
+    if (
+      workerToken &&
+      isWorkerJobsPath(parsedUrl.pathname) &&
+      isTrustedWorkerAuthHost(parsedUrl)
+    ) {
+      headers.Authorization = `Bearer ${workerToken}`;
+    }
 
-    const req = http.request(
+    const transport = parsedUrl.protocol === 'https:' ? https : http;
+    const req = transport.request(
       {
         hostname: parsedUrl.hostname,
-        port: parsedUrl.port || 80,
+        port: parsedUrl.port || (parsedUrl.protocol === 'https:' ? 443 : 80),
         path: `${parsedUrl.pathname}${parsedUrl.search}`,
         method,
         headers: Object.keys(headers).length > 0 ? headers : undefined,
@@ -835,53 +2021,9 @@ function translateHotkeyToSendKeys(rawHotkey) {
   return translated.join('|||');
 }
 
-function execPowerShellWithEnv(
-  psScript,
-  extraEnv = {},
-  timeoutMs = PS_ACTION_TIMEOUT_MS
-) {
-  return new Promise((resolve, reject) => {
-    if (emergencyStopActive) {
-      const stopErr = new Error('emergency_stop');
-      stopErr.code = 'EMERGENCY_STOP';
-      reject(stopErr);
-      return;
-    }
-
-    const child = execFile(
-      'powershell.exe',
-      ['-NoProfile', '-NonInteractive', '-Command', psScript],
-      {
-        timeout: timeoutMs,
-        windowsHide: true,
-        env: { ...process.env, ...extraEnv },
-      },
-      (err, stdout, stderr) => {
-        activePsChildren.delete(child);
-        if (emergencyStopActive) {
-          const stopErr = new Error('emergency_stop');
-          stopErr.code = 'EMERGENCY_STOP';
-          reject(stopErr);
-          return;
-        }
-        if (err) {
-          reject(new Error(stderr ? String(stderr).trim() : err.message));
-          return;
-        }
-        resolve(String(stdout || '').trim());
-      }
-    );
-    activePsChildren.add(child);
-  });
-}
-
 function killActivePowerShellChildren() {
   for (const child of Array.from(activePsChildren)) {
-    try {
-      child.kill();
-    } catch {
-      // Best-effort process termination
-    }
+    killChildProcessSafely(child);
     activePsChildren.delete(child);
   }
 }
@@ -1149,6 +2291,19 @@ async function runTwinCursorDesktopDemo() {
   return { ok: true, cursors: agents.length, physicalMouseMoved: false };
 }
 
+async function locateWindow(targetSpec, timeoutMs = PS_ACTION_TIMEOUT_MS) {
+  return psHost.request(
+    'locate_window',
+    {
+      targetApp: String(targetSpec?.targetApp || ''),
+      targetProc: String(targetSpec?.targetProc || ''),
+      targetWin: String(targetSpec?.targetWin || ''),
+      targetEl: String(targetSpec?.targetEl || ''),
+    },
+    { priority: 'high', timeoutMs, isAction: true }
+  );
+}
+
 async function executeWin32DesktopAction(job, rpaSpec) {
   if (emergencyStopActive) {
     return {
@@ -1194,142 +2349,6 @@ async function executeWin32DesktopAction(job, rpaSpec) {
     };
   }
 
-  // Phase A: Locate target HWND & UIA control BoundingRectangle WITHOUT moving the user's real mouse.
-  const locateScript = PS_UTF8_PREAMBLE + `
-$ErrorActionPreference = 'Stop'
-Add-Type -AssemblyName UIAutomationClient -ErrorAction SilentlyContinue
-Add-Type @"
-using System;
-using System.Runtime.InteropServices;
-public class EchoformLocate {
-  [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
-  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
-  [DllImport("user32.dll")] public static extern IntPtr SetProcessDpiAwarenessContext(IntPtr value);
-  [DllImport("shcore.dll")] public static extern int SetProcessDpiAwareness(int awareness);
-  [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
-  public static void EnableDpiAwareness() {
-    try { if (SetProcessDpiAwarenessContext(new IntPtr(-4)) != IntPtr.Zero) return; } catch {}
-    try { if (SetProcessDpiAwareness(2) == 0) return; } catch {}
-    try { SetProcessDPIAware(); } catch {}
-  }
-}
-"@
-[EchoformLocate]::EnableDpiAwareness()
-
-$targetApp = [string]($env:ECHOFORM_TARGET_APP)
-$targetProc = [string]($env:ECHOFORM_TARGET_PROC)
-$targetWin = [string]($env:ECHOFORM_TARGET_WIN)
-$targetEl = [string]($env:ECHOFORM_TARGET_EL)
-
-$procToken = ($targetProc -replace '\\.exe$', '').Trim()
-$winFull = $targetWin.Trim()
-$appFull = $targetApp.Trim()
-
-$escProc = if ($procToken) { [System.Management.Automation.WildcardPattern]::Escape($procToken) } else { '' }
-$escWin = if ($winFull) { [System.Management.Automation.WildcardPattern]::Escape($winFull) } else { '' }
-$escApp = if ($appFull) { [System.Management.Automation.WildcardPattern]::Escape($appFull) } else { '' }
-
-$candidates = @(Get-Process | Where-Object {
-  $_.MainWindowHandle -ne 0 -and
-  $_.MainWindowTitle -notlike 'Echoform Capture*' -and
-  $_.MainWindowTitle -notlike 'Echoform Workforce*'
-})
-
-$matches = @()
-if ($procToken) {
-  $matches = @($candidates | Where-Object { $_.ProcessName -ieq $procToken })
-  if ($matches.Count -eq 0) {
-    $matches = @($candidates | Where-Object { $_.ProcessName -like "*$escProc*" })
-  }
-  if ($matches.Count -gt 1 -and $winFull) {
-    $narrowed = @($matches | Where-Object { $_.MainWindowTitle -like "*$escWin*" })
-    if ($narrowed.Count -gt 0) { $matches = $narrowed }
-  }
-}
-if ($matches.Count -eq 0 -and $winFull) {
-  $matches = @($candidates | Where-Object { $_.MainWindowTitle -like "*$escWin*" })
-}
-if ($matches.Count -eq 0 -and $appFull -and $appFull -ine 'Desktop Application') {
-  $matches = @($candidates | Where-Object { $_.ProcessName -ieq $appFull })
-  if ($matches.Count -eq 0) {
-    $matches = @($candidates | Where-Object { $_.MainWindowTitle -like "*$escApp*" -or $_.ProcessName -like "*$escApp*" })
-  }
-}
-
-if ($matches.Count -eq 0) {
-  @{ found = $false; reason = "No running window matched $targetApp" } | ConvertTo-Json -Compress
-  exit 0
-}
-
-$distinctProcs = @($matches | Select-Object -ExpandProperty ProcessName -Unique)
-if ($distinctProcs.Count -gt 1) {
-  @{
-    found = $false
-    ambiguous = $true
-    reason = ("Ambiguous target '{0}' matched multiple applications: {1}" -f $targetApp, ($distinctProcs -join ', '))
-  } | ConvertTo-Json -Compress
-  exit 0
-}
-
-$match = $matches[0]
-$hwnd = $match.MainWindowHandle
-$rect = New-Object EchoformLocate+RECT
-[void][EchoformLocate]::GetWindowRect($hwnd, [ref]$rect)
-$boxLeft = $rect.Left
-$boxTop = $rect.Top
-$boxWidth = [Math]::Max(80, $rect.Right - $rect.Left)
-$boxHeight = [Math]::Max(40, $rect.Bottom - $rect.Top)
-$tx = [int](($rect.Left + $rect.Right) / 2)
-$ty = [int](($rect.Top + $rect.Bottom) / 2)
-$uiaMatched = $false
-$hasUiaRect = $false
-
-if ($targetEl) {
-  try {
-    $root = [System.Windows.Automation.AutomationElement]::FromHandle($hwnd)
-    if ($root) {
-      $nameCond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::NameProperty, $targetEl)
-      $el = $root.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $nameCond)
-      if (-not $el) {
-        $idCond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::AutomationIdProperty, $targetEl)
-        $el = $root.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $idCond)
-      }
-      if ($el) {
-        $uiaMatched = $true
-        $b = $el.Current.BoundingRectangle
-        if (-not [double]::IsInfinity($b.Width) -and -not [double]::IsNaN($b.Width) -and $b.Width -gt 0 -and $b.Height -gt 0) {
-          $hasUiaRect = $true
-          $boxLeft = [int]$b.Left
-          $boxTop = [int]$b.Top
-          $boxWidth = [int]$b.Width
-          $boxHeight = [int]$b.Height
-          $tx = [int]($b.Left + ($b.Width / 2))
-          $ty = [int]($b.Top + ($b.Height / 2))
-        }
-      }
-    }
-  } catch {
-    $uiaMatched = $false
-    $hasUiaRect = $false
-  }
-}
-
-@{
-  found = $true
-  hwnd = [int64]$hwnd
-  processName = [string]$match.ProcessName
-  windowTitle = [string]$match.MainWindowTitle
-  uiaMatched = $uiaMatched
-  hasUiaRect = $hasUiaRect
-  tx = $tx
-  ty = $ty
-  boxLeft = $boxLeft
-  boxTop = $boxTop
-  boxWidth = $boxWidth
-  boxHeight = $boxHeight
-} | ConvertTo-Json -Compress
-`;
-
   const shouldType =
     rpaSpec.shouldType === true ||
     rpaSpec.action === 'type' ||
@@ -1340,24 +2359,19 @@ if ($targetEl) {
         .replace(/[\x00-\x1F\x7F]/g, '')
     : '';
 
-  const envPayload = {
-    ECHOFORM_TARGET_APP: targetApp,
-    ECHOFORM_TARGET_PROC: String(rpaSpec.processName || ''),
-    ECHOFORM_TARGET_WIN: targetWin,
-    ECHOFORM_TARGET_EL: String(rpaSpec.targetElement || ''),
-    ECHOFORM_HOTKEY: rawHotkey,
-    ECHOFORM_SENDKEYS: translatedSendKeys,
-    ECHOFORM_VALUE: rawValueToType,
-  };
-
+  // Phase A: Locate target HWND & UIA control BoundingRectangle via persistent PowerShell host
+  // WITHOUT moving the user's real mouse.
   let located;
   try {
-    const rawLocate = await execPowerShellWithEnv(
-      locateScript,
-      envPayload,
+    located = await locateWindow(
+      {
+        targetApp,
+        targetProc: String(rpaSpec.processName || ''),
+        targetWin,
+        targetEl: String(rpaSpec.targetElement || ''),
+      },
       PS_ACTION_TIMEOUT_MS
     );
-    located = JSON.parse(rawLocate);
   } catch (err) {
     if (emergencyStopActive || err?.code === 'EMERGENCY_STOP') {
       return {
@@ -1508,242 +2522,21 @@ if ($targetEl) {
     box: overlayCoords.box,
   });
 
-  const actScript = PS_UTF8_PREAMBLE + `
-$ErrorActionPreference = 'Stop'
-Add-Type -AssemblyName UIAutomationClient -ErrorAction SilentlyContinue
-Add-Type -AssemblyName System.Windows.Forms -ErrorAction SilentlyContinue
-Add-Type @"
-using System;
-using System.Runtime.InteropServices;
-using System.Threading;
-public class EchoformAct {
-  [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X; public int Y; }
-  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
-  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
-  [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
-  [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr hWnd);
-  [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
-  [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr hWnd);
-  [DllImport("user32.dll")] public static extern IntPtr GetAncestor(IntPtr hWnd, uint gaFlags);
-  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
-  [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
-  [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
-  [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT lpPoint);
-  [DllImport("user32.dll")] public static extern bool SetCursorPos(int X, int Y);
-  [DllImport("user32.dll")] public static extern void mouse_event(uint dwFlags, int dx, int dy, uint dwData, UIntPtr dwExtraInfo);
-  [DllImport("user32.dll")] public static extern IntPtr SetProcessDpiAwarenessContext(IntPtr value);
-  [DllImport("shcore.dll")] public static extern int SetProcessDpiAwareness(int awareness);
-  [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
-  public static void EnableDpiAwareness() {
-    try { if (SetProcessDpiAwarenessContext(new IntPtr(-4)) != IntPtr.Zero) return; } catch {}
-    try { if (SetProcessDpiAwareness(2) == 0) return; } catch {}
-    try { SetProcessDPIAware(); } catch {}
-  }
-  public static bool IsWindowActiveOrOwned(IntPtr target) {
-    IntPtr fg = GetForegroundWindow();
-    if (fg == IntPtr.Zero) return false;
-    if (fg == target) return true;
-    if (GetAncestor(fg, 2) == target) return true;
-    if (GetAncestor(fg, 3) == target) return true;
-    return false;
-  }
-  public static bool TryFocusWindow(IntPtr target) {
-    if (!IsWindow(target)) return false;
-    if (IsIconic(target)) ShowWindow(target, 9);
-    if (IsWindowActiveOrOwned(target)) return true;
-    SetForegroundWindow(target);
-    if (IsWindowActiveOrOwned(target)) return true;
-    IntPtr fg = GetForegroundWindow();
-    uint curTid = GetCurrentThreadId();
-    uint dummy;
-    uint fgTid = fg != IntPtr.Zero ? GetWindowThreadProcessId(fg, out dummy) : 0;
-    uint targetTid = GetWindowThreadProcessId(target, out dummy);
-    bool attachedFg = false;
-    bool attachedTarget = false;
-    try {
-      if (fgTid != 0 && fgTid != curTid) attachedFg = AttachThreadInput(curTid, fgTid, true);
-      if (targetTid != 0 && targetTid != curTid && targetTid != fgTid) attachedTarget = AttachThreadInput(curTid, targetTid, true);
-      BringWindowToTop(target);
-      SetForegroundWindow(target);
-    } finally {
-      if (attachedTarget) AttachThreadInput(curTid, targetTid, false);
-      if (attachedFg) AttachThreadInput(curTid, fgTid, false);
-    }
-    for (int i = 0; i < 6; i++) {
-      if (IsWindowActiveOrOwned(target)) return true;
-      Thread.Sleep(25);
-    }
-    return IsWindowActiveOrOwned(target);
-  }
-}
-"@
-[EchoformAct]::EnableDpiAwareness()
-
-$hwnd = [IntPtr][int64]($env:ECHOFORM_TARGET_HWND)
-$tx = [int]($env:ECHOFORM_TX)
-$ty = [int]($env:ECHOFORM_TY)
-$targetEl = [string]($env:ECHOFORM_TARGET_EL)
-$hotkey = [string]($env:ECHOFORM_HOTKEY)
-$sendKeysRaw = [string]($env:ECHOFORM_SENDKEYS)
-$lookupVal = [string]($env:ECHOFORM_VALUE)
-$hasUiaRect = ($env:ECHOFORM_HAS_UIA_RECT -eq '1')
-
-$invokedVia = 'none'
-$physicalMouseMoved = $false
-$windowFocused = $false
-$keysSent = ''
-$uiaDone = $false
-$failed = $false
-$failReason = ''
-
-# Tier 1: Background UIA patterns (Invoke / Value / Toggle / SelectionItem) — ZERO physical mouse hijack!
-if ($targetEl) {
+  let actRes;
   try {
-    $root = [System.Windows.Automation.AutomationElement]::FromHandle($hwnd)
-    if ($root) {
-      $nameCond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::NameProperty, $targetEl)
-      $el = $root.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $nameCond)
-      if (-not $el) {
-        $idCond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::AutomationIdProperty, $targetEl)
-        $el = $root.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $idCond)
-      }
-      if ($el) {
-        if ($lookupVal) {
-          $valPat = $null
-          if ($el.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$valPat)) {
-            $valPat.SetValue($lookupVal)
-            $invokedVia = 'uia_value_pattern_background'
-            $uiaDone = $true
-          }
-        }
-        $invPat = $null
-        if (-not $uiaDone -and $el.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$invPat)) {
-          $invPat.Invoke()
-          $invokedVia = 'uia_invoke_pattern_background'
-          $uiaDone = $true
-        }
-        $togPat = $null
-        if (-not $uiaDone -and $el.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref]$togPat)) {
-          $togPat.Toggle()
-          $invokedVia = 'uia_toggle_pattern_background'
-          $uiaDone = $true
-        }
-        $selPat = $null
-        if (-not $uiaDone -and $el.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$selPat)) {
-          $selPat.Select()
-          $invokedVia = 'uia_selection_pattern_background'
-          $uiaDone = $true
-        }
-      }
-    }
-  } catch {
-    $uiaDone = $false
-  }
-}
-
-# Tier 2: TwinCursor <40ms micro-slice borrow & immediate restore (waits for human mouse idle gap first)
-if (-not $uiaDone -or $sendKeysRaw) {
-  if (-not $uiaDone -and -not $hasUiaRect -and -not $sendKeysRaw) {
-    $failed = $true
-    $failReason = "UIA control '$targetEl' has no clickable bounding rectangle; aborted instead of blind center click."
-  } else {
-    $p1 = New-Object EchoformAct+POINT
-    $p2 = New-Object EchoformAct+POINT
-    $waited = 0
-    while ($waited -lt 1200) {
-      [void][EchoformAct]::GetCursorPos([ref]$p1)
-      Start-Sleep -Milliseconds 120
-      [void][EchoformAct]::GetCursorPos([ref]$p2)
-      if ($p1.X -eq $p2.X -and $p1.Y -eq $p2.Y) { break }
-      $waited += 120
-    }
-
-    $origCursor = New-Object EchoformAct+POINT
-    [void][EchoformAct]::GetCursorPos([ref]$origCursor)
-    $origFg = [EchoformAct]::GetForegroundWindow()
-
-    try {
-      $windowFocused = [EchoformAct]::TryFocusWindow($hwnd)
-      if (-not $windowFocused) {
-        $failed = $true
-        $failReason = 'Failed to bring target window to foreground (Windows foreground lock or elevated UIPI target); OS input aborted.'
-      } else {
-        if (-not $uiaDone -and $hasUiaRect) {
-          [void][EchoformAct]::SetCursorPos($tx, $ty)
-          [EchoformAct]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)
-          Start-Sleep -Milliseconds 15
-          [EchoformAct]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
-          $invokedVia = 'twin_cursor_micro_slice_restore'
-          $physicalMouseMoved = $true
-        }
-
-        if ($sendKeysRaw) {
-          $codes = $sendKeysRaw.Split([string[]]@('|||'), [System.StringSplitOptions]::RemoveEmptyEntries)
-          $sentAny = $false
-          foreach ($code in $codes) {
-            if (-not [EchoformAct]::IsWindowActiveOrOwned($hwnd)) {
-              $failed = $true
-              $failReason = 'Target window lost foreground focus before SendKeys completed; remaining keys aborted.'
-              break
-            }
-            [System.Windows.Forms.SendKeys]::SendWait($code)
-            $sentAny = $true
-            Start-Sleep -Milliseconds 40
-          }
-          if ($sentAny) {
-            $keysSent = $hotkey.Trim()
-            if ($invokedVia -eq 'none') {
-              $invokedVia = 'sendkeys_hotkey'
-            }
-          }
-        }
-
-        if (-not $failed -and -not $uiaDone -and $hasUiaRect -and $lookupVal) {
-          if (-not [EchoformAct]::IsWindowActiveOrOwned($hwnd)) {
-            $failed = $true
-            $failReason = 'Target window lost foreground focus before typing value; input aborted.'
-          } else {
-            $escaped = ($lookupVal -replace '([+^%~(){}\\[\\]])', '{$1}')
-            [System.Windows.Forms.SendKeys]::SendWait($escaped)
-            $keysSent = if ($keysSent) { "$keysSent + value" } else { 'typed_value' }
-          }
-        }
-      }
-    } finally {
-      # Always restore the human's real pointer and active foreground window, even on error
-      if ($physicalMouseMoved) {
-        [void][EchoformAct]::SetCursorPos($origCursor.X, $origCursor.Y)
-      }
-      if ($windowFocused -and $origFg -ne [IntPtr]::Zero -and $origFg -ne $hwnd) {
-        [void][EchoformAct]::SetForegroundWindow($origFg)
-      }
-    }
-  }
-}
-
-@{
-  mode = 'twin_cursor_uia'
-  failed = $failed
-  reason = $failReason
-  windowFocused = $windowFocused
-  physicalMouseMoved = $physicalMouseMoved
-  invokedVia = $invokedVia
-  keysSent = $keysSent
-} | ConvertTo-Json -Compress
-`;
-
-  let rawAct;
-  try {
-    rawAct = await execPowerShellWithEnv(
-      actScript,
+    actRes = await psHost.request(
+      'execute_action',
       {
-        ...envPayload,
-        ECHOFORM_TARGET_HWND: String(located.hwnd),
-        ECHOFORM_TX: String(located.tx),
-        ECHOFORM_TY: String(located.ty),
-        ECHOFORM_HAS_UIA_RECT: located.hasUiaRect ? '1' : '0',
+        hwnd: Number(located.hwnd),
+        tx: Number(located.tx),
+        ty: Number(located.ty),
+        targetEl: String(rpaSpec.targetElement || ''),
+        hotkey: rawHotkey,
+        sendKeysRaw: translatedSendKeys,
+        lookupVal: rawValueToType,
+        hasUiaRect: Boolean(located.hasUiaRect),
       },
-      PS_ACTION_TIMEOUT_MS
+      { priority: 'high', timeoutMs: PS_ACTION_TIMEOUT_MS, isAction: true }
     );
   } catch (err) {
     if (emergencyStopActive || err?.code === 'EMERGENCY_STOP') {
@@ -1760,22 +2553,75 @@ if (-not $uiaDone -or $sendKeysRaw) {
     throw err;
   }
 
-  try {
-    const actRes = JSON.parse(rawAct);
-    return {
-      ...actRes,
-      processName: located.processName,
-      uiaMatched: Boolean(located.uiaMatched),
-      cursorTo: [dipCoords.x, dipCoords.y],
-    };
-  } catch {
+  if (!actRes || typeof actRes !== 'object') {
     return {
       failed: true,
       mode: 'twin_cursor_uia',
-      rawOutput: rawAct,
-      reason: 'Unexpected non-JSON output from Win32 action script.',
+      reason: 'Unexpected non-object output from persistent Win32 PowerShell host.',
     };
   }
+
+  return {
+    ...actRes,
+    processName: located.processName,
+    uiaMatched: Boolean(located.uiaMatched),
+    cursorTo: [dipCoords.x, dipCoords.y],
+  };
+}
+
+function startJobHeartbeat(jobId, intervalMs = WORKER_HEARTBEAT_MS, baseUrl = PROD_URL) {
+  let stopped = false;
+  let inFlight = false;
+  const url = `${baseUrl}/api/worker/jobs/${encodeURIComponent(jobId)}/heartbeat`;
+
+  const stop = () => {
+    if (stopped) return;
+    stopped = true;
+    clearInterval(timer);
+    if (activeJobHeartbeat && activeJobHeartbeat.stop === stop) {
+      activeJobHeartbeat = null;
+    }
+  };
+
+  const sendBeat = async () => {
+    if (stopped || inFlight || emergencyStopActive || isQuitting) return null;
+    inFlight = true;
+    try {
+      const res = await httpJsonRequest(
+        url,
+        'POST',
+        { workerId: WORKER_ID },
+        4000
+      );
+      if (res.statusCode === 404 || res.statusCode === 409) {
+        stop();
+      } else if (res.statusCode < 200 || res.statusCode >= 300) {
+        console.warn(
+          `[Echoform Worker] Lease heartbeat for job ${jobId} returned status=${res.statusCode}.`
+        );
+      }
+      return res;
+    } catch (err) {
+      console.warn(
+        `[Echoform Worker] Lease heartbeat error for job ${jobId}:`,
+        err instanceof Error ? err.message : String(err)
+      );
+      return null;
+    } finally {
+      inFlight = false;
+    }
+  };
+
+  const timer = setInterval(() => {
+    void sendBeat();
+  }, intervalMs);
+  if (typeof timer.unref === 'function') {
+    timer.unref();
+  }
+
+  const handle = { stop, sendBeat };
+  activeJobHeartbeat = handle;
+  return handle;
 }
 
 async function postWorkerJobResult(jobId, status, output) {
@@ -1818,8 +2664,11 @@ async function pollDesktopWorkerJobsOnce() {
     if (listRes.statusCode === 401 || listRes.statusCode === 403) {
       if (!workerAuthWarned) {
         workerAuthWarned = true;
+        const authHint = getWorkerBearerToken()
+          ? 'Verify ECHOFORM_WORKER_TOKEN matches the backend worker token configuration.'
+          : 'Sign in to the Echoform Workforce window (or set ECHOFORM_WORKER_TOKEN) so this desktop worker can claim jobs.';
         console.warn(
-          `[Echoform Worker] Poll returned ${listRes.statusCode} (unauthenticated). Sign in to the Echoform Workforce window so this desktop worker can claim jobs.`
+          `[Echoform Worker] Poll returned ${listRes.statusCode} (unauthenticated; auth=${describeWorkerAuthMode()}). ${authHint}`
         );
       }
       return;
@@ -1861,8 +2710,11 @@ async function pollDesktopWorkerJobsOnce() {
       if (claimRes.statusCode === 401 || claimRes.statusCode === 403) {
         if (!workerAuthWarned) {
           workerAuthWarned = true;
+          const authHint = getWorkerBearerToken()
+            ? 'Verify ECHOFORM_WORKER_TOKEN matches the backend worker token configuration.'
+            : 'Sign in to the Echoform Workforce window (or set ECHOFORM_WORKER_TOKEN).';
           console.warn(
-            `[Echoform Worker] Claim returned ${claimRes.statusCode} (unauthenticated). Sign in to the Echoform Workforce window.`
+            `[Echoform Worker] Claim returned ${claimRes.statusCode} (unauthenticated; auth=${describeWorkerAuthMode()}). ${authHint}`
           );
         }
         return;
@@ -1899,59 +2751,64 @@ async function pollDesktopWorkerJobsOnce() {
         note: 'Simulated dry-run acknowledgment (no OS input performed).',
       });
 
-      if (process.platform === 'win32' && liveDesktopExecution && executionMode === 'live') {
-        try {
-          const execRes = await executeWin32DesktopAction(job, rpaSpec);
-          if (
-            emergencyStopActive ||
-            (execRes &&
-              (execRes.emergencyStop ||
-                execRes.blocked ||
-                execRes.failed ||
-                execRes.error))
-          ) {
+      const heartbeat = startJobHeartbeat(job.id, WORKER_HEARTBEAT_MS, PROD_URL);
+      try {
+        if (process.platform === 'win32' && liveDesktopExecution && executionMode === 'live') {
+          try {
+            const execRes = await executeWin32DesktopAction(job, rpaSpec);
+            if (
+              emergencyStopActive ||
+              (execRes &&
+                (execRes.emergencyStop ||
+                  execRes.blocked ||
+                  execRes.failed ||
+                  execRes.error))
+            ) {
+              finalStatus = 'failed';
+            }
+            resultOutput = JSON.stringify({
+              workerId: WORKER_ID,
+              simulated: false,
+              targetApp,
+              action: actionPreview,
+              timestamp: new Date().toISOString(),
+              ...execRes,
+              ...(emergencyStopActive && !execRes?.error
+                ? { error: 'emergency_stop' }
+                : {}),
+            });
+          } catch (err) {
             finalStatus = 'failed';
+            const isStop = emergencyStopActive || err?.code === 'EMERGENCY_STOP';
+            resultOutput = JSON.stringify({
+              workerId: WORKER_ID,
+              simulated: false,
+              mode: 'win32_live_uia',
+              targetApp,
+              action: actionPreview,
+              timestamp: new Date().toISOString(),
+              error: isStop
+                ? 'emergency_stop'
+                : err instanceof Error
+                  ? err.message
+                  : String(err),
+            });
           }
+        } else if (process.env.ECHOFORM_DESKTOP_WORKER_LIVE === '1') {
+          const liveWindow = await getActiveWindowInfo();
           resultOutput = JSON.stringify({
             workerId: WORKER_ID,
-            simulated: false,
+            simulated: true,
+            mode: 'live_telemetry',
+            executionMode,
             targetApp,
             action: actionPreview,
             timestamp: new Date().toISOString(),
-            ...execRes,
-            ...(emergencyStopActive && !execRes?.error
-              ? { error: 'emergency_stop' }
-              : {}),
-          });
-        } catch (err) {
-          finalStatus = 'failed';
-          const isStop = emergencyStopActive || err?.code === 'EMERGENCY_STOP';
-          resultOutput = JSON.stringify({
-            workerId: WORKER_ID,
-            simulated: false,
-            mode: 'win32_live_uia',
-            targetApp,
-            action: actionPreview,
-            timestamp: new Date().toISOString(),
-            error: isStop
-              ? 'emergency_stop'
-              : err instanceof Error
-                ? err.message
-                : String(err),
+            activeWindow: liveWindow,
           });
         }
-      } else if (process.env.ECHOFORM_DESKTOP_WORKER_LIVE === '1') {
-        const liveWindow = await getActiveWindowInfo();
-        resultOutput = JSON.stringify({
-          workerId: WORKER_ID,
-          simulated: true,
-          mode: 'live_telemetry',
-          executionMode,
-          targetApp,
-          action: actionPreview,
-          timestamp: new Date().toISOString(),
-          activeWindow: liveWindow,
-        });
+      } finally {
+        heartbeat.stop();
       }
 
       await postWorkerJobResult(job.id, finalStatus, resultOutput);
@@ -1966,7 +2823,7 @@ async function pollDesktopWorkerJobsOnce() {
 function startDesktopWorkerPoller() {
   if (!WORKER_MODE || workerPollTimer !== null || emergencyStopActive) return;
   console.log(
-    `[Echoform Worker] Starting background desktop worker poller (${WORKER_ID}) every ${WORKER_POLL_MS}ms (liveDesktopExecution=${liveDesktopExecution})`
+    `[Echoform Worker] Starting background desktop worker poller (${WORKER_ID}) every ${WORKER_POLL_MS}ms (liveDesktopExecution=${liveDesktopExecution}, auth=${describeWorkerAuthMode()}, heartbeatMs=${WORKER_HEARTBEAT_MS})`
   );
   void pollDesktopWorkerJobsOnce();
   workerPollTimer = setInterval(() => {
@@ -1984,13 +2841,18 @@ function stopDesktopWorkerPoller() {
 function triggerEmergencyStop() {
   emergencyStopActive = true;
   liveDesktopExecution = false;
+  if (activeJobHeartbeat) {
+    activeJobHeartbeat.stop();
+    activeJobHeartbeat = null;
+  }
+  psHost.emergencyStop();
   killActivePowerShellChildren();
   stopDesktopWorkerPoller();
   if (overlayWindow && !overlayWindow.isDestroyed()) {
     overlayWindow.webContents.send('echoform:overlay-event', { type: 'clear' });
   }
   console.warn(
-    `[Echoform Worker] EMERGENCY STOP triggered (${emergencyStopAccelerator || 'Ctrl+Shift+X'}) — liveDesktopExecution disabled, active PowerShell actions terminated, and worker poller paused.`
+    `[Echoform Worker] EMERGENCY STOP triggered (${emergencyStopAccelerator || 'Ctrl+Shift+X'}) — liveDesktopExecution disabled, persistent PowerShell host & active actions terminated, and worker poller paused.`
   );
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.webContents.send('echoform:shortcut', {
@@ -2099,6 +2961,7 @@ function registerIpcHandlers() {
     return {
       workerMode: WORKER_MODE,
       workerId: WORKER_ID,
+      workerAuthMode: getWorkerBearerToken() ? 'bearer_token' : 'session_cookie',
       liveDesktopExecution,
       emergencyStopActive,
       overlayMode,
@@ -2233,6 +3096,12 @@ function registerGlobalShortcuts() {
 app
   .whenReady()
   .then(async () => {
+    console.log(
+      `[Echoform Desktop] Startup (mode=${APP_MODE}, workerMode=${WORKER_MODE}, workerAuth=${describeWorkerAuthMode()}, platform=${process.platform})`
+    );
+    if (process.platform === 'win32') {
+      psHost.warmup();
+    }
     registerDisplayAndMediaPermissions();
     registerIpcHandlers();
     screen.on('display-metrics-changed', syncOverlayBounds);
@@ -2274,6 +3143,11 @@ app.on('will-quit', () => {
 
 app.on('before-quit', () => {
   isQuitting = true;
+  if (activeJobHeartbeat) {
+    activeJobHeartbeat.stop();
+    activeJobHeartbeat = null;
+  }
+  psHost.dispose();
   killActivePowerShellChildren();
   stopDesktopWorkerPoller();
   if (overlayWindow && !overlayWindow.isDestroyed()) {
@@ -2291,3 +3165,36 @@ app.on('window-all-closed', () => {
     app.quit();
   }
 });
+
+module.exports = {
+  PsHostSession,
+  PS_HOST_CORE_SCRIPT,
+  PS_HOST_PERSISTENT_SCRIPT,
+  PS_HOST_ONESHOT_SCRIPT,
+  PS_READY_SENTINEL,
+  PS_BOOT_ERROR_PREFIX,
+  PS_RES_PREFIX,
+  PS_DONE_PREFIX,
+  ACTIVE_WINDOW_TIMEOUT_MS,
+  PS_ACTION_TIMEOUT_MS,
+  WORKER_HEARTBEAT_MS,
+  serializeJsonAsciiSafe,
+  buildPsHostBootstrapCommand,
+  parseFramedPsResponse,
+  isWorkerJobsPath,
+  isTrustedWorkerAuthHost,
+  getWorkerBearerToken,
+  describeWorkerAuthMode,
+  httpJsonRequest,
+  startJobHeartbeat,
+  sanitizeBlocklist,
+  matchSensitiveBlocklist,
+  isBlockedSendKeysCode,
+  translateHotkeyToSendKeys,
+  parseRpaSpec,
+  locateWindow,
+  executeWin32DesktopAction,
+  getActiveWindowInfo,
+  triggerEmergencyStop,
+  psHost,
+};

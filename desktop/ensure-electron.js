@@ -140,14 +140,51 @@ function isElectronBinaryReady(electronDir) {
   }
 }
 
+function isExpectedElectronVersionInstalled(electronDir) {
+  const installedPkgPath = path.join(electronDir, 'package.json');
+  const desktopPkgPath = path.join(DESKTOP_DIR, 'package.json');
+  if (!fs.existsSync(installedPkgPath)) return false;
+  try {
+    const installedPkg = JSON.parse(fs.readFileSync(installedPkgPath, 'utf8'));
+    const desktopPkg = JSON.parse(fs.readFileSync(desktopPkgPath, 'utf8'));
+    const declared = String(desktopPkg?.devDependencies?.electron || '').trim();
+    if (!declared || !installedPkg?.version) return true;
+    if (/^\d+\.\d+\.\d+$/.test(declared)) {
+      return installedPkg.version === declared;
+    }
+    return true;
+  } catch {
+    return true;
+  }
+}
+
+function installDesktopDependencies() {
+  const lockfilePath = path.join(DESKTOP_DIR, 'package-lock.json');
+  if (fs.existsSync(lockfilePath)) {
+    try {
+      console.log(
+        '[Echoform Desktop] Installing pinned Electron runtime in ./desktop via npm ci...'
+      );
+      runNpm(['ci'], DESKTOP_DIR);
+      return;
+    } catch (err) {
+      console.warn(
+        `[Echoform Desktop] npm ci in ./desktop failed (${err && err.message ? err.message : String(err)}); falling back to npm install...`
+      );
+    }
+  }
+
+  console.log(
+    '[Echoform Desktop] Installing Electron runtime in ./desktop via npm install...'
+  );
+  runNpm(['install'], DESKTOP_DIR);
+}
+
 function ensureElectronInstalled() {
   const electronDir = path.join(DESKTOP_DIR, 'node_modules', 'electron');
   const electronEntry = path.join(electronDir, 'index.js');
-  if (!fs.existsSync(electronEntry)) {
-    console.log(
-      '[Echoform Desktop] First-time setup: installing Electron runtime in ./desktop...'
-    );
-    runNpm(['install'], DESKTOP_DIR);
+  if (!fs.existsSync(electronEntry) || !isExpectedElectronVersionInstalled(electronDir)) {
+    installDesktopDependencies();
   }
 
   const electronInstallScript = path.join(electronDir, 'install.js');

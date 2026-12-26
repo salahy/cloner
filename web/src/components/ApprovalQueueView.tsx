@@ -13,6 +13,8 @@ import {
 } from 'lucide-react';
 import type { ActiveOperator, PendingApprovalItem } from '@cloner/shared';
 import { api, isDemoAuthMode } from '../api/client';
+import '../styles/forge.css';
+import '../styles/enterprise.css';
 
 export interface ApprovalQueueViewProps {
   pendingApprovals: PendingApprovalItem[];

@@ -1,18 +1,19 @@
 import { createApp } from './app.js';
 import { getAuthMode } from './services/actorContext.js';
 import { getEncryptionStatus } from './services/cryptoService.js';
+import { disconnectSharedRedisStore } from './services/redisStore.js';
 import { startScheduler, stopScheduler } from './services/triggerEngine.js';
 
 const PORT = Number(process.env.PORT ?? 4100);
 const HOST = process.env.HOST?.trim() || '127.0.0.1';
 const SHUTDOWN_FORCE_EXIT_MS = 10_000;
 
-const { app, db } = createApp();
+const { app, db } = await createApp();
+const settings = await db.getPublicSettings();
+const counts = await db.getCounts();
 
 const server = app.listen(PORT, HOST, () => {
   startScheduler(db, 60_000);
-  const settings = db.getPublicSettings();
-  const counts = db.getCounts();
   const enc = getEncryptionStatus();
   const authMode = getAuthMode();
 
@@ -22,7 +23,7 @@ const server = app.listen(PORT, HOST, () => {
   console.log('│  Capture • Workforce • MCP • RAG • Governance • Sandbox      │');
   console.log('└──────────────────────────────────────────────────────────────┘');
   console.log(`  Listening  : http://${HOST}:${PORT}`);
-  console.log(`  Database   : ${db.dbPath}`);
+  console.log(`  Database   : [${db.dialect}] ${db.dbPath}`);
   console.log(`  Uploads    : ${db.uploadsDir}`);
   console.log(`  Security   : ${enc.algorithm} (${enc.keySource}) | Auth: ${authMode}`);
   console.log(`  Provider   : ${settings.activeProvider} (${settings.privacyMode})`);
@@ -39,6 +40,7 @@ const server = app.listen(PORT, HOST, () => {
       host: HOST,
       port: PORT,
       authMode,
+      databaseDialect: db.dialect,
       encryptionAlgorithm: enc.algorithm,
       keySource: enc.keySource,
     })
@@ -70,24 +72,28 @@ function shutdown(signal: string, exitCode = 0): void {
         timeoutMs: SHUTDOWN_FORCE_EXIT_MS,
       })
     );
-    try {
-      db.close();
-    } catch {
-      // ignore close errors on forced exit
-    }
-    process.exit(1);
+    void db.close().catch(() => undefined).finally(() => {
+      process.exit(1);
+    });
   }, SHUTDOWN_FORCE_EXIT_MS);
   forceTimer.unref();
 
   stopScheduler();
   server.close(() => {
     clearTimeout(forceTimer);
-    try {
-      db.close();
-    } catch {
-      // ignore close errors
-    }
-    process.exit(exitCode);
+    void (async () => {
+      try {
+        await disconnectSharedRedisStore();
+      } catch {
+        // ignore redis disconnect errors
+      }
+      try {
+        await db.close();
+      } catch {
+        // ignore close errors
+      }
+      process.exit(exitCode);
+    })();
   });
 }
 

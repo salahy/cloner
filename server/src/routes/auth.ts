@@ -123,10 +123,10 @@ function buildSessionState(
   };
 }
 
-function fallbackDemoUser(db: ClonerDatabase, req: Request): AuthUser {
+async function fallbackDemoUser(db: ClonerDatabase, req: Request): Promise<AuthUser> {
   const headerId = req.header('X-Echoform-Actor-Id')?.trim();
   if (headerId) {
-    const byId = db.getUserById(headerId);
+    const byId = await db.getUserById(headerId);
     if (byId) {
       const { passwordHash: _p, tokenVersion: _tv, ...safe } = byId;
       return safe;
@@ -137,16 +137,16 @@ function fallbackDemoUser(db: ClonerDatabase, req: Request): AuthUser {
     | UserRole
     | undefined;
   if (headerRole && ['maker', 'checker', 'admin', 'auditor'].includes(headerRole)) {
-    const byRole = db.getUserByRole(headerRole);
+    const byRole = await db.getUserByRole(headerRole);
     if (byRole) return byRole;
   }
 
-  const mayaById = db.getUserById(DEFAULT_ACTOR.id);
+  const mayaById = await db.getUserById(DEFAULT_ACTOR.id);
   if (mayaById) {
     const { passwordHash: _p, tokenVersion: _tv, ...safe } = mayaById;
     return safe;
   }
-  const mayaByRole = db.getUserByRole('maker');
+  const mayaByRole = await db.getUserByRole('maker');
   if (mayaByRole) {
     return mayaByRole;
   }
@@ -426,11 +426,11 @@ export function createAuthRouter(db: ClonerDatabase): Router {
   };
 
   // GET /api/auth/me
-  router.get('/me', (req, res, next) => {
+  router.get('/me', async (req, res, next) => {
     try {
-      const verifiedActor = resolveVerifiedActor(req, db);
+      const verifiedActor = await resolveVerifiedActor(req, db);
       if (verifiedActor.authenticated) {
-        const dbUser = db.getUserById(verifiedActor.id);
+        const dbUser = await db.getUserById(verifiedActor.id);
         if (dbUser && dbUser.active) {
           const { passwordHash: _p, tokenVersion: _tv, ...safeUser } = dbUser;
           res.json(buildSessionState(true, safeUser));
@@ -455,7 +455,7 @@ export function createAuthRouter(db: ClonerDatabase): Router {
         return;
       }
 
-      const demoUser = fallbackDemoUser(db, req);
+      const demoUser = await fallbackDemoUser(db, req);
       res.json(buildSessionState(false, demoUser));
     } catch (err) {
       next(err);
@@ -463,7 +463,7 @@ export function createAuthRouter(db: ClonerDatabase): Router {
   });
 
   // POST /api/auth/login
-  router.post('/login', loginLimiter, (req, res, next) => {
+  router.post('/login', loginLimiter, async (req, res, next) => {
     try {
       const parsed = loginSchema.safeParse(req.body ?? {});
       if (!parsed.success) {
@@ -474,7 +474,7 @@ export function createAuthRouter(db: ClonerDatabase): Router {
       }
 
       const normalizedEmail = parsed.data.email.toLowerCase();
-      const lockoutStatus = loginLockout.check(normalizedEmail);
+      const lockoutStatus = await loginLockout.checkAsync(normalizedEmail);
       if (lockoutStatus.locked) {
         res.setHeader('Retry-After', String(lockoutStatus.retryAfterSec));
         res.status(429).json({
@@ -483,7 +483,7 @@ export function createAuthRouter(db: ClonerDatabase): Router {
         return;
       }
 
-      const record = db.getUserByEmail(normalizedEmail);
+      const record = await db.getUserByEmail(normalizedEmail);
       let passwordOk = false;
       if (!record) {
         // Equalize CPU work for unknown emails to mitigate timing-based account enumeration
@@ -493,10 +493,10 @@ export function createAuthRouter(db: ClonerDatabase): Router {
       }
 
       if (!record || !record.active || !passwordOk) {
-        loginLockout.recordFailure(normalizedEmail);
+        await loginLockout.recordFailureAsync(normalizedEmail);
         const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
         if (shouldAuditFailedLogin(clientIp, normalizedEmail)) {
-          appendAudit(db, {
+          await appendAudit(db, {
             actorId: record?.id ?? 'usr_unknown',
             actorName: record?.name ?? normalizedEmail,
             actorRole: record?.role ?? 'auditor',
@@ -513,9 +513,9 @@ export function createAuthRouter(db: ClonerDatabase): Router {
         return;
       }
 
-      loginLockout.recordSuccess(normalizedEmail);
+      await loginLockout.recordSuccessAsync(normalizedEmail);
 
-      const updatedUser = db.updateUserLastLogin(record.id) ?? {
+      const updatedUser = (await db.updateUserLastLogin(record.id)) ?? {
         id: record.id,
         email: record.email,
         name: record.name,
@@ -530,7 +530,7 @@ export function createAuthRouter(db: ClonerDatabase): Router {
 
       setSessionCookie(req, res, updatedUser, record.tokenVersion);
 
-      appendAudit(db, {
+      await appendAudit(db, {
         actorId: updatedUser.id,
         actorName: updatedUser.name,
         actorRole: updatedUser.role,
@@ -554,15 +554,15 @@ export function createAuthRouter(db: ClonerDatabase): Router {
   });
 
   // POST /api/auth/change-password
-  router.post('/change-password', loginLimiter, (req, res, next) => {
+  router.post('/change-password', loginLimiter, async (req, res, next) => {
     try {
-      const actor = resolveVerifiedActor(req, db);
+      const actor = await resolveVerifiedActor(req, db);
       if (getAuthMode() === 'enforced' && !actor.authenticated) {
         res.status(401).json({ error: 'Authentication required to change password.' });
         return;
       }
 
-      const dbUser = db.getUserById(actor.id);
+      const dbUser = await db.getUserById(actor.id);
       if (!dbUser || !dbUser.active) {
         res.status(401).json({ error: 'Authenticated user account not found or inactive.' });
         return;
@@ -592,7 +592,7 @@ export function createAuthRouter(db: ClonerDatabase): Router {
         return;
       }
 
-      const updatedUser = db.updateUserPassword(
+      const updatedUser = await db.updateUserPassword(
         dbUser.id,
         hashPassword(parsed.data.newPassword),
         false
@@ -602,11 +602,11 @@ export function createAuthRouter(db: ClonerDatabase): Router {
         return;
       }
 
-      const refreshed = db.getUserById(dbUser.id);
+      const refreshed = await db.getUserById(dbUser.id);
       const newVersion = refreshed?.tokenVersion ?? dbUser.tokenVersion + 1;
       setSessionCookie(req, res, updatedUser, newVersion);
 
-      appendAudit(db, {
+      await appendAudit(db, {
         actorId: updatedUser.id,
         actorName: updatedUser.name,
         actorRole: updatedUser.role,
@@ -626,7 +626,7 @@ export function createAuthRouter(db: ClonerDatabase): Router {
   });
 
   // POST /api/auth/demo-switch
-  router.post('/demo-switch', (req, res, next) => {
+  router.post('/demo-switch', async (req, res, next) => {
     try {
       if (getAuthMode() === 'enforced') {
         res.status(403).json({
@@ -646,17 +646,17 @@ export function createAuthRouter(db: ClonerDatabase): Router {
         return;
       }
 
-      const user = db.getUserByRole(parsed.data.role);
+      const user = await db.getUserByRole(parsed.data.role);
       if (!user) {
         res.status(404).json({ error: `No active demo user found for role "${parsed.data.role}"` });
         return;
       }
 
-      const withSecrets = db.getUserById(user.id);
-      const updatedUser = db.updateUserLastLogin(user.id) ?? user;
+      const withSecrets = await db.getUserById(user.id);
+      const updatedUser = (await db.updateUserLastLogin(user.id)) ?? user;
       setSessionCookie(req, res, updatedUser, withSecrets?.tokenVersion ?? 0);
 
-      appendAudit(db, {
+      await appendAudit(db, {
         actorId: updatedUser.id,
         actorName: updatedUser.name,
         actorRole: updatedUser.role,
@@ -676,26 +676,30 @@ export function createAuthRouter(db: ClonerDatabase): Router {
   });
 
   // POST /api/auth/logout
-  router.post('/logout', (req, res) => {
-    const existing = resolveVerifiedActor(req, db);
-    clearSessionCookie(req, res);
-    if (existing.authenticated && existing.authSource === 'cookie') {
-      // Server-side revocation: bump per-user token_version so any copied cookie is immediately invalid
-      db.bumpUserTokenVersion(existing.id);
-      appendAudit(db, {
-        actorId: existing.id,
-        actorName: existing.name,
-        actorRole: existing.role,
-        appSource: 'admin',
-        action: 'auth.logout',
-        resourceType: 'security',
-        resourceId: existing.id,
-        summary: `${existing.name} (${existing.role}) signed out, cleared cookie, and revoked active session tokens.`,
-        outcome: 'success',
-        metadata: {},
-      });
+  router.post('/logout', async (req, res, next) => {
+    try {
+      const existing = await resolveVerifiedActor(req, db);
+      clearSessionCookie(req, res);
+      if (existing.authenticated && existing.authSource === 'cookie') {
+        // Server-side revocation: bump per-user token_version so any copied cookie is immediately invalid
+        await db.bumpUserTokenVersion(existing.id);
+        await appendAudit(db, {
+          actorId: existing.id,
+          actorName: existing.name,
+          actorRole: existing.role,
+          appSource: 'admin',
+          action: 'auth.logout',
+          resourceType: 'security',
+          resourceId: existing.id,
+          summary: `${existing.name} (${existing.role}) signed out, cleared cookie, and revoked active session tokens.`,
+          outcome: 'success',
+          metadata: {},
+        });
+      }
+      res.json({ ok: true });
+    } catch (err) {
+      next(err);
     }
-    res.json({ ok: true });
   });
 
   // ==================== OIDC / Entra ID / Okta SSO ====================
@@ -986,7 +990,7 @@ export function createAuthRouter(db: ClonerDatabase): Router {
       }
 
       // Link strictly on (issuer, sub) to prevent email-collision account takeover
-      const existingByOidc = db.getUserByOidcIdentity(claims.iss, claims.sub);
+      const existingByOidc = await db.getUserByOidcIdentity(claims.iss, claims.sub);
       let user: AuthUser;
       let tokenVersion = 0;
       let provisioned = false;
@@ -997,9 +1001,9 @@ export function createAuthRouter(db: ClonerDatabase): Router {
           return;
         }
         tokenVersion = existingByOidc.tokenVersion;
-        user = db.updateUserLastLogin(existingByOidc.id) ?? existingByOidc;
+        user = (await db.updateUserLastLogin(existingByOidc.id)) ?? existingByOidc;
       } else {
-        const existingByEmail = db.getUserByEmail(email);
+        const existingByEmail = await db.getUserByEmail(email);
         if (existingByEmail) {
           // Never auto-link by email alone (especially admin accounts) unless explicitly enabled
           const allowEmailLinking = process.env.ECHOFORM_OIDC_ALLOW_EMAIL_LINKING === 'true';
@@ -1014,9 +1018,9 @@ export function createAuthRouter(db: ClonerDatabase): Router {
             res.status(403).json({ error: 'Your Echoform account is deactivated.' });
             return;
           }
-          db.linkUserOidcIdentity(existingByEmail.id, claims.iss, claims.sub);
+          await db.linkUserOidcIdentity(existingByEmail.id, claims.iss, claims.sub);
           tokenVersion = existingByEmail.tokenVersion;
-          user = db.updateUserLastLogin(existingByEmail.id) ?? existingByEmail;
+          user = (await db.updateUserLastLogin(existingByEmail.id)) ?? existingByEmail;
         } else {
           if (process.env.ECHOFORM_OIDC_AUTO_PROVISION === 'false') {
             res.status(403).json({
@@ -1024,7 +1028,7 @@ export function createAuthRouter(db: ClonerDatabase): Router {
             });
             return;
           }
-          const created = db.createUser({
+          const created = await db.createUser({
             email,
             name: displayName || email.split('@')[0] || 'SSO User',
             passwordHash: hashPassword(crypto.randomBytes(32).toString('hex')),
@@ -1038,13 +1042,13 @@ export function createAuthRouter(db: ClonerDatabase): Router {
           });
           provisioned = true;
           tokenVersion = 0;
-          user = db.updateUserLastLogin(created.id) ?? created;
+          user = (await db.updateUserLastLogin(created.id)) ?? created;
         }
       }
 
       setSessionCookie(req, res, user, tokenVersion);
 
-      appendAudit(db, {
+      await appendAudit(db, {
         actorId: user.id,
         actorName: user.name,
         actorRole: user.role,

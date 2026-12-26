@@ -87,12 +87,16 @@ export function computeAuditEntryHash(fields: {
   return crypto.createHmac('sha256', getAuditHmacKey()).update(canonical).digest('hex');
 }
 
-export function appendAudit(db: ClonerDatabase, input: AppendAuditInput): AuditLogEntry {
+export async function appendAudit(
+  db: ClonerDatabase,
+  input: AppendAuditInput
+): Promise<AuditLogEntry> {
   const metadata = input.metadata ?? {};
   const timestamp = input.timestamp ?? new Date().toISOString();
 
-  const inserted = db.transaction(() => {
-    const latest = db.getLatestAuditEntry();
+  const inserted = await db.transaction(async () => {
+    await db.acquireAuditChainLock();
+    const latest = await db.getLatestAuditEntry();
     const nextSeq = latest ? latest.seq + 1 : 1;
     const prevHash = latest ? latest.entryHash : GENESIS_AUDIT_HASH;
 
@@ -134,7 +138,7 @@ export function appendAudit(db: ClonerDatabase, input: AppendAuditInput): AuditL
   });
 
   if (!process.env.VITEST && process.env.NODE_ENV !== 'test') {
-    enqueueSiemDelivery(db, inserted);
+    void enqueueSiemDelivery(db, inserted);
   }
   return inserted;
 }
@@ -174,9 +178,9 @@ export function getSiemDeliveryStats(): {
   };
 }
 
-function enqueueSiemDelivery(db: ClonerDatabase, entry: AuditLogEntry): void {
+async function enqueueSiemDelivery(db: ClonerDatabase, entry: AuditLogEntry): Promise<void> {
   try {
-    const cfg = db.getSecurityConfig();
+    const cfg = await db.getSecurityConfig();
     if (cfg.siemExportTarget === 'none') return;
     const endpoint = cfg.siemEndpoint?.trim();
     if (!endpoint || !endpoint.startsWith('https://')) return;
@@ -270,8 +274,8 @@ function safeHashEqual(a: string, b: string): boolean {
   return crypto.timingSafeEqual(bufA, bufB);
 }
 
-export function verifyAuditChain(db: ClonerDatabase): AuditVerificationResult {
-  const entries = db.listAllAuditLogsAsc();
+export async function verifyAuditChain(db: ClonerDatabase): Promise<AuditVerificationResult> {
+  const entries = await db.listAllAuditLogsAsc();
   const verifiedAt = new Date().toISOString();
 
   if (entries.length === 0) {

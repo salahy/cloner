@@ -37,6 +37,7 @@ import {
   Volume2,
 } from 'lucide-react';
 import { api } from '../api/client';
+import '../styles/studio.css';
 
 export interface UnderstandingViewProps {
   session: RecordingSession;

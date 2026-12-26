@@ -87,7 +87,7 @@ describe('Echoform Full Enterprise & Multi-Platform Pipeline Integration Tests',
     process.env.HOST = '127.0.0.1';
 
     tempUploadsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'echoform-test-uploads-'));
-    const created = createApp({
+    const created = await createApp({
       dbPath: ':memory:',
       uploadsDir: tempUploadsDir,
     });
@@ -106,7 +106,7 @@ describe('Echoform Full Enterprise & Multi-Platform Pipeline Integration Tests',
         server!.close((err) => (err ? reject(err) : resolve()));
       });
     }
-    db?.close();
+    await db?.close();
     if (tempUploadsDir) {
       fs.rmSync(tempUploadsDir, { recursive: true, force: true });
     }
@@ -673,23 +673,23 @@ describe('Echoform Full Enterprise & Multi-Platform Pipeline Integration Tests',
   // Sandboxed code.transform, Multi-Agent Delegation, HMAC Webhooks & Probes
   // =========================================================================
 
-  it('encrypts API keys, connector secrets, and webhook secrets at rest with AES-256-GCM (zero plaintext in raw SQLite)', () => {
+  it('encrypts API keys, connector secrets, and webhook secrets at rest with AES-256-GCM (zero plaintext in raw SQLite)', async () => {
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'echoform-enc-test-'));
     const sqliteFile = path.join(tempDir, 'encrypted.sqlite');
     const uploadsDir = path.join(tempDir, 'uploads');
 
-    const fileDb = new ClonerDatabase({ dbPath: sqliteFile, uploadsDir });
+    const fileDb = await ClonerDatabase.open({ dbPath: sqliteFile, uploadsDir });
     const plainGemini = 'AIzaSyTestPlaintextSecretKey1234567890';
     const plainConnSecret = 'sk-connector-super-secret-value-987654';
     const plainWebhookSecret = 'whsec_plain_secret_should_never_appear_raw_abc123';
 
     try {
-      fileDb.updateSettings({
+      await fileDb.updateSettings({
         geminiApiKey: plainGemini,
         smtpPass: 'smtp-secret-pass-555',
       });
 
-      const conn = fileDb.createConnector({
+      const conn = await fileDb.createConnector({
         name: 'Encrypted Vault Test Connector',
         vendor: 'TestCorp',
         category: 'mcp_custom',
@@ -702,7 +702,7 @@ describe('Echoform Full Enterprise & Multi-Platform Pipeline Integration Tests',
         secretValue: plainConnSecret,
       });
 
-      const agent = fileDb.saveAgent({
+      const agent = await fileDb.saveAgent({
         id: 'agt_enc_test',
         sessionId: 'universal',
         name: 'Encryption Audit Agent',
@@ -730,20 +730,21 @@ describe('Echoform Full Enterprise & Multi-Platform Pipeline Integration Tests',
         updatedAt: new Date().toISOString(),
       });
 
-      fileDb.upsertWebhookConfig(agent.id, {
+      await fileDb.upsertWebhookConfig(agent.id, {
         enabled: true,
         plainSecret: plainWebhookSecret,
       });
 
       // Verify transparent decryption through ClonerDatabase APIs
-      expect(fileDb.getInternalSettings().geminiApiKey).toBe(plainGemini);
-      expect(fileDb.getInternalSettings().smtpPass).toBe('smtp-secret-pass-555');
-      expect(fileDb.getConnectorDecryptedSecret(conn.id)).toBe(plainConnSecret);
-      expect(fileDb.getWebhookSecretDecrypted(agent.id)).toBe(plainWebhookSecret);
+      const loadedSettings = await fileDb.getInternalSettings();
+      expect(loadedSettings.geminiApiKey).toBe(plainGemini);
+      expect(loadedSettings.smtpPass).toBe('smtp-secret-pass-555');
+      expect(await fileDb.getConnectorDecryptedSecret(conn.id)).toBe(plainConnSecret);
+      expect(await fileDb.getWebhookSecretDecrypted(agent.id)).toBe(plainWebhookSecret);
       // Verify legacy plaintext decryption compatibility
       expect(decryptSecret('legacy-unencrypted-token')).toBe('legacy-unencrypted-token');
 
-      fileDb.close();
+      await fileDb.close();
 
       // Open raw SQLite directly and verify enc:v1: ciphertext and ZERO plaintext leaks!
       const rawDb = new DatabaseSync(sqliteFile);
@@ -1800,10 +1801,11 @@ describe('Echoform Full Enterprise & Multi-Platform Pipeline Integration Tests',
     expect(spoofApprove.data.error).toContain('Four-Eyes');
 
     // 5. Enforced auth mode blocks /api/mcp/demo without cookie AND blocks deactivated user cookie
-    const tempUser = db.createUser({
+    const mayaRecord = (await db.getUserByEmail('maya.chen@meridianbank.internal'))!;
+    const tempUser = await db.createUser({
       email: 'revoked.user@meridianbank.internal',
       name: 'Revoked User',
-      passwordHash: db.getUserByEmail('maya.chen@meridianbank.internal')!.passwordHash,
+      passwordHash: mayaRecord.passwordHash,
       role: 'checker',
       title: 'Former Checker',
       department: 'Ops',
@@ -1818,10 +1820,8 @@ describe('Echoform Full Enterprise & Multi-Platform Pipeline Integration Tests',
       }),
     });
     const tempCookie = (tempLogin.headers.get('set-cookie') ?? '').split(';')[0];
-    // Deactivate user directly in SQLite after cookie issuance
-    (db as unknown as { db: DatabaseSync }).db
-      .prepare('UPDATE users SET active = 0 WHERE id = ?')
-      .run(tempUser.id);
+    // Deactivate user directly in DB after cookie issuance
+    await db.sql.execute('UPDATE users SET active = 0 WHERE id = ?', [tempUser.id]);
 
     const prevMode = process.env.ECHOFORM_AUTH_MODE;
     process.env.ECHOFORM_AUTH_MODE = 'enforced';
@@ -1968,14 +1968,14 @@ describe('Echoform Full Enterprise & Multi-Platform Pipeline Integration Tests',
         body: JSON.stringify({ archetype: 'mcp_specialist', name: 'Prod Cron Live Agent' }),
       })
     ).data;
-    db.updateAgent(cronAgent.id, {
+    await db.updateAgent(cronAgent.id, {
       status: 'active',
       environment: 'production',
       trigger: { type: 'schedule', description: 'Every minute', cronExpression: '* * * * *', enabled: true },
     });
     const firedIds = await tickScheduler(db, new Date(2026, 11, 25, 11, 30, 0));
     expect(firedIds).toContain(cronAgent.id);
-    const cronRuns = db.listAgentRuns(cronAgent.id);
+    const cronRuns = await db.listAgentRuns(cronAgent.id);
     expect(cronRuns[0]?.mode).toBe('live');
 
     // Final audit chain check
@@ -2029,7 +2029,7 @@ describe('Echoform Full Enterprise & Multi-Platform Pipeline Integration Tests',
     expect(okRun.status).toBe(201);
     expect(okRun.data.status).toBe('completed');
     expect(okRun.data.steps[0]?.artifacts?.[0]?.content).toContain('"sum": 42');
-    expect(okRun.data.steps[0]?.outputSummary).toContain('worker_threads');
+    expect(okRun.data.steps[0]?.outputSummary).toContain('--permission');
 
     // 3. Memory-bomb allocation fails safely inside the 64MB worker without crashing control plane
     const oomBlueprint = [
@@ -2282,7 +2282,7 @@ describe('Echoform Full Enterprise & Multi-Platform Pipeline Integration Tests',
     process.env.ECHOFORM_BOOTSTRAP_ADMIN_PASSWORD = 'BootstrapAdmin!2026';
 
     const enfUploads = fs.mkdtempSync(path.join(os.tmpdir(), 'echoform-enforced-uploads-'));
-    const enfCreated = createApp({ dbPath: ':memory:', uploadsDir: enfUploads });
+    const enfCreated = await createApp({ dbPath: ':memory:', uploadsDir: enfUploads });
     let enfServer: Server | undefined;
     startScheduler(enfCreated.db, 60_000);
     try {
@@ -2330,7 +2330,7 @@ describe('Echoform Full Enterprise & Multi-Platform Pipeline Integration Tests',
       if (enfServer) {
         await new Promise<void>((resolve) => enfServer!.close(() => resolve()));
       }
-      enfCreated.db.close();
+      await enfCreated.db.close();
       fs.rmSync(enfUploads, { recursive: true, force: true });
       if (prevAuthMode === undefined) delete process.env.ECHOFORM_AUTH_MODE;
       else process.env.ECHOFORM_AUTH_MODE = prevAuthMode;

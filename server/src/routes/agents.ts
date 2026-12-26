@@ -221,9 +221,9 @@ export function createAgentsRouter(db: ClonerDatabase): Router {
   // ==================== STATIC ROUTES (registered BEFORE /:agentId) ====================
 
   // GET /api/agents/approvals/pending
-  router.get('/approvals/pending', (_req, res, next) => {
+  router.get('/approvals/pending', async (_req, res, next) => {
     try {
-      res.json(db.listPendingApprovals());
+      res.json(await db.listPendingApprovals());
     } catch (err) {
       next(err);
     }
@@ -235,10 +235,10 @@ export function createAgentsRouter(db: ClonerDatabase): Router {
   });
 
   // POST /api/agents/create-universal
-  router.post('/create-universal', (req, res, next) => {
+  router.post('/create-universal', async (req, res, next) => {
     try {
-      const actor = resolveVerifiedActor(req, db);
-      forbidAuditorRole(actor, db, 'create agents');
+      const actor = await resolveVerifiedActor(req, db);
+      await forbidAuditorRole(actor, db, 'create agents');
 
       const parsed = createUniversalAgentSchema.safeParse(req.body ?? {});
       if (!parsed.success) {
@@ -248,8 +248,8 @@ export function createAgentsRouter(db: ClonerDatabase): Router {
         return;
       }
 
-      const created = createUniversalAgent(db, parsed.data, actor);
-      db.setAgentCreatorId(created.id, actor.id);
+      const created = await createUniversalAgent(db, parsed.data, actor);
+      await db.setAgentCreatorId(created.id, actor.id);
       res.status(201).json(created);
     } catch (err) {
       next(err);
@@ -259,11 +259,11 @@ export function createAgentsRouter(db: ClonerDatabase): Router {
   // POST /api/agents/synthesize/:sessionId
   router.post('/synthesize/:sessionId', async (req, res, next) => {
     try {
-      const actor = resolveVerifiedActor(req, db);
-      forbidAuditorRole(actor, db, 'synthesize agents');
+      const actor = await resolveVerifiedActor(req, db);
+      await forbidAuditorRole(actor, db, 'synthesize agents');
 
       const sessionId = paramStr(req.params.sessionId);
-      const session = db.getSession(sessionId);
+      const session = await db.getSession(sessionId);
       if (!session) {
         res.status(404).json({ error: 'Session not found' });
         return;
@@ -275,16 +275,18 @@ export function createAgentsRouter(db: ClonerDatabase): Router {
         return;
       }
 
-      const settings = db.getInternalSettings();
+      const settings = await db.getInternalSettings();
       let analysis = session.analysis;
       if (!analysis) {
-        analysis = db.saveAnalysis(
+        analysis = await db.saveAnalysis(
           await analyzeRecordingSession(session, settings, db.uploadsDir)
         );
       }
 
-      const questions = db.listQuestions(sessionId);
-      const connectors = db.listConnectors();
+      const [questions, connectors] = await Promise.all([
+        db.listQuestions(sessionId),
+        db.listConnectors(),
+      ]);
       const synthesized = await synthesizeAgentFromSession(
         session,
         analysis,
@@ -295,14 +297,14 @@ export function createAgentsRouter(db: ClonerDatabase): Router {
         actor
       );
 
-      const savedAgent = db.saveAgent(synthesized);
-      const updatedSession = db.updateSession(sessionId, {
+      const savedAgent = await db.saveAgent(synthesized);
+      const updatedSession = (await db.updateSession(sessionId, {
         agentId: savedAgent.id,
         stage: 'agent',
         status: 'agent_built',
-      })!;
+      }))!;
 
-      appendAudit(db, {
+      await appendAudit(db, {
         actorId: actor.id,
         actorName: actor.name,
         actorRole: actor.role,
@@ -330,18 +332,18 @@ export function createAgentsRouter(db: ClonerDatabase): Router {
   // ==================== AGENT CRUD & LIFECYCLE ====================
 
   // GET /api/agents
-  router.get('/', (_req, res, next) => {
+  router.get('/', async (_req, res, next) => {
     try {
-      res.json(db.listAgents());
+      res.json(await db.listAgents());
     } catch (err) {
       next(err);
     }
   });
 
   // GET /api/agents/:agentId
-  router.get('/:agentId', (req, res, next) => {
+  router.get('/:agentId', async (req, res, next) => {
     try {
-      const agent = db.getAgent(paramStr(req.params.agentId));
+      const agent = await db.getAgent(paramStr(req.params.agentId));
       if (!agent) {
         res.status(404).json({ error: 'Agent not found' });
         return;
@@ -354,13 +356,13 @@ export function createAgentsRouter(db: ClonerDatabase): Router {
 
   // PATCH /api/agents/:agentId (strictly excludes environment/approvedBy/createdBy/id;
   // material edits demote staging/production agents back to draft and clear approvedBy)
-  router.patch('/:agentId', (req, res, next) => {
+  router.patch('/:agentId', async (req, res, next) => {
     try {
-      const actor = resolveVerifiedActor(req, db);
-      forbidAuditorRole(actor, db, 'update agent definitions');
+      const actor = await resolveVerifiedActor(req, db);
+      await forbidAuditorRole(actor, db, 'update agent definitions');
 
       const agentId = paramStr(req.params.agentId);
-      const existing = db.getAgent(agentId);
+      const existing = await db.getAgent(agentId);
       if (!existing) {
         res.status(404).json({ error: 'Agent not found' });
         return;
@@ -394,14 +396,14 @@ export function createAgentsRouter(db: ClonerDatabase): Router {
           : {}),
       };
 
-      const updated = db.updateAgent(agentId, patchPayload);
+      const updated = await db.updateAgent(agentId, patchPayload);
       if (!updated) {
         res.status(404).json({ error: 'Agent not found' });
         return;
       }
 
       if (shouldDemote) {
-        appendAudit(db, {
+        await appendAudit(db, {
           actorId: actor.id,
           actorName: actor.name,
           actorRole: actor.role,
@@ -427,13 +429,13 @@ export function createAgentsRouter(db: ClonerDatabase): Router {
   });
 
   // POST /api/agents/:agentId/promote
-  router.post('/:agentId/promote', (req, res, next) => {
+  router.post('/:agentId/promote', async (req, res, next) => {
     try {
-      const actor = resolveVerifiedActor(req, db);
-      forbidAuditorRole(actor, db, 'promote agents across lifecycle environments');
+      const actor = await resolveVerifiedActor(req, db);
+      await forbidAuditorRole(actor, db, 'promote agents across lifecycle environments');
 
       const agentId = paramStr(req.params.agentId);
-      const agent = db.getAgent(agentId);
+      const agent = await db.getAgent(agentId);
       if (!agent) {
         res.status(404).json({ error: 'Agent not found' });
         return;
@@ -448,8 +450,10 @@ export function createAgentsRouter(db: ClonerDatabase): Router {
       }
 
       const targetEnv = parsed.data.targetEnvironment;
-      const securityConfig = db.getSecurityConfig();
-      const promoPolicy = db.getPolicy('pol_prod_promotion');
+      const [securityConfig, promoPolicy] = await Promise.all([
+        db.getSecurityConfig(),
+        db.getPolicy('pol_prod_promotion'),
+      ]);
       const requireFourEyes =
         securityConfig.fourEyesEnforced ||
         Boolean(promoPolicy?.enabled && promoPolicy.requireFourEyes);
@@ -457,14 +461,14 @@ export function createAgentsRouter(db: ClonerDatabase): Router {
       // Enforce Four-Eyes Separation of Duties when promoting to Production (ID-based, NO admin self-promotion exemption)
       if (targetEnv === 'production' && requireFourEyes) {
         const forbiddenRole = actor.role === 'maker' || actor.role === 'auditor';
-        const createdById = db.getAgentCreatedById(agentId);
+        const createdById = await db.getAgentCreatedById(agentId);
         const isSelfPromotion = createdById
           ? actor.id === createdById
           : Boolean(agent.createdBy) && actor.name === agent.createdBy;
 
         if (forbiddenRole || isSelfPromotion) {
           const msg = `Four-Eyes Promotion Gate: ${actor.name} (${actor.role}) cannot promote "${agent.name}" to Production. Switch to an independent Checker or Admin to approve production release.`;
-          appendAudit(db, {
+          await appendAudit(db, {
             actorId: actor.id,
             actorName: actor.name,
             actorRole: actor.role,
@@ -488,12 +492,12 @@ export function createAgentsRouter(db: ClonerDatabase): Router {
       }
 
       const previousEnv = agent.environment;
-      const updated = db.updateAgent(agentId, {
+      const updated = (await db.updateAgent(agentId, {
         environment: targetEnv,
         approvedBy: targetEnv === 'production' ? actor.name : agent.approvedBy,
-      })!;
+      }))!;
 
-      appendAudit(db, {
+      await appendAudit(db, {
         actorId: actor.id,
         actorName: actor.name,
         actorRole: actor.role,
@@ -517,12 +521,12 @@ export function createAgentsRouter(db: ClonerDatabase): Router {
   });
 
   // DELETE /api/agents/:agentId
-  router.delete('/:agentId', (req, res, next) => {
+  router.delete('/:agentId', async (req, res, next) => {
     try {
-      const actor = resolveVerifiedActor(req, db);
-      forbidAuditorRole(actor, db, 'delete agents');
+      const actor = await resolveVerifiedActor(req, db);
+      await forbidAuditorRole(actor, db, 'delete agents');
 
-      const deleted = db.deleteAgent(paramStr(req.params.agentId));
+      const deleted = await db.deleteAgent(paramStr(req.params.agentId));
       if (!deleted) {
         res.status(404).json({ error: 'Agent not found' });
         return;
@@ -538,10 +542,10 @@ export function createAgentsRouter(db: ClonerDatabase): Router {
   // POST /api/agents/:agentId/runs
   router.post('/:agentId/runs', async (req, res, next) => {
     try {
-      const actor = resolveVerifiedActor(req, db);
-      forbidAuditorRole(actor, db, 'execute agent runs');
+      const actor = await resolveVerifiedActor(req, db);
+      await forbidAuditorRole(actor, db, 'execute agent runs');
 
-      const agent = db.getAgent(paramStr(req.params.agentId));
+      const agent = await db.getAgent(paramStr(req.params.agentId));
       if (!agent) {
         res.status(404).json({ error: 'Agent not found' });
         return;
@@ -551,7 +555,7 @@ export function createAgentsRouter(db: ClonerDatabase): Router {
         res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid run payload' });
         return;
       }
-      const settings = db.getInternalSettings();
+      const settings = await db.getInternalSettings();
       const run = await startAgentRun(db, agent, parsed.data, settings, actor);
       res.status(201).json(run);
     } catch (err) {
@@ -560,14 +564,14 @@ export function createAgentsRouter(db: ClonerDatabase): Router {
   });
 
   // GET /api/agents/:agentId/runs
-  router.get('/:agentId/runs', (req, res, next) => {
+  router.get('/:agentId/runs', async (req, res, next) => {
     try {
       const agentId = paramStr(req.params.agentId);
-      if (!db.getAgent(agentId)) {
+      if (!(await db.getAgent(agentId))) {
         res.status(404).json({ error: 'Agent not found' });
         return;
       }
-      res.json(db.listAgentRuns(agentId));
+      res.json(await db.listAgentRuns(agentId));
     } catch (err) {
       next(err);
     }
@@ -576,10 +580,10 @@ export function createAgentsRouter(db: ClonerDatabase): Router {
   // POST /api/agents/:agentId/runs/:runId/approve
   router.post('/:agentId/runs/:runId/approve', async (req, res, next) => {
     try {
-      const actor = resolveVerifiedActor(req, db);
-      forbidAuditorRole(actor, db, 'approve or reject dual-control checkpoints');
+      const actor = await resolveVerifiedActor(req, db);
+      await forbidAuditorRole(actor, db, 'approve or reject dual-control checkpoints');
 
-      const agent = db.getAgent(paramStr(req.params.agentId));
+      const agent = await db.getAgent(paramStr(req.params.agentId));
       if (!agent) {
         res.status(404).json({ error: 'Agent not found' });
         return;
@@ -590,7 +594,7 @@ export function createAgentsRouter(db: ClonerDatabase): Router {
         return;
       }
       const runId = paramStr(req.params.runId);
-      const settings = db.getInternalSettings();
+      const settings = await db.getInternalSettings();
 
       try {
         const updatedRun = await decideRunApproval(db, agent, runId, parsed.data, settings, actor);
@@ -608,9 +612,9 @@ export function createAgentsRouter(db: ClonerDatabase): Router {
   });
 
   // GET /api/agents/:agentId/export?format=json|node_script|mcp_tool|prompt_spec|sop_markdown
-  router.get('/:agentId/export', (req, res, next) => {
+  router.get('/:agentId/export', async (req, res, next) => {
     try {
-      const agent = db.getAgent(paramStr(req.params.agentId));
+      const agent = await db.getAgent(paramStr(req.params.agentId));
       if (!agent) {
         res.status(404).json({ error: 'Agent not found' });
         return;
@@ -632,27 +636,27 @@ export function createAgentsRouter(db: ClonerDatabase): Router {
   // ==================== KNOWLEDGE BASE (RAG) ====================
 
   // GET /api/agents/:agentId/knowledge
-  router.get('/:agentId/knowledge', (req, res, next) => {
+  router.get('/:agentId/knowledge', async (req, res, next) => {
     try {
       const agentId = paramStr(req.params.agentId);
-      if (!db.getAgent(agentId)) {
+      if (!(await db.getAgent(agentId))) {
         res.status(404).json({ error: 'Agent not found' });
         return;
       }
-      res.json(db.listKnowledgeDocs(agentId));
+      res.json(await db.listKnowledgeDocs(agentId));
     } catch (err) {
       next(err);
     }
   });
 
   // POST /api/agents/:agentId/knowledge
-  router.post('/:agentId/knowledge', (req, res, next) => {
+  router.post('/:agentId/knowledge', async (req, res, next) => {
     try {
-      const actor = resolveVerifiedActor(req, db);
-      forbidAuditorRole(actor, db, 'add knowledge documents');
+      const actor = await resolveVerifiedActor(req, db);
+      await forbidAuditorRole(actor, db, 'add knowledge documents');
 
       const agentId = paramStr(req.params.agentId);
-      if (!db.getAgent(agentId)) {
+      if (!(await db.getAgent(agentId))) {
         res.status(404).json({ error: 'Agent not found' });
         return;
       }
@@ -663,7 +667,7 @@ export function createAgentsRouter(db: ClonerDatabase): Router {
         });
         return;
       }
-      const doc = addKnowledgeDocument(db, agentId, parsed.data, actor);
+      const doc = await addKnowledgeDocument(db, agentId, parsed.data, actor);
       res.status(201).json(doc);
     } catch (err) {
       next(err);
@@ -671,14 +675,14 @@ export function createAgentsRouter(db: ClonerDatabase): Router {
   });
 
   // DELETE /api/agents/:agentId/knowledge/:docId
-  router.delete('/:agentId/knowledge/:docId', (req, res, next) => {
+  router.delete('/:agentId/knowledge/:docId', async (req, res, next) => {
     try {
-      const actor = resolveVerifiedActor(req, db);
-      forbidAuditorRole(actor, db, 'delete knowledge documents');
+      const actor = await resolveVerifiedActor(req, db);
+      await forbidAuditorRole(actor, db, 'delete knowledge documents');
 
       const agentId = paramStr(req.params.agentId);
       const docId = paramStr(req.params.docId);
-      if (!db.deleteKnowledgeDoc(agentId, docId)) {
+      if (!(await db.deleteKnowledgeDoc(agentId, docId))) {
         res.status(404).json({ error: 'Knowledge document not found' });
         return;
       }
@@ -691,27 +695,27 @@ export function createAgentsRouter(db: ClonerDatabase): Router {
   // ==================== LONG-TERM MEMORY ====================
 
   // GET /api/agents/:agentId/memory
-  router.get('/:agentId/memory', (req, res, next) => {
+  router.get('/:agentId/memory', async (req, res, next) => {
     try {
       const agentId = paramStr(req.params.agentId);
-      if (!db.getAgent(agentId)) {
+      if (!(await db.getAgent(agentId))) {
         res.status(404).json({ error: 'Agent not found' });
         return;
       }
-      res.json(db.listAgentMemories(agentId));
+      res.json(await db.listAgentMemories(agentId));
     } catch (err) {
       next(err);
     }
   });
 
   // POST /api/agents/:agentId/memory
-  router.post('/:agentId/memory', (req, res, next) => {
+  router.post('/:agentId/memory', async (req, res, next) => {
     try {
-      const actor = resolveVerifiedActor(req, db);
-      forbidAuditorRole(actor, db, 'update agent memory');
+      const actor = await resolveVerifiedActor(req, db);
+      await forbidAuditorRole(actor, db, 'update agent memory');
 
       const agentId = paramStr(req.params.agentId);
-      const agent = db.getAgent(agentId);
+      const agent = await db.getAgent(agentId);
       if (!agent) {
         res.status(404).json({ error: 'Agent not found' });
         return;
@@ -723,7 +727,7 @@ export function createAgentsRouter(db: ClonerDatabase): Router {
         });
         return;
       }
-      const item = db.upsertAgentMemory({
+      const item = await db.upsertAgentMemory({
         agentId,
         key: parsed.data.key,
         value: parsed.data.value,
@@ -731,7 +735,7 @@ export function createAgentsRouter(db: ClonerDatabase): Router {
         updatedBy: actor.name,
       });
 
-      appendAudit(db, {
+      await appendAudit(db, {
         actorId: actor.id,
         actorName: actor.name,
         actorRole: actor.role,
@@ -751,14 +755,14 @@ export function createAgentsRouter(db: ClonerDatabase): Router {
   });
 
   // DELETE /api/agents/:agentId/memory/:memoryId
-  router.delete('/:agentId/memory/:memoryId', (req, res, next) => {
+  router.delete('/:agentId/memory/:memoryId', async (req, res, next) => {
     try {
-      const actor = resolveVerifiedActor(req, db);
-      forbidAuditorRole(actor, db, 'delete agent memory items');
+      const actor = await resolveVerifiedActor(req, db);
+      await forbidAuditorRole(actor, db, 'delete agent memory items');
 
       const agentId = paramStr(req.params.agentId);
       const memoryId = paramStr(req.params.memoryId);
-      if (!db.deleteAgentMemory(agentId, memoryId)) {
+      if (!(await db.deleteAgentMemory(agentId, memoryId))) {
         res.status(404).json({ error: 'Memory item not found' });
         return;
       }
@@ -771,14 +775,14 @@ export function createAgentsRouter(db: ClonerDatabase): Router {
   // ==================== CONVERSATIONAL AGENT CHAT ====================
 
   // GET /api/agents/:agentId/chat
-  router.get('/:agentId/chat', (req, res, next) => {
+  router.get('/:agentId/chat', async (req, res, next) => {
     try {
       const agentId = paramStr(req.params.agentId);
-      if (!db.getAgent(agentId)) {
+      if (!(await db.getAgent(agentId))) {
         res.status(404).json({ error: 'Agent not found' });
         return;
       }
-      res.json(db.listChatMessages(agentId));
+      res.json(await db.listChatMessages(agentId));
     } catch (err) {
       next(err);
     }
@@ -787,11 +791,11 @@ export function createAgentsRouter(db: ClonerDatabase): Router {
   // POST /api/agents/:agentId/chat
   router.post('/:agentId/chat', async (req, res, next) => {
     try {
-      const actor = resolveVerifiedActor(req, db);
-      forbidAuditorRole(actor, db, 'send agent chat messages');
+      const actor = await resolveVerifiedActor(req, db);
+      await forbidAuditorRole(actor, db, 'send agent chat messages');
 
       const agentId = paramStr(req.params.agentId);
-      const agent = db.getAgent(agentId);
+      const agent = await db.getAgent(agentId);
       if (!agent) {
         res.status(404).json({ error: 'Agent not found' });
         return;
@@ -804,7 +808,7 @@ export function createAgentsRouter(db: ClonerDatabase): Router {
         return;
       }
 
-      const settings = db.getInternalSettings();
+      const settings = await db.getInternalSettings();
       const result = await chatWithAgent(
         db,
         agent,
@@ -821,17 +825,17 @@ export function createAgentsRouter(db: ClonerDatabase): Router {
   });
 
   // DELETE /api/agents/:agentId/chat
-  router.delete('/:agentId/chat', (req, res, next) => {
+  router.delete('/:agentId/chat', async (req, res, next) => {
     try {
-      const actor = resolveVerifiedActor(req, db);
-      forbidAuditorRole(actor, db, 'clear agent chat history');
+      const actor = await resolveVerifiedActor(req, db);
+      await forbidAuditorRole(actor, db, 'clear agent chat history');
 
       const agentId = paramStr(req.params.agentId);
-      if (!db.getAgent(agentId)) {
+      if (!(await db.getAgent(agentId))) {
         res.status(404).json({ error: 'Agent not found' });
         return;
       }
-      db.clearChatHistory(agentId);
+      await db.clearChatHistory(agentId);
       res.status(204).end();
     } catch (err) {
       next(err);
@@ -841,27 +845,27 @@ export function createAgentsRouter(db: ClonerDatabase): Router {
   // ==================== SIGNED WEBHOOKS & MANUAL CRON TRIGGER ====================
 
   // GET /api/agents/:agentId/webhook
-  router.get('/:agentId/webhook', (req, res, next) => {
+  router.get('/:agentId/webhook', async (req, res, next) => {
     try {
       const agentId = paramStr(req.params.agentId);
-      if (!db.getAgent(agentId)) {
+      if (!(await db.getAgent(agentId))) {
         res.status(404).json({ error: 'Agent not found' });
         return;
       }
-      res.json(db.getWebhookConfig(agentId));
+      res.json(await db.getWebhookConfig(agentId));
     } catch (err) {
       next(err);
     }
   });
 
   // POST /api/agents/:agentId/webhook
-  router.post('/:agentId/webhook', (req, res, next) => {
+  router.post('/:agentId/webhook', async (req, res, next) => {
     try {
-      const actor = resolveVerifiedActor(req, db);
-      forbidAuditorRole(actor, db, 'configure agent webhooks');
+      const actor = await resolveVerifiedActor(req, db);
+      await forbidAuditorRole(actor, db, 'configure agent webhooks');
 
       const agentId = paramStr(req.params.agentId);
-      const agent = db.getAgent(agentId);
+      const agent = await db.getAgent(agentId);
       if (!agent) {
         res.status(404).json({ error: 'Agent not found' });
         return;
@@ -874,18 +878,18 @@ export function createAgentsRouter(db: ClonerDatabase): Router {
         return;
       }
 
-      const current = db.getWebhookConfig(agentId);
+      const current = await db.getWebhookConfig(agentId);
       const shouldGenerateSecret =
         parsed.data.rotateSecret === true ||
         (parsed.data.enabled === true && !current.hasSecret);
 
       const plainSecret = shouldGenerateSecret ? generateWebhookSecret() : undefined;
-      const updated = db.upsertWebhookConfig(agentId, {
+      const updated = await db.upsertWebhookConfig(agentId, {
         enabled: parsed.data.enabled,
         plainSecret,
       });
 
-      appendAudit(db, {
+      await appendAudit(db, {
         actorId: actor.id,
         actorName: actor.name,
         actorRole: actor.role,
@@ -909,11 +913,11 @@ export function createAgentsRouter(db: ClonerDatabase): Router {
   // POST /api/agents/:agentId/webhook/test
   router.post('/:agentId/webhook/test', async (req, res, next) => {
     try {
-      const actor = resolveVerifiedActor(req, db);
-      forbidAuditorRole(actor, db, 'fire webhook test events');
+      const actor = await resolveVerifiedActor(req, db);
+      await forbidAuditorRole(actor, db, 'fire webhook test events');
 
       const agentId = paramStr(req.params.agentId);
-      const agent = db.getAgent(agentId);
+      const agent = await db.getAgent(agentId);
       if (!agent) {
         res.status(404).json({ error: 'Agent not found' });
         return;
@@ -927,8 +931,10 @@ export function createAgentsRouter(db: ClonerDatabase): Router {
         return;
       }
 
-      const config = db.getWebhookConfig(agentId);
-      const secret = db.getWebhookSecretDecrypted(agentId);
+      const [config, secret] = await Promise.all([
+        db.getWebhookConfig(agentId),
+        db.getWebhookSecretDecrypted(agentId),
+      ]);
       if (!config.enabled || !secret) {
         res.status(400).json({
           error: 'Enable this agent webhook and generate an HMAC signing secret before sending a test event.',
@@ -973,10 +979,10 @@ export function createAgentsRouter(db: ClonerDatabase): Router {
   // POST /api/agents/:agentId/trigger-now
   router.post('/:agentId/trigger-now', async (req, res, next) => {
     try {
-      const actor = resolveVerifiedActor(req, db);
-      forbidAuditorRole(actor, db, 'trigger scheduled agent runs');
+      const actor = await resolveVerifiedActor(req, db);
+      await forbidAuditorRole(actor, db, 'trigger scheduled agent runs');
 
-      const agent = db.getAgent(paramStr(req.params.agentId));
+      const agent = await db.getAgent(paramStr(req.params.agentId));
       if (!agent) {
         res.status(404).json({ error: 'Agent not found' });
         return;

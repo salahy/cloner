@@ -816,13 +816,13 @@ function getDemoDefinition(presetId: DemoPresetInfo['id']): DemoSeedDefinition {
   };
 }
 
-export function createDemoSession(
+export async function createDemoSession(
   db: ClonerDatabase,
   presetId: DemoPresetInfo['id']
-): RecordingSession {
+): Promise<RecordingSession> {
   const def = getDemoDefinition(presetId);
 
-  const session = db.createSession({
+  const session = await db.createSession({
     title: def.preset.title,
     description: def.preset.description,
     platform: def.preset.platform,
@@ -833,7 +833,8 @@ export function createDemoSession(
 
   // 1. Generate and persist real crisp SVG keyframe files
   const keyframeUrls: string[] = [];
-  def.keyframes.forEach((kf, idx) => {
+  for (let idx = 0; idx < def.keyframes.length; idx++) {
+    const kf = def.keyframes[idx];
     const svgContent = renderMockScreenSvg(kf);
     const filename = `${session.id}_kf_${idx + 1}.svg`;
     const filePath = path.join(db.uploadsDir, filename);
@@ -841,7 +842,7 @@ export function createDemoSession(
     const url = `/uploads/${filename}`;
     keyframeUrls.push(url);
 
-    db.addMediaAsset({
+    await db.addMediaAsset({
       sessionId: session.id,
       kind: 'keyframe',
       filename,
@@ -853,7 +854,7 @@ export function createDemoSession(
       label: kf.label,
     });
 
-    db.addStepMarker({
+    await db.addStepMarker({
       sessionId: session.id,
       timestampMs: kf.timestampMs,
       label: kf.label,
@@ -865,7 +866,7 @@ export function createDemoSession(
       hotkey: kf.hotkey,
       keyframeUrl: url,
     });
-  });
+  }
 
   // 2. Generate and persist real playable PCM WAV narration audio
   const wavBuffer = generateStudioNarrationWav(8);
@@ -873,7 +874,7 @@ export function createDemoSession(
   const wavPath = path.join(db.uploadsDir, wavFilename);
   fs.writeFileSync(wavPath, wavBuffer);
 
-  db.addMediaAsset({
+  await db.addMediaAsset({
     sessionId: session.id,
     kind: 'voice_audio',
     filename: wavFilename,
@@ -887,7 +888,7 @@ export function createDemoSession(
   });
 
   // 3. Persist timestamped transcript segments
-  db.addTranscriptSegments(
+  await db.addTranscriptSegments(
     session.id,
     def.transcript.map((seg) => ({
       startMs: seg.startMs,
@@ -899,9 +900,9 @@ export function createDemoSession(
   );
 
   // Ensure session stays cleanly in capture / captured ready for 1-click analysis
-  return db.updateSession(session.id, {
+  return (await db.updateSession(session.id, {
     stage: 'capture',
     status: 'captured',
     durationMs: def.preset.durationSec * 1000,
-  })!;
+  }))!;
 }

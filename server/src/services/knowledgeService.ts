@@ -125,7 +125,7 @@ export function tokenizeForSearch(text: string): string[] {
     .filter((t) => t.length >= 2 && !STOP_WORDS.has(t));
 }
 
-export function addKnowledgeDocument(
+export async function addKnowledgeDocument(
   db: ClonerDatabase,
   agentId: string,
   payload: {
@@ -134,9 +134,9 @@ export function addKnowledgeDocument(
     content: string;
   },
   actor: ActorContext
-): AgentKnowledgeDoc {
+): Promise<AgentKnowledgeDoc> {
   const chunks = chunkDocument(payload.content);
-  const doc = db.addKnowledgeDoc({
+  const doc = await db.addKnowledgeDoc({
     agentId,
     title: payload.title,
     sourceType: payload.sourceType,
@@ -145,7 +145,7 @@ export function addKnowledgeDocument(
     createdBy: actor.name,
   });
 
-  appendAudit(db, {
+  await appendAudit(db, {
     actorId: actor.id,
     actorName: actor.name,
     actorRole: actor.role,
@@ -164,13 +164,13 @@ export function addKnowledgeDocument(
 /**
  * Genuine BM25 / TF-IDF chunked retrieval over an agent's indexed Knowledge Base documents.
  */
-export function searchKnowledge(
+export async function searchKnowledge(
   db: ClonerDatabase,
   agentId: string,
   query: string,
   topK = 3
-): AgentChatCitation[] {
-  const docs = db.listKnowledgeDocs(agentId);
+): Promise<AgentChatCitation[]> {
+  const docs = await db.listKnowledgeDocs(agentId);
   if (docs.length === 0) return [];
 
   const queryTokens = tokenizeForSearch(query);
@@ -362,7 +362,7 @@ export async function chatWithAgent(
   triggeredRun?: AgentRun;
 }> {
   const trimmed = message.trim();
-  const userMessage = db.addChatMessage({
+  const userMessage = await db.addChatMessage({
     agentId: agent.id,
     role: 'user',
     content: trimmed,
@@ -371,7 +371,7 @@ export async function chatWithAgent(
   const memoryUpdates: string[] = [];
   const directive = extractMemoryDirective(trimmed);
   if (directive) {
-    const savedMem = db.upsertAgentMemory({
+    const savedMem = await db.upsertAgentMemory({
       agentId: agent.id,
       key: directive.key,
       value: directive.value,
@@ -379,7 +379,7 @@ export async function chatWithAgent(
       updatedBy: actor.name,
     });
     memoryUpdates.push(`${savedMem.key}: ${savedMem.value}`);
-    appendAudit(db, {
+    await appendAudit(db, {
       actorId: actor.id,
       actorName: actor.name,
       actorRole: actor.role,
@@ -393,8 +393,8 @@ export async function chatWithAgent(
     });
   }
 
-  const citations = searchKnowledge(db, agent.id, trimmed, 3);
-  const memories = db.listAgentMemories(agent.id);
+  const citations = await searchKnowledge(db, agent.id, trimmed, 3);
+  const memories = await db.listAgentMemories(agent.id);
 
   let triggeredRun: AgentRun | undefined;
   if (allowRunTrigger && shouldTriggerRunFromMessage(trimmed)) {
@@ -402,7 +402,7 @@ export async function chatWithAgent(
     triggeredRun = await triggerRunFn(runInputs);
   }
 
-  const settings = db.getInternalSettings();
+  const settings = await db.getInternalSettings();
   let replyContent = '';
 
   if (getEffectiveProvider(settings).provider !== 'local') {
@@ -473,7 +473,7 @@ export async function chatWithAgent(
     replyContent = sections.join('\n\n');
   }
 
-  const assistantMessage = db.addChatMessage({
+  const assistantMessage = await db.addChatMessage({
     agentId: agent.id,
     role: 'assistant',
     content: replyContent,

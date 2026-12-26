@@ -212,17 +212,17 @@ export interface CreateUniversalAgentPayload {
   delegateAgentId?: string;
 }
 
-export function createUniversalAgent(
+export async function createUniversalAgent(
   db: ClonerDatabase,
   payload: CreateUniversalAgentPayload,
   actor: ActorContext
-): AgentSpec {
+): Promise<AgentSpec> {
   const template = AGENT_ARCHETYPE_CATALOG.find((t) => t.archetype === payload.archetype);
   if (!template) {
     throw new Error(`Unsupported agent archetype: ${payload.archetype}`);
   }
 
-  const connectors = db.listConnectors();
+  const connectors = await db.listConnectors();
   const findConnId = (cap: AgentCapability, hint?: string) =>
     findBestConnectorForCapability(cap, connectors, hint)?.id;
 
@@ -1134,12 +1134,12 @@ return {
     updatedAt: ts,
   };
 
-  const saved = db.saveAgent(spec);
+  const saved = await db.saveAgent(spec);
 
   // Seed starter Knowledge Base docs & Long-Term Memories for knowledge-centric archetypes
-  seedStarterKnowledgeAndMemory(db, saved, actor);
+  await seedStarterKnowledgeAndMemory(db, saved, actor);
 
-  appendAudit(db, {
+  await appendAudit(db, {
     actorId: actor.id,
     actorName: actor.name,
     actorRole: actor.role,
@@ -1160,11 +1160,11 @@ return {
   return saved;
 }
 
-function seedStarterKnowledgeAndMemory(
+async function seedStarterKnowledgeAndMemory(
   db: ClonerDatabase,
   agent: AgentSpec,
   actor: ActorContext
-): void {
+): Promise<void> {
   const seedDocs: Array<{ title: string; sourceType: 'sop' | 'policy'; content: string }> = [];
   const seedMemories: Array<{ key: string; value: string; kind: 'rule' | 'fact' | 'preference' }> =
     [];
@@ -1244,7 +1244,7 @@ function seedStarterKnowledgeAndMemory(
   }
 
   for (const doc of seedDocs) {
-    db.addKnowledgeDoc({
+    await db.addKnowledgeDoc({
       agentId: agent.id,
       title: doc.title,
       sourceType: doc.sourceType,
@@ -1255,7 +1255,7 @@ function seedStarterKnowledgeAndMemory(
   }
 
   for (const mem of seedMemories) {
-    db.upsertAgentMemory({
+    await db.upsertAgentMemory({
       agentId: agent.id,
       key: mem.key,
       value: mem.value,

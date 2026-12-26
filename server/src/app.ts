@@ -16,7 +16,12 @@ import { createAuthRouter, setSessionCookie } from './routes/auth.js';
 import { createMcpDemoRouter } from './routes/mcpDemo.js';
 import { createWebhooksRouter } from './routes/webhooks.js';
 import { createWorkerRouter } from './routes/worker.js';
-import { getAuthMode, resolveVerifiedActor } from './services/actorContext.js';
+import {
+  extractWorkerTokenFromRequest,
+  getAuthMode,
+  resolveVerifiedActor,
+  type WorkerAuthenticatedRequest,
+} from './services/actorContext.js';
 import {
   assertMasterKeyReady,
   getEncryptionStatus,
@@ -87,11 +92,11 @@ function configureTrustProxy(app: Express): void {
   }
 }
 
-export function createApp(options: DatabaseOptions = {}): CreatedApp {
+export async function createApp(options: DatabaseOptions = {}): Promise<CreatedApp> {
   // Fail fast in production if ECHOFORM_MASTER_KEY / _FILE is missing
   assertMasterKeyReady();
 
-  const db = new ClonerDatabase(options);
+  const db = await ClonerDatabase.open(options);
   const app = express();
 
   app.disable('x-powered-by');
@@ -175,78 +180,92 @@ export function createApp(options: DatabaseOptions = {}): CreatedApp {
   });
 
   // Kubernetes / Docker readiness probe
-  app.get('/api/ready', (_req, res) => {
-    const dbOk = db.ping();
-    const enc = getEncryptionStatus();
-    if (!dbOk) {
-      res.status(503).json({
-        ok: false,
-        status: 'not_ready',
-        db: 'disconnected',
-        timestamp: new Date().toISOString(),
-      });
-      return;
-    }
-    res.json({
-      ok: true,
-      status: 'ready',
-      db: 'connected',
-      version: '3.0.0',
-      authMode: getAuthMode(),
-      encryptionAtRest: enc.enabled,
-      encryptionAlgorithm: enc.algorithm,
-      timestamp: new Date().toISOString(),
-    });
-  });
-
-  // Health endpoint: minimal `{ ok, status, timestamp }` when unauthenticated in enforced mode
-  app.get('/api/health', (req, res) => {
-    if (getAuthMode() === 'enforced') {
-      const actor = resolveVerifiedActor(req, db);
-      if (!actor.authenticated) {
-        res.json({
-          ok: true,
-          status: 'ok',
+  app.get('/api/ready', async (_req, res, next) => {
+    try {
+      const dbOk = await db.ping();
+      const enc = getEncryptionStatus();
+      if (!dbOk) {
+        res.status(503).json({
+          ok: false,
+          status: 'not_ready',
+          db: 'disconnected',
+          databaseDialect: db.dialect,
           timestamp: new Date().toISOString(),
         });
         return;
       }
+      res.json({
+        ok: true,
+        status: 'ready',
+        db: 'connected',
+        databaseDialect: db.dialect,
+        version: '3.0.0',
+        authMode: getAuthMode(),
+        encryptionAtRest: enc.enabled,
+        encryptionAlgorithm: enc.algorithm,
+        timestamp: new Date().toISOString(),
+      });
+    } catch (err) {
+      next(err);
     }
-    const settings = db.getPublicSettings();
-    const counts = db.getCounts();
-    res.json({
-      ok: true,
-      brand: 'Echoform',
-      version: '3.0.0',
-      activeProvider: settings.activeProvider,
-      sessionCount: counts.sessionCount,
-      agentCount: counts.agentCount,
-      connectorCount: counts.connectorCount,
-      pendingApprovalCount: counts.pendingApprovalCount,
-    });
+  });
+
+  // Health endpoint: minimal `{ ok, status, timestamp }` when unauthenticated in enforced mode
+  app.get('/api/health', async (req, res, next) => {
+    try {
+      if (getAuthMode() === 'enforced') {
+        const actor = await resolveVerifiedActor(req, db);
+        if (!actor.authenticated) {
+          res.json({
+            ok: true,
+            status: 'ok',
+            timestamp: new Date().toISOString(),
+          });
+          return;
+        }
+      }
+      const [settings, counts] = await Promise.all([db.getPublicSettings(), db.getCounts()]);
+      res.json({
+        ok: true,
+        brand: 'Echoform',
+        version: '3.0.0',
+        databaseDialect: db.dialect,
+        activeProvider: settings.activeProvider,
+        sessionCount: counts.sessionCount,
+        agentCount: counts.agentCount,
+        connectorCount: counts.connectorCount,
+        pendingApprovalCount: counts.pendingApprovalCount,
+      });
+    } catch (err) {
+      next(err);
+    }
   });
 
   // Static media uploads (keyframes, video, audio narration, voice answers) — AUTHENTICATED in enforced mode
   app.use(
     '/uploads',
-    (req, res, next) => {
-      if (getAuthMode() === 'enforced') {
-        const actor = resolveVerifiedActor(req, db);
-        if (!actor.authenticated) {
-          res.status(401).json({
-            error: 'Authentication required to access uploaded media assets.',
-          });
-          return;
+    async (req, res, next) => {
+      try {
+        if (getAuthMode() === 'enforced') {
+          const actor = await resolveVerifiedActor(req, db);
+          if (!actor.authenticated) {
+            res.status(401).json({
+              error: 'Authentication required to access uploaded media assets.',
+            });
+            return;
+          }
+          if (actor.mustChangePassword) {
+            res.status(403).json({
+              error: 'Password change required before accessing uploaded media assets.',
+              code: 'PASSWORD_CHANGE_REQUIRED',
+            });
+            return;
+          }
         }
-        if (actor.mustChangePassword) {
-          res.status(403).json({
-            error: 'Password change required before accessing uploaded media assets.',
-            code: 'PASSWORD_CHANGE_REQUIRED',
-          });
-          return;
-        }
+        next();
+      } catch (err) {
+        next(err);
       }
-      next();
     },
     express.static(db.uploadsDir, {
       dotfiles: 'deny',
@@ -266,57 +285,80 @@ export function createApp(options: DatabaseOptions = {}): CreatedApp {
     })
   );
 
-  // Enforce signed HttpOnly cookie authentication (verified against live DB + tokenVersion + idle timeout)
-  // and refresh sliding idle timeout on active cookie sessions.
-  app.use('/api', (req, res, next) => {
-    const fullPath = `/api${req.path}`;
-    const authMode = getAuthMode();
-    const actor = resolveVerifiedActor(req, db);
+  // Enforce signed HttpOnly cookie authentication (verified against live DB + tokenVersion + idle timeout),
+  // dedicated worker API tokens on /api/worker/jobs*, and sliding idle timeout refresh on active cookies.
+  app.use('/api', async (req, res, next) => {
+    try {
+      const fullPath = `/api${req.path}`;
+      const isWorkerJobsPath =
+        fullPath === '/api/worker/jobs' || fullPath.startsWith('/api/worker/jobs/');
 
-    // Refresh sliding idle window for active cookie sessions (never extending absolute expiry)
-    if (
-      actor.authenticated &&
-      actor.authSource === 'cookie' &&
-      fullPath !== '/api/auth/logout' &&
-      fullPath !== '/api/auth/change-password'
-    ) {
-      const nowSec = Math.floor(Date.now() / 1000);
-      const idleTimeoutSec = getSessionIdleTimeoutSec();
-      const remainingIdle = (actor.sessionIdleExp ?? nowSec) - nowSec;
-      if (idleTimeoutSec - remainingIdle >= 60) {
-        const dbUser = db.getUserById(actor.id);
-        if (dbUser && dbUser.active) {
-          setSessionCookie(req, res, dbUser, dbUser.tokenVersion, {
-            absoluteExp: actor.sessionExp,
-            jti: actor.sessionJti,
-          });
+      if (isWorkerJobsPath) {
+        const rawWorkerToken = extractWorkerTokenFromRequest(req);
+        if (rawWorkerToken) {
+          const verifiedToken = await db.verifyWorkerToken(rawWorkerToken);
+          if (!verifiedToken || !verifiedToken.scopes.some((s) => s === 'worker:jobs' || s === '*')) {
+            res.status(401).json({
+              error: 'Invalid, expired, or revoked worker API token.',
+            });
+            return;
+          }
+          (req as WorkerAuthenticatedRequest).workerToken = verifiedToken;
+          next();
+          return;
         }
       }
-    }
 
-    if (authMode !== 'enforced') {
+      const authMode = getAuthMode();
+      const actor = await resolveVerifiedActor(req, db);
+
+      // Refresh sliding idle window for active cookie sessions (never extending absolute expiry)
+      if (
+        actor.authenticated &&
+        actor.authSource === 'cookie' &&
+        fullPath !== '/api/auth/logout' &&
+        fullPath !== '/api/auth/change-password'
+      ) {
+        const nowSec = Math.floor(Date.now() / 1000);
+        const idleTimeoutSec = getSessionIdleTimeoutSec();
+        const remainingIdle = (actor.sessionIdleExp ?? nowSec) - nowSec;
+        if (idleTimeoutSec - remainingIdle >= 60) {
+          const dbUser = await db.getUserById(actor.id);
+          if (dbUser && dbUser.active) {
+            setSessionCookie(req, res, dbUser, dbUser.tokenVersion, {
+              absoluteExp: actor.sessionExp,
+              jti: actor.sessionJti,
+            });
+          }
+        }
+      }
+
+      if (authMode !== 'enforced') {
+        next();
+        return;
+      }
+      if (isPublicApiPath(fullPath)) {
+        next();
+        return;
+      }
+      if (!actor.authenticated) {
+        res.status(401).json({
+          error: 'Authentication required. Sign in via POST /api/auth/login to obtain a session cookie.',
+        });
+        return;
+      }
+      if (actor.mustChangePassword && fullPath !== '/api/auth/change-password') {
+        res.status(403).json({
+          error:
+            'Password change required before accessing the API. Call POST /api/auth/change-password.',
+          code: 'PASSWORD_CHANGE_REQUIRED',
+        });
+        return;
+      }
       next();
-      return;
+    } catch (err) {
+      next(err);
     }
-    if (isPublicApiPath(fullPath)) {
-      next();
-      return;
-    }
-    if (!actor.authenticated) {
-      res.status(401).json({
-        error: 'Authentication required. Sign in via POST /api/auth/login to obtain a session cookie.',
-      });
-      return;
-    }
-    if (actor.mustChangePassword && fullPath !== '/api/auth/change-password') {
-      res.status(403).json({
-        error:
-          'Password change required before accessing the API. Call POST /api/auth/change-password.',
-        code: 'PASSWORD_CHANGE_REQUIRED',
-      });
-      return;
-    }
-    next();
   });
 
   // Core & v3 API routers

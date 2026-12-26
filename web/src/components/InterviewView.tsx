@@ -24,6 +24,8 @@ import type {
 } from '@cloner/shared';
 import { api } from '../api/client';
 import { useVoiceAnswer } from '../hooks/useVoiceAnswer';
+import '../styles/studio.css';
+import '../styles/forge.css';
 
 export interface InterviewViewProps {
   session: RecordingSession;

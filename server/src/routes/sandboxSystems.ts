@@ -8,22 +8,22 @@ export function createSandboxSystemsRouter(db: ClonerDatabase): Router {
   const router = Router();
 
   // GET /api/sandbox-systems/state
-  router.get('/state', (_req, res, next) => {
+  router.get('/state', async (_req, res, next) => {
     try {
-      res.json(db.getLiveSandboxState());
+      res.json(await db.getLiveSandboxState());
     } catch (err) {
       next(err);
     }
   });
 
   // POST /api/sandbox-systems/reset
-  router.post('/reset', (req, res, next) => {
+  router.post('/reset', async (req, res, next) => {
     try {
-      const actor = resolveVerifiedActor(req, db);
-      forbidAuditorRole(actor, db, 'reset live sandbox systems');
-      const state = resetLiveSandbox(db);
+      const actor = await resolveVerifiedActor(req, db);
+      await forbidAuditorRole(actor, db, 'reset live sandbox systems');
+      const state = await resetLiveSandbox(db);
 
-      appendAudit(db, {
+      await appendAudit(db, {
         actorId: actor.id,
         actorName: actor.name,
         actorRole: actor.role,

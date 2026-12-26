@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { Router } from 'express';
 import { z } from 'zod';
 import type { EnterpriseConnector } from '@cloner/shared';
@@ -24,7 +25,9 @@ import {
 } from '../services/securityMiddleware.js';
 import {
   buildProductionReadinessReport,
+  getRetentionStatus,
   getSchedulerStatus,
+  runDataRetentionCycle,
 } from '../services/triggerEngine.js';
 import { resolveConnectorSecret } from '../services/vaultResolver.js';
 import { validatePasswordComplexity } from './auth.js';
@@ -153,6 +156,20 @@ const adminResetPasswordSchema = z.object({
   mustChangePassword: z.boolean().optional(),
 });
 
+const createWorkerTokenSchema = z.object({
+  name: z.string().trim().min(2, 'Worker token name must be at least 2 characters').max(120),
+  workerIdPrefix: z
+    .string()
+    .trim()
+    .max(80)
+    .refine((v) => v === '' || /^[A-Za-z0-9._:-]+$/.test(v), {
+      message: 'workerIdPrefix may only contain letters, digits, ., _, :, and -',
+    })
+    .optional(),
+  expiresInDays: z.number().int().min(1).max(3650).optional(),
+  scopes: z.array(z.string().trim().min(1).max(64)).max(16).optional(),
+});
+
 function isPublicHttpProbeUrl(rawUrl: string): boolean {
   if (!isSafeOutboundUrl(rawUrl, { allowLocalhostForDemo: false })) {
     return false;
@@ -171,18 +188,18 @@ export function createAdminRouter(db: ClonerDatabase): Router {
 
   // ==================== ENTERPRISE CONNECTORS ====================
 
-  router.get('/connectors', (_req, res, next) => {
+  router.get('/connectors', async (_req, res, next) => {
     try {
-      res.json(db.listConnectors());
+      res.json(await db.listConnectors());
     } catch (err) {
       next(err);
     }
   });
 
-  router.post('/connectors', (req, res, next) => {
+  router.post('/connectors', async (req, res, next) => {
     try {
-      const actor = resolveVerifiedActor(req, db);
-      requireAdminRole(actor, db, 'create enterprise connectors');
+      const actor = await resolveVerifiedActor(req, db);
+      await requireAdminRole(actor, db, 'create enterprise connectors');
 
       const parsed = createConnectorSchema.safeParse(req.body);
       if (!parsed.success) {
@@ -192,9 +209,9 @@ export function createAdminRouter(db: ClonerDatabase): Router {
         return;
       }
 
-      const created = db.createConnector(parsed.data);
+      const created = await db.createConnector(parsed.data);
 
-      appendAudit(db, {
+      await appendAudit(db, {
         actorId: actor.id,
         actorName: actor.name,
         actorRole: actor.role,
@@ -218,10 +235,10 @@ export function createAdminRouter(db: ClonerDatabase): Router {
     }
   });
 
-  router.patch('/connectors/:id', (req, res, next) => {
+  router.patch('/connectors/:id', async (req, res, next) => {
     try {
-      const actor = resolveVerifiedActor(req, db);
-      requireAdminRole(actor, db, 'update enterprise connectors');
+      const actor = await resolveVerifiedActor(req, db);
+      await requireAdminRole(actor, db, 'update enterprise connectors');
 
       const id = paramStr(req.params.id);
       const parsed = updateConnectorSchema.safeParse(req.body);
@@ -232,13 +249,13 @@ export function createAdminRouter(db: ClonerDatabase): Router {
         return;
       }
 
-      const updated = db.updateConnector(id, parsed.data);
+      const updated = await db.updateConnector(id, parsed.data);
       if (!updated) {
         res.status(404).json({ error: 'Connector not found' });
         return;
       }
 
-      appendAudit(db, {
+      await appendAudit(db, {
         actorId: actor.id,
         actorName: actor.name,
         actorRole: actor.role,
@@ -262,20 +279,20 @@ export function createAdminRouter(db: ClonerDatabase): Router {
     }
   });
 
-  router.delete('/connectors/:id', (req, res, next) => {
+  router.delete('/connectors/:id', async (req, res, next) => {
     try {
-      const actor = resolveVerifiedActor(req, db);
-      requireAdminRole(actor, db, 'delete enterprise connectors');
+      const actor = await resolveVerifiedActor(req, db);
+      await requireAdminRole(actor, db, 'delete enterprise connectors');
 
       const id = paramStr(req.params.id);
-      const existing = db.getConnector(id);
+      const existing = await db.getConnector(id);
       if (!existing) {
         res.status(404).json({ error: 'Connector not found' });
         return;
       }
 
-      db.deleteConnector(id);
-      appendAudit(db, {
+      await db.deleteConnector(id);
+      await appendAudit(db, {
         actorId: actor.id,
         actorName: actor.name,
         actorRole: actor.role,
@@ -296,11 +313,11 @@ export function createAdminRouter(db: ClonerDatabase): Router {
 
   router.post('/connectors/:id/test', async (req, res, next) => {
     try {
-      const actor = resolveVerifiedActor(req, db);
-      requireAdminRole(actor, db, 'test enterprise connectors');
+      const actor = await resolveVerifiedActor(req, db);
+      await requireAdminRole(actor, db, 'test enterprise connectors');
 
       const id = paramStr(req.params.id);
-      const connector = db.getConnector(id);
+      const connector = await db.getConnector(id);
       if (!connector) {
         res.status(404).json({ error: 'Connector not found' });
         return;
@@ -316,7 +333,7 @@ export function createAdminRouter(db: ClonerDatabase): Router {
         status = 'disconnected';
         message = 'Connector is disabled in Admin Portal. Enable it to allow agent execution.';
       } else if (connector.authType === 'local_sandbox') {
-        const sandbox = db.getLiveSandboxState();
+        const sandbox = await db.getLiveSandboxState();
         ok = true;
         status = 'sandbox_live';
         message = `Live Meridian Bank Sandbox verified: ${sandbox.mails.length} mail(s), ${sandbox.wires.length} Nostro wire(s), ${sandbox.reconEntries.length} recon row(s), ${sandbox.complianceCases.length} compliance case(s).`;
@@ -324,7 +341,7 @@ export function createAdminRouter(db: ClonerDatabase): Router {
         const discovery = await discoverMcpTools(
           connector,
           (rpcReq) => dispatchDemoMcpJsonRpc(db, rpcReq),
-          db.getConnectorDecryptedSecret(connector.id)
+          await db.getConnectorDecryptedSecret(connector.id)
         );
         ok = true;
         status = 'connected';
@@ -372,13 +389,13 @@ export function createAdminRouter(db: ClonerDatabase): Router {
       }
 
       const latencyMs = Math.max(4, Date.now() - startMs);
-      const updated = db.updateConnector(id, {
+      const updated = (await db.updateConnector(id, {
         status,
         lastTestedAt: new Date().toISOString(),
         lastTestMessage: message,
-      })!;
+      }))!;
 
-      appendAudit(db, {
+      await appendAudit(db, {
         actorId: actor.id,
         actorName: actor.name,
         actorRole: actor.role,
@@ -408,11 +425,11 @@ export function createAdminRouter(db: ClonerDatabase): Router {
   // POST /api/admin/connectors/:id/mcp-discover
   router.post('/connectors/:id/mcp-discover', async (req, res, next) => {
     try {
-      const actor = resolveVerifiedActor(req, db);
-      requireAdminRole(actor, db, 'discover MCP tools on enterprise connectors');
+      const actor = await resolveVerifiedActor(req, db);
+      await requireAdminRole(actor, db, 'discover MCP tools on enterprise connectors');
 
       const id = paramStr(req.params.id);
-      const connector = db.getConnector(id);
+      const connector = await db.getConnector(id);
       if (!connector) {
         res.status(404).json({ error: 'Connector not found' });
         return;
@@ -424,7 +441,7 @@ export function createAdminRouter(db: ClonerDatabase): Router {
 
       const secret = await resolveConnectorSecret(
         connector,
-        db.getConnectorDecryptedSecret(connector.id)
+        await db.getConnectorDecryptedSecret(connector.id)
       );
       let discovery;
       try {
@@ -439,13 +456,13 @@ export function createAdminRouter(db: ClonerDatabase): Router {
         return;
       }
 
-      db.updateConnector(id, {
+      await db.updateConnector(id, {
         status: 'connected',
         lastTestedAt: discovery.discoveredAt,
         lastTestMessage: `MCP ${discovery.protocolVersion}: discovered ${discovery.tools.length} tool(s) in ${discovery.latencyMs}ms.`,
       });
 
-      appendAudit(db, {
+      await appendAudit(db, {
         actorId: actor.id,
         actorName: actor.name,
         actorRole: actor.role,
@@ -472,11 +489,11 @@ export function createAdminRouter(db: ClonerDatabase): Router {
   // POST /api/admin/connectors/:id/mcp-call
   router.post('/connectors/:id/mcp-call', async (req, res, next) => {
     try {
-      const actor = resolveVerifiedActor(req, db);
-      forbidAuditorRole(actor, db, 'invoke MCP tools');
+      const actor = await resolveVerifiedActor(req, db);
+      await forbidAuditorRole(actor, db, 'invoke MCP tools');
 
       const id = paramStr(req.params.id);
-      const connector = db.getConnector(id);
+      const connector = await db.getConnector(id);
       if (!connector) {
         res.status(404).json({ error: 'Connector not found' });
         return;
@@ -496,7 +513,7 @@ export function createAdminRouter(db: ClonerDatabase): Router {
 
       const secret = await resolveConnectorSecret(
         connector,
-        db.getConnectorDecryptedSecret(connector.id)
+        await db.getConnectorDecryptedSecret(connector.id)
       );
       const result = await callMcpTool(
         connector,
@@ -506,7 +523,7 @@ export function createAdminRouter(db: ClonerDatabase): Router {
         secret
       );
 
-      appendAudit(db, {
+      await appendAudit(db, {
         actorId: actor.id,
         actorName: actor.name,
         actorRole: actor.role,
@@ -532,18 +549,18 @@ export function createAdminRouter(db: ClonerDatabase): Router {
 
   // ==================== GOVERNANCE POLICIES ====================
 
-  router.get('/policies', (_req, res, next) => {
+  router.get('/policies', async (_req, res, next) => {
     try {
-      res.json(db.listPolicies());
+      res.json(await db.listPolicies());
     } catch (err) {
       next(err);
     }
   });
 
-  router.patch('/policies/:id', (req, res, next) => {
+  router.patch('/policies/:id', async (req, res, next) => {
     try {
-      const actor = resolveVerifiedActor(req, db);
-      requireAdminRole(actor, db, 'update governance policies');
+      const actor = await resolveVerifiedActor(req, db);
+      await requireAdminRole(actor, db, 'update governance policies');
 
       const id = paramStr(req.params.id);
       const parsed = updatePolicySchema.safeParse(req.body);
@@ -564,7 +581,7 @@ export function createAdminRouter(db: ClonerDatabase): Router {
       ) {
         const msg =
           'Four-Eyes Enforcement: Dual-control governance policies cannot be disabled or weakened in enforced mode.';
-        appendAudit(db, {
+        await appendAudit(db, {
           actorId: actor.id,
           actorName: actor.name,
           actorRole: actor.role,
@@ -580,13 +597,13 @@ export function createAdminRouter(db: ClonerDatabase): Router {
         return;
       }
 
-      const updated = db.updatePolicy(id, parsed.data);
+      const updated = await db.updatePolicy(id, parsed.data);
       if (!updated) {
         res.status(404).json({ error: 'Governance policy not found' });
         return;
       }
 
-      appendAudit(db, {
+      await appendAudit(db, {
         actorId: actor.id,
         actorName: actor.name,
         actorRole: actor.role,
@@ -609,18 +626,18 @@ export function createAdminRouter(db: ClonerDatabase): Router {
 
   // ==================== SECURITY & VAULT GOVERNANCE ====================
 
-  router.get('/security', (_req, res, next) => {
+  router.get('/security', async (_req, res, next) => {
     try {
-      res.json(db.getSecurityConfig());
+      res.json(await db.getSecurityConfig());
     } catch (err) {
       next(err);
     }
   });
 
-  router.patch('/security', (req, res, next) => {
+  router.patch('/security', async (req, res, next) => {
     try {
-      const actor = resolveVerifiedActor(req, db);
-      requireAdminRole(actor, db, 'update security and vault governance settings');
+      const actor = await resolveVerifiedActor(req, db);
+      await requireAdminRole(actor, db, 'update security and vault governance settings');
 
       const parsed = updateSecuritySchema.safeParse(req.body ?? {});
       if (!parsed.success) {
@@ -633,7 +650,7 @@ export function createAdminRouter(db: ClonerDatabase): Router {
       if (getAuthMode() === 'enforced' && parsed.data.fourEyesEnforced === false) {
         const msg =
           'Four-Eyes Enforcement: fourEyesEnforced cannot be disabled when running in enforced mode.';
-        appendAudit(db, {
+        await appendAudit(db, {
           actorId: actor.id,
           actorName: actor.name,
           actorRole: actor.role,
@@ -664,8 +681,8 @@ export function createAdminRouter(db: ClonerDatabase): Router {
         }
       }
 
-      const updated = db.updateSecurityConfig(parsed.data);
-      appendAudit(db, {
+      const updated = await db.updateSecurityConfig(parsed.data);
+      await appendAudit(db, {
         actorId: actor.id,
         actorName: actor.name,
         actorRole: actor.role,
@@ -686,20 +703,20 @@ export function createAdminRouter(db: ClonerDatabase): Router {
 
   // ==================== ENTERPRISE RBAC USERS (Admin / Auditor RBAC Enforced!) ====================
 
-  router.get('/users', (req, res, next) => {
+  router.get('/users', async (req, res, next) => {
     try {
-      const actor = resolveVerifiedActor(req, db);
-      requireAdminOrAuditorRole(actor, db, 'list enterprise users');
-      res.json(db.listUsers());
+      const actor = await resolveVerifiedActor(req, db);
+      await requireAdminOrAuditorRole(actor, db, 'list enterprise users');
+      res.json(await db.listUsers());
     } catch (err) {
       next(err);
     }
   });
 
-  router.post('/users', (req, res, next) => {
+  router.post('/users', async (req, res, next) => {
     try {
-      const actor = resolveVerifiedActor(req, db);
-      requireAdminRole(actor, db, 'create enterprise users');
+      const actor = await resolveVerifiedActor(req, db);
+      await requireAdminRole(actor, db, 'create enterprise users');
 
       const parsed = createUserSchema.safeParse(req.body ?? {});
       if (!parsed.success) {
@@ -715,12 +732,12 @@ export function createAdminRouter(db: ClonerDatabase): Router {
         return;
       }
 
-      if (db.getUserByEmail(parsed.data.email)) {
+      if (await db.getUserByEmail(parsed.data.email)) {
         res.status(409).json({ error: `A user with email "${parsed.data.email}" already exists.` });
         return;
       }
 
-      const created = db.createUser({
+      const created = await db.createUser({
         email: parsed.data.email,
         name: parsed.data.name,
         passwordHash: hashPassword(parsed.data.password),
@@ -731,7 +748,7 @@ export function createAdminRouter(db: ClonerDatabase): Router {
         mustChangePassword: parsed.data.mustChangePassword ?? false,
       });
 
-      appendAudit(db, {
+      await appendAudit(db, {
         actorId: actor.id,
         actorName: actor.name,
         actorRole: actor.role,
@@ -755,15 +772,15 @@ export function createAdminRouter(db: ClonerDatabase): Router {
     }
   });
 
-  const handleSetUserActive = (
+  const handleSetUserActive = async (
     req: Parameters<Parameters<Router['patch']>[1]>[0],
     res: Parameters<Parameters<Router['patch']>[1]>[1],
     next: Parameters<Parameters<Router['patch']>[1]>[2],
     forcedActive?: boolean
-  ): void => {
+  ): Promise<void> => {
     try {
-      const actor = resolveVerifiedActor(req, db);
-      requireAdminRole(actor, db, 'update user account status');
+      const actor = await resolveVerifiedActor(req, db);
+      await requireAdminRole(actor, db, 'update user account status');
 
       const targetId = paramStr(req.params.id);
       let nextActive: boolean;
@@ -780,7 +797,7 @@ export function createAdminRouter(db: ClonerDatabase): Router {
         nextActive = parsed.data.active;
       }
 
-      const targetUser = db.getUserById(targetId);
+      const targetUser = await db.getUserById(targetId);
       if (!targetUser) {
         res.status(404).json({ error: 'User not found' });
         return;
@@ -792,7 +809,7 @@ export function createAdminRouter(db: ClonerDatabase): Router {
           return;
         }
         if (targetUser.role === 'admin' && targetUser.active) {
-          const activeAdmins = db.listUsers().filter((u) => u.role === 'admin' && u.active);
+          const activeAdmins = (await db.listUsers()).filter((u) => u.role === 'admin' && u.active);
           if (activeAdmins.length <= 1) {
             res.status(400).json({
               error: 'Cannot deactivate the last active administrator account.',
@@ -802,13 +819,13 @@ export function createAdminRouter(db: ClonerDatabase): Router {
         }
       }
 
-      const updated = db.setUserActive(targetId, nextActive);
+      const updated = await db.setUserActive(targetId, nextActive);
       if (!updated) {
         res.status(404).json({ error: 'User not found' });
         return;
       }
 
-      appendAudit(db, {
+      await appendAudit(db, {
         actorId: actor.id,
         actorName: actor.name,
         actorRole: actor.role,
@@ -828,18 +845,20 @@ export function createAdminRouter(db: ClonerDatabase): Router {
   };
 
   // PATCH /api/admin/users/:id
-  router.patch('/users/:id', (req, res, next) => handleSetUserActive(req, res, next));
+  router.patch('/users/:id', (req, res, next) => {
+    void handleSetUserActive(req, res, next);
+  });
 
   // POST /api/admin/users/:id/deactivate
-  router.post('/users/:id/deactivate', (req, res, next) =>
-    handleSetUserActive(req, res, next, false)
-  );
+  router.post('/users/:id/deactivate', (req, res, next) => {
+    void handleSetUserActive(req, res, next, false);
+  });
 
   // POST /api/admin/users/:id/password (Admin password rotation / reset + immediate session revocation)
-  router.post('/users/:id/password', (req, res, next) => {
+  router.post('/users/:id/password', async (req, res, next) => {
     try {
-      const actor = resolveVerifiedActor(req, db);
-      requireAdminRole(actor, db, 'reset enterprise user passwords');
+      const actor = await resolveVerifiedActor(req, db);
+      await requireAdminRole(actor, db, 'reset enterprise user passwords');
 
       const targetId = paramStr(req.params.id);
       const parsed = adminResetPasswordSchema.safeParse(req.body ?? {});
@@ -857,7 +876,7 @@ export function createAdminRouter(db: ClonerDatabase): Router {
       }
 
       const mustChange = parsed.data.mustChangePassword ?? targetId !== actor.id;
-      const updated = db.updateUserPassword(
+      const updated = await db.updateUserPassword(
         targetId,
         hashPassword(parsed.data.newPassword),
         mustChange
@@ -867,7 +886,7 @@ export function createAdminRouter(db: ClonerDatabase): Router {
         return;
       }
 
-      appendAudit(db, {
+      await appendAudit(db, {
         actorId: actor.id,
         actorName: actor.name,
         actorRole: actor.role,
@@ -886,19 +905,150 @@ export function createAdminRouter(db: ClonerDatabase): Router {
     }
   });
 
-  // ==================== SCHEDULER & PRODUCTION READINESS ====================
+  // ==================== DEDICATED DESKTOP WORKER API TOKENS ====================
 
-  router.get('/scheduler', (_req, res, next) => {
+  router.get('/worker-tokens', async (req, res, next) => {
     try {
-      res.json(getSchedulerStatus(db));
+      const actor = await resolveVerifiedActor(req, db);
+      await requireAdminOrAuditorRole(actor, db, 'list desktop worker API tokens');
+      res.json({ tokens: await db.listWorkerTokens() });
     } catch (err) {
       next(err);
     }
   });
 
-  router.get('/readiness', (_req, res, next) => {
+  router.post('/worker-tokens', async (req, res, next) => {
     try {
-      res.json(buildProductionReadinessReport(db));
+      const actor = await resolveVerifiedActor(req, db);
+      await requireAdminRole(actor, db, 'issue desktop worker API tokens');
+
+      const parsed = createWorkerTokenSchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        res.status(400).json({
+          error: parsed.error.issues[0]?.message ?? 'Invalid worker token payload',
+        });
+        return;
+      }
+
+      const plaintextToken = `efw_${crypto.randomBytes(24).toString('hex')}`;
+      const tokenHash = crypto.createHash('sha256').update(plaintextToken, 'utf8').digest('hex');
+      const tokenPrefix = plaintextToken.slice(0, 12);
+      const workerIdPrefix = parsed.data.workerIdPrefix?.trim() || undefined;
+      const expiresAt =
+        parsed.data.expiresInDays !== undefined
+          ? new Date(Date.now() + parsed.data.expiresInDays * 86_400_000).toISOString()
+          : undefined;
+
+      const token = await db.createWorkerToken({
+        name: parsed.data.name,
+        workerIdPrefix,
+        tokenHash,
+        tokenPrefix,
+        scopes: parsed.data.scopes && parsed.data.scopes.length > 0 ? parsed.data.scopes : ['worker:jobs'],
+        createdBy: actor.name,
+        expiresAt,
+      });
+
+      await appendAudit(db, {
+        actorId: actor.id,
+        actorName: actor.name,
+        actorRole: actor.role,
+        appSource: 'admin',
+        action: 'worker_token.created',
+        resourceType: 'security',
+        resourceId: token.id,
+        summary: `Admin ${actor.name} issued desktop worker API token "${token.name}" (${token.tokenPrefix}...${
+          token.workerIdPrefix ? `, prefix=${token.workerIdPrefix}` : ''
+        }).`,
+        outcome: 'success',
+        metadata: {
+          tokenId: token.id,
+          name: token.name,
+          tokenPrefix: token.tokenPrefix,
+          workerIdPrefix: token.workerIdPrefix,
+          scopes: token.scopes,
+          expiresAt: token.expiresAt,
+        },
+      });
+
+      res.status(201).json({ token, plaintextToken });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.delete('/worker-tokens/:id', async (req, res, next) => {
+    try {
+      const actor = await resolveVerifiedActor(req, db);
+      await requireAdminRole(actor, db, 'revoke desktop worker API tokens');
+
+      const id = paramStr(req.params.id);
+      const revoked = await db.revokeWorkerToken(id);
+      if (!revoked) {
+        res.status(404).json({ error: 'Worker API token not found' });
+        return;
+      }
+
+      await appendAudit(db, {
+        actorId: actor.id,
+        actorName: actor.name,
+        actorRole: actor.role,
+        appSource: 'admin',
+        action: 'worker_token.revoked',
+        resourceType: 'security',
+        resourceId: revoked.id,
+        summary: `Admin ${actor.name} revoked desktop worker API token "${revoked.name}" (${revoked.tokenPrefix}...).`,
+        outcome: 'success',
+        metadata: {
+          tokenId: revoked.id,
+          name: revoked.name,
+          tokenPrefix: revoked.tokenPrefix,
+          revokedAt: revoked.revokedAt,
+        },
+      });
+
+      res.status(200).json({ ok: true, token: revoked });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // ==================== SCHEDULED DATA RETENTION & COLD ARCHIVE ====================
+
+  router.get('/retention/status', async (req, res, next) => {
+    try {
+      const actor = await resolveVerifiedActor(req, db);
+      await requireAdminOrAuditorRole(actor, db, 'read data retention and archive status');
+      res.json(await getRetentionStatus(db));
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.post('/retention/run', async (req, res, next) => {
+    try {
+      const actor = await resolveVerifiedActor(req, db);
+      await requireAdminRole(actor, db, 'execute data retention and cold-archive cycle');
+      const summary = await runDataRetentionCycle(db, { actor });
+      res.json(summary);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // ==================== SCHEDULER & PRODUCTION READINESS ====================
+
+  router.get('/scheduler', async (_req, res, next) => {
+    try {
+      res.json(await getSchedulerStatus(db));
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.get('/readiness', async (_req, res, next) => {
+    try {
+      res.json(await buildProductionReadinessReport(db));
     } catch (err) {
       next(err);
     }
@@ -906,25 +1056,25 @@ export function createAdminRouter(db: ClonerDatabase): Router {
 
   // ==================== IMMUTABLE HASH-CHAINED AUDIT TRAIL ====================
 
-  router.get('/audit', (req, res, next) => {
+  router.get('/audit', async (req, res, next) => {
     try {
-      const actor = resolveVerifiedActor(req, db);
-      requireAdminOrAuditorRole(actor, db, 'read immutable audit logs');
+      const actor = await resolveVerifiedActor(req, db);
+      await requireAdminOrAuditorRole(actor, db, 'read immutable audit logs');
 
       const rawLimit = typeof req.query.limit === 'string' ? Number(req.query.limit) : 100;
       const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(500, rawLimit)) : 100;
-      res.json(db.listAuditLogs(limit));
+      res.json(await db.listAuditLogs(limit));
     } catch (err) {
       next(err);
     }
   });
 
-  router.get('/audit/verify', (req, res, next) => {
+  router.get('/audit/verify', async (req, res, next) => {
     try {
-      const actor = resolveVerifiedActor(req, db);
-      requireAdminOrAuditorRole(actor, db, 'verify audit hash chain integrity');
+      const actor = await resolveVerifiedActor(req, db);
+      await requireAdminOrAuditorRole(actor, db, 'verify audit hash chain integrity');
 
-      res.json(verifyAuditChain(db));
+      res.json(await verifyAuditChain(db));
     } catch (err) {
       next(err);
     }

@@ -1,17 +1,23 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
   AlertTriangle,
+  Archive,
+  Check,
   CheckCircle2,
+  Copy,
+  Cpu,
   KeyRound,
   Lock,
   LogIn,
   LogOut,
+  Play,
   Plus,
   RefreshCw,
   Save,
   ShieldAlert,
   ShieldCheck,
   ShieldEllipsis,
+  Trash2,
   UserPlus,
   Users,
   X,
@@ -23,10 +29,14 @@ import type {
   GovernancePolicy,
   ProductionReadinessReport,
   ReadinessCheckItem,
+  RetentionStatus,
   SecurityGovernanceConfig,
   UserRole,
+  WorkerTokenSummary,
 } from '@cloner/shared';
 import { api, ApiError } from '../api/client';
+import '../styles/forge.css';
+import '../styles/enterprise.css';
 
 export interface GovernanceSecurityViewProps {
   securityConfig: SecurityGovernanceConfig | null;
@@ -208,17 +218,57 @@ export function GovernanceSecurityView({
   const [signingIn, setSigningIn] = useState(false);
   const [signingOut, setSigningOut] = useState(false);
 
+  // Desktop Worker API Tokens state
+  const [workerTokens, setWorkerTokens] = useState<WorkerTokenSummary[]>([]);
+  const [loadingWorkerTokens, setLoadingWorkerTokens] = useState(true);
+  const [workerTokensError, setWorkerTokensError] = useState<string | null>(null);
+  const [workerTokensRestricted, setWorkerTokensRestricted] = useState(false);
+  const [showIssueTokenModal, setShowIssueTokenModal] = useState(false);
+  const [tokenNameDraft, setTokenNameDraft] = useState('');
+  const [tokenWorkerPrefixDraft, setTokenWorkerPrefixDraft] = useState('');
+  const [tokenExpiryDaysDraft, setTokenExpiryDaysDraft] = useState('90');
+  const [issuingToken, setIssuingToken] = useState(false);
+  const [issuedPlaintextDisclosure, setIssuedPlaintextDisclosure] = useState<{
+    token: WorkerTokenSummary;
+    plaintextToken: string;
+  } | null>(null);
+  const [copiedPlaintextToken, setCopiedPlaintextToken] = useState(false);
+  const [tokenPendingRevoke, setTokenPendingRevoke] =
+    useState<WorkerTokenSummary | null>(null);
+  const [revokingTokenId, setRevokingTokenId] = useState<string | null>(null);
+  const [tokenEvalNowMs, setTokenEvalNowMs] = useState<number>(() => Date.now());
+
+  // Scheduled Data Retention & Cold Archive state
+  const [retentionStatus, setRetentionStatus] = useState<RetentionStatus | null>(
+    null
+  );
+  const [loadingRetention, setLoadingRetention] = useState(true);
+  const [retentionError, setRetentionError] = useState<string | null>(null);
+  const [retentionRestricted, setRetentionRestricted] = useState(false);
+  const [runningRetention, setRunningRetention] = useState(false);
+
+  const isAdminOperator = activeOperator.role === 'admin';
+
   const refreshReadinessAndAuth = useCallback(async () => {
     setLoadingReadiness(true);
     setLoadingUsers(true);
+    setLoadingWorkerTokens(true);
+    setLoadingRetention(true);
     setReadinessError(null);
     setUsersError(null);
     setUsersRestricted(false);
-    const [readinessRes, authRes, usersRes] = await Promise.allSettled([
-      api.getReadinessReport(),
-      api.getAuthMe(),
-      api.listUsers(),
-    ]);
+    setWorkerTokensError(null);
+    setWorkerTokensRestricted(false);
+    setRetentionError(null);
+    setRetentionRestricted(false);
+    const [readinessRes, authRes, usersRes, tokensRes, retentionRes] =
+      await Promise.allSettled([
+        api.getReadinessReport(),
+        api.getAuthMe(),
+        api.listUsers(),
+        api.listWorkerTokens(),
+        api.getRetentionStatus(),
+      ]);
     if (readinessRes.status === 'fulfilled') {
       setReadiness(readinessRes.value);
     } else {
@@ -243,8 +293,39 @@ export function GovernanceSecurityView({
           : 'Failed to load enterprise user directory.'
       );
     }
+    if (tokensRes.status === 'fulfilled') {
+      setWorkerTokens(tokensRes.value);
+      setTokenEvalNowMs(Date.now());
+    } else if (
+      tokensRes.reason instanceof ApiError &&
+      tokensRes.reason.status === 403
+    ) {
+      setWorkerTokensRestricted(true);
+    } else {
+      setWorkerTokensError(
+        tokensRes.reason instanceof Error
+          ? tokensRes.reason.message
+          : 'Failed to load Desktop Worker tokens.'
+      );
+    }
+    if (retentionRes.status === 'fulfilled') {
+      setRetentionStatus(retentionRes.value);
+    } else if (
+      retentionRes.reason instanceof ApiError &&
+      retentionRes.reason.status === 403
+    ) {
+      setRetentionRestricted(true);
+    } else {
+      setRetentionError(
+        retentionRes.reason instanceof Error
+          ? retentionRes.reason.message
+          : 'Failed to load data retention status.'
+      );
+    }
     setLoadingReadiness(false);
     setLoadingUsers(false);
+    setLoadingWorkerTokens(false);
+    setLoadingRetention(false);
   }, []);
 
   useEffect(() => {
@@ -253,11 +334,18 @@ export function GovernanceSecurityView({
       setReadinessError(null);
       setUsersError(null);
       setUsersRestricted(false);
-      const [readinessRes, authRes, usersRes] = await Promise.allSettled([
-        api.getReadinessReport(),
-        api.getAuthMe(),
-        api.listUsers(),
-      ]);
+      setWorkerTokensError(null);
+      setWorkerTokensRestricted(false);
+      setRetentionError(null);
+      setRetentionRestricted(false);
+      const [readinessRes, authRes, usersRes, tokensRes, retentionRes] =
+        await Promise.allSettled([
+          api.getReadinessReport(),
+          api.getAuthMe(),
+          api.listUsers(),
+          api.listWorkerTokens(),
+          api.getRetentionStatus(),
+        ]);
       if (cancelled) return;
       if (readinessRes.status === 'fulfilled') {
         setReadiness(readinessRes.value);
@@ -283,14 +371,167 @@ export function GovernanceSecurityView({
             : 'Failed to load enterprise user directory.'
         );
       }
+      if (tokensRes.status === 'fulfilled') {
+        setWorkerTokens(tokensRes.value);
+      } else if (
+        tokensRes.reason instanceof ApiError &&
+        tokensRes.reason.status === 403
+      ) {
+        setWorkerTokensRestricted(true);
+      } else {
+        setWorkerTokensError(
+          tokensRes.reason instanceof Error
+            ? tokensRes.reason.message
+            : 'Failed to load Desktop Worker tokens.'
+        );
+      }
+      if (retentionRes.status === 'fulfilled') {
+        setRetentionStatus(retentionRes.value);
+      } else if (
+        retentionRes.reason instanceof ApiError &&
+        retentionRes.reason.status === 403
+      ) {
+        setRetentionRestricted(true);
+      } else {
+        setRetentionError(
+          retentionRes.reason instanceof Error
+            ? retentionRes.reason.message
+            : 'Failed to load data retention status.'
+        );
+      }
       setLoadingReadiness(false);
       setLoadingUsers(false);
+      setLoadingWorkerTokens(false);
+      setLoadingRetention(false);
     }
     void loadInitial();
     return () => {
       cancelled = true;
     };
   }, []);
+
+  function handleOpenIssueTokenModal() {
+    setTokenNameDraft('');
+    setTokenWorkerPrefixDraft('');
+    setTokenExpiryDaysDraft('90');
+    setIssuedPlaintextDisclosure(null);
+    setCopiedPlaintextToken(false);
+    setShowIssueTokenModal(true);
+  }
+
+  function handleCloseIssueTokenModal() {
+    if (issuingToken) return;
+    setShowIssueTokenModal(false);
+    setIssuedPlaintextDisclosure(null);
+    setCopiedPlaintextToken(false);
+  }
+
+  async function handleIssueWorkerToken() {
+    const name = tokenNameDraft.trim();
+    if (!name) {
+      onToast('Token name is required.', true);
+      return;
+    }
+    const workerIdPrefix = tokenWorkerPrefixDraft.trim() || undefined;
+    const expiryRaw = tokenExpiryDaysDraft.trim();
+    let expiresInDays: number | undefined;
+    if (expiryRaw !== '') {
+      const parsed = Number(expiryRaw);
+      if (!Number.isFinite(parsed) || parsed < 1 || parsed > 3650) {
+        onToast('Expiry days must be between 1 and 3650 (or leave blank for no expiry).', true);
+        return;
+      }
+      expiresInDays = Math.round(parsed);
+    }
+
+    setIssuingToken(true);
+    try {
+      const result = await api.createWorkerToken({
+        name,
+        workerIdPrefix,
+        expiresInDays,
+      });
+      setWorkerTokens((prev) => [
+        result.token,
+        ...prev.filter((t) => t.id !== result.token.id),
+      ]);
+      setIssuedPlaintextDisclosure(result);
+      setCopiedPlaintextToken(false);
+      onToast(`Issued Desktop Worker token "${result.token.name}". Copy it now — it will only be shown once.`);
+    } catch (err) {
+      onToast(
+        err instanceof Error ? err.message : 'Failed to issue worker token',
+        true
+      );
+    } finally {
+      setIssuingToken(false);
+    }
+  }
+
+  async function handleCopyPlaintextToken(plaintext: string) {
+    try {
+      await navigator.clipboard.writeText(plaintext);
+      setCopiedPlaintextToken(true);
+      onToast('Copied plaintext Desktop Worker token to clipboard.');
+    } catch {
+      onToast('Clipboard write unavailable — select and copy the token manually.', true);
+    }
+  }
+
+  async function handleConfirmRevokeWorkerToken() {
+    if (!tokenPendingRevoke) return;
+    const target = tokenPendingRevoke;
+    setRevokingTokenId(target.id);
+    try {
+      const res = await api.revokeWorkerToken(target.id);
+      setWorkerTokens((prev) =>
+        prev.map((t) => (t.id === target.id ? res.token : t))
+      );
+      setTokenPendingRevoke(null);
+      onToast(`Revoked Desktop Worker token "${target.name}".`);
+    } catch (err) {
+      onToast(
+        err instanceof Error ? err.message : 'Failed to revoke worker token',
+        true
+      );
+    } finally {
+      setRevokingTokenId(null);
+    }
+  }
+
+  async function handleRunRetentionNow() {
+    if (runningRetention) return;
+    setRunningRetention(true);
+    try {
+      const summary = await api.runDataRetention();
+      setRetentionStatus((prev) =>
+        prev
+          ? { ...prev, lastRun: summary }
+          : {
+              runsRetentionDays: 90,
+              jobsRetentionDays: 30,
+              auditArchiveDays: 90,
+              archiveDir: 'archives',
+              lastRun: summary,
+            }
+      );
+      onToast(
+        `Retention archive complete: ${summary.archivedRuns} run(s), ${summary.archivedJobs} job(s), ${summary.archivedAuditRows} audit row(s) archived.`
+      );
+      // Refresh retention & readiness status in background
+      void api
+        .getRetentionStatus()
+        .then((fresh) => setRetentionStatus(fresh))
+        .catch(() => {});
+    } catch (err) {
+      onToast(
+        err instanceof Error ? err.message : 'Failed to run data retention cycle',
+        true
+      );
+    } finally {
+      setRunningRetention(false);
+    }
+  }
 
   async function handleCreateUser() {
     if (!newUserName.trim() || !newUserEmail.trim() || !newUserPassword.trim()) {
@@ -1428,6 +1669,408 @@ export function GovernanceSecurityView({
             )}
           </section>
 
+          {/* SECTION 1B: Desktop Worker API Tokens */}
+          <section
+            className="panel"
+            aria-label="Desktop Worker Tokens"
+          >
+            <div className="panel-header">
+              <div>
+                <h2 className="panel-title">
+                  <Cpu
+                    size={15}
+                    style={{ marginRight: 7, verticalAlign: -2 }}
+                  />
+                  Desktop Worker Tokens
+                </h2>
+                <p className="panel-subtitle">
+                  Issue and revoke scoped <code>efw_…</code> bearer credentials
+                  for unattended Desktop &amp; VDI execution workers (stored
+                  only as SHA-256 hashes; never reuses browser cookies).
+                </p>
+              </div>
+              <div className="stage-actions">
+                <span className="tag mono">
+                  {workerTokens.filter((t) => !t.revokedAt).length} active
+                </span>
+                <button
+                  id="btn-open-issue-worker-token"
+                  type="button"
+                  className="btn btn-sm btn-primary"
+                  disabled={!isAdminOperator}
+                  title={
+                    isAdminOperator
+                      ? 'Issue a new scoped Desktop Worker API token'
+                      : 'Admin role required to issue Desktop Worker tokens'
+                  }
+                  onClick={handleOpenIssueTokenModal}
+                >
+                  <KeyRound size={13} />
+                  Issue Worker Token
+                </button>
+              </div>
+            </div>
+
+            <div
+              className="panel-body"
+              style={{ display: 'flex', flexDirection: 'column', gap: 14 }}
+            >
+              {loadingWorkerTokens && workerTokens.length === 0 ? (
+                <div className="empty-state" style={{ padding: '24px 12px' }}>
+                  <span className="spinner" />
+                  <p>Loading Desktop Worker tokens…</p>
+                </div>
+              ) : workerTokensRestricted ? (
+                <div className="admin-role-notice" role="note">
+                  <Lock size={14} />
+                  <span>
+                    Desktop Worker token inventory is restricted to Admin and
+                    Auditor roles.
+                  </span>
+                </div>
+              ) : workerTokensError && workerTokens.length === 0 ? (
+                <div className="ent-banner is-signal" role="alert">
+                  <div className="ent-banner-copy">
+                    <ShieldAlert
+                      size={15}
+                      style={{ marginTop: 2, flexShrink: 0 }}
+                    />
+                    <div>
+                      <div className="ent-banner-title">
+                        Could not load Desktop Worker tokens
+                      </div>
+                      <p className="ent-banner-desc">{workerTokensError}</p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => void refreshReadinessAndAuth()}
+                  >
+                    Retry
+                  </button>
+                </div>
+              ) : workerTokens.length === 0 ? (
+                <div className="empty-state" style={{ padding: '24px 12px' }}>
+                  <KeyRound size={22} />
+                  <h3>No Desktop Worker tokens issued yet</h3>
+                  <p>
+                    Issue a scoped <code>efw_…</code> token for your Windows,
+                    macOS, or VDI worker runner so it can claim and report
+                    desktop jobs in enforced auth mode.
+                  </p>
+                </div>
+              ) : (
+                <div className="live-table-wrap">
+                  <table className="user-table">
+                    <thead>
+                      <tr>
+                        <th>Token Name</th>
+                        <th>Prefix</th>
+                        <th>Worker ID Scope</th>
+                        <th>Created &amp; Last Used</th>
+                        <th>Expires</th>
+                        <th>Status</th>
+                        <th>Action</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {workerTokens.map((tok) => {
+                        const isRevoked = Boolean(tok.revokedAt);
+                        const isExpired =
+                          !isRevoked &&
+                          Boolean(tok.expiresAt) &&
+                          new Date(tok.expiresAt!).getTime() < tokenEvalNowMs;
+                        return (
+                          <tr key={tok.id}>
+                            <td>
+                              <strong>{tok.name}</strong>
+                              <div
+                                style={{
+                                  display: 'flex',
+                                  gap: 4,
+                                  flexWrap: 'wrap',
+                                  marginTop: 4,
+                                }}
+                              >
+                                {tok.scopes.map((scope) => (
+                                  <span
+                                    key={scope}
+                                    className="tag mono"
+                                    style={{ fontSize: '0.64rem', padding: '1px 6px' }}
+                                  >
+                                    {scope}
+                                  </span>
+                                ))}
+                              </div>
+                            </td>
+                            <td className="mono">{tok.tokenPrefix}…</td>
+                            <td className="mono">
+                              {tok.workerIdPrefix
+                                ? `${tok.workerIdPrefix}*`
+                                : 'Any worker'}
+                            </td>
+                            <td style={{ fontSize: '0.72rem' }}>
+                              <div>By {tok.createdBy}</div>
+                              <span
+                                className="mono"
+                                style={{ color: 'var(--ink-muted)' }}
+                              >
+                                Last used:{' '}
+                                {tok.lastUsedAt
+                                  ? new Date(tok.lastUsedAt).toLocaleString()
+                                  : 'Never'}
+                              </span>
+                            </td>
+                            <td className="mono" style={{ fontSize: '0.72rem' }}>
+                              {tok.expiresAt
+                                ? new Date(tok.expiresAt).toLocaleDateString()
+                                : 'Never'}
+                            </td>
+                            <td>
+                              <span
+                                className={`tag ${
+                                  isRevoked
+                                    ? 'tag-signal'
+                                    : isExpired
+                                      ? 'tag-amber'
+                                      : 'tag-ready'
+                                }`}
+                              >
+                                {isRevoked
+                                  ? 'Revoked'
+                                  : isExpired
+                                    ? 'Expired'
+                                    : 'Active'}
+                              </span>
+                            </td>
+                            <td>
+                              {isRevoked ? (
+                                <span
+                                  className="mono"
+                                  style={{
+                                    fontSize: '0.68rem',
+                                    color: 'var(--ink-muted)',
+                                  }}
+                                >
+                                  Revoked
+                                </span>
+                              ) : (
+                                <button
+                                  id={`btn-revoke-worker-token-${tok.id}`}
+                                  type="button"
+                                  className="btn btn-sm btn-ghost"
+                                  disabled={!isAdminOperator || revokingTokenId === tok.id}
+                                  title={
+                                    isAdminOperator
+                                      ? `Revoke ${tok.name}`
+                                      : 'Admin role required to revoke tokens'
+                                  }
+                                  onClick={() => setTokenPendingRevoke(tok)}
+                                >
+                                  <Trash2 size={12} />
+                                  Revoke
+                                </button>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          </section>
+
+          {/* SECTION 1C: Data Retention & Cold Archive */}
+          <section
+            className="panel"
+            aria-label="Data Retention and Cold Archive"
+          >
+            <div className="panel-header">
+              <div>
+                <h2 className="panel-title">
+                  <Archive
+                    size={15}
+                    style={{ marginRight: 7, verticalAlign: -2 }}
+                  />
+                  Data Retention &amp; Cold Archive
+                </h2>
+                <p className="panel-subtitle">
+                  Automatically archives aged terminal runs, completed worker
+                  jobs, and audit snapshots into HMAC-signed NDJSON files every
+                  24 hours while preserving the append-only audit ledger.
+                </p>
+              </div>
+              <div className="stage-actions">
+                <button
+                  id="btn-run-retention-now"
+                  type="button"
+                  className="btn btn-sm btn-primary"
+                  disabled={!isAdminOperator || runningRetention}
+                  title={
+                    isAdminOperator
+                      ? 'Run cold archive and retention pruning immediately'
+                      : 'Admin role required to run data retention'
+                  }
+                  onClick={() => void handleRunRetentionNow()}
+                >
+                  {runningRetention ? (
+                    <span className="spinner" />
+                  ) : (
+                    <Play size={13} />
+                  )}
+                  {runningRetention
+                    ? 'Archiving…'
+                    : 'Run Retention & Archive Now'}
+                </button>
+              </div>
+            </div>
+
+            <div
+              className="panel-body"
+              style={{ display: 'flex', flexDirection: 'column', gap: 14 }}
+            >
+              {loadingRetention && !retentionStatus ? (
+                <div className="empty-state" style={{ padding: '20px 12px' }}>
+                  <span className="spinner" />
+                  <p>Loading retention &amp; cold-archive configuration…</p>
+                </div>
+              ) : retentionRestricted ? (
+                <div className="admin-role-notice" role="note">
+                  <Lock size={14} />
+                  <span>
+                    Retention &amp; archive telemetry is restricted to Admin and
+                    Auditor roles.
+                  </span>
+                </div>
+              ) : retentionError && !retentionStatus ? (
+                <div className="ent-banner is-signal" role="alert">
+                  <div className="ent-banner-copy">
+                    <ShieldAlert
+                      size={15}
+                      style={{ marginTop: 2, flexShrink: 0 }}
+                    />
+                    <div>
+                      <div className="ent-banner-title">
+                        Could not load retention status
+                      </div>
+                      <p className="ent-banner-desc">{retentionError}</p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => void refreshReadinessAndAuth()}
+                  >
+                    Retry
+                  </button>
+                </div>
+              ) : retentionStatus ? (
+                <>
+                  <div className="retention-kpi-grid">
+                    <div className="ent-kpi-card">
+                      <div className="ent-kpi-label">
+                        <span>Agent Runs Window</span>
+                      </div>
+                      <div className="ent-kpi-value is-slate">
+                        {retentionStatus.runsRetentionDays}d
+                      </div>
+                      <div className="ent-kpi-sub">
+                        Terminal runs archived &amp; pruned
+                      </div>
+                    </div>
+                    <div className="ent-kpi-card">
+                      <div className="ent-kpi-label">
+                        <span>Worker Jobs Window</span>
+                      </div>
+                      <div className="ent-kpi-value is-slate">
+                        {retentionStatus.jobsRetentionDays}d
+                      </div>
+                      <div className="ent-kpi-sub">
+                        Completed/failed desktop jobs
+                      </div>
+                    </div>
+                    <div className="ent-kpi-card">
+                      <div className="ent-kpi-label">
+                        <span>Audit Snapshot Window</span>
+                      </div>
+                      <div className="ent-kpi-value is-ready">
+                        {retentionStatus.auditArchiveDays}d
+                      </div>
+                      <div className="ent-kpi-sub">
+                        HMAC-signed NDJSON snapshot
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="ent-mono-strip">
+                    <span className="ent-mono-strip-text">
+                      Archive Directory: {retentionStatus.archiveDir}
+                    </span>
+                    <span className="tag tag-ready mono">HMAC-SHA256</span>
+                  </div>
+
+                  {retentionStatus.lastRun ? (
+                    <div
+                      id="retention-last-run-summary"
+                      className="retention-summary-box"
+                    >
+                      <div className="retention-summary-head">
+                        <span className="field-label">
+                          Last Cold-Archive Run
+                        </span>
+                        <span className="tag mono">
+                          {new Date(
+                            retentionStatus.lastRun.ranAt
+                          ).toLocaleString()}
+                        </span>
+                      </div>
+                      <div className="retention-summary-metrics mono">
+                        <span>
+                          Runs: {retentionStatus.lastRun.archivedRuns} archived /{' '}
+                          {retentionStatus.lastRun.prunedRuns} pruned
+                        </span>
+                        <span>·</span>
+                        <span>
+                          Jobs: {retentionStatus.lastRun.archivedJobs} archived /{' '}
+                          {retentionStatus.lastRun.prunedJobs} pruned
+                        </span>
+                        <span>·</span>
+                        <span>
+                          Audit: {retentionStatus.lastRun.archivedAuditRows}{' '}
+                          snapshotted
+                        </span>
+                      </div>
+                      <div
+                        className="mono"
+                        style={{
+                          fontSize: '0.72rem',
+                          color: 'var(--ink-secondary)',
+                          marginTop: 4,
+                        }}
+                      >
+                        {retentionStatus.lastRun.archivePath
+                          ? `Archive file: ${retentionStatus.lastRun.archivePath}`
+                          : 'No records exceeded configured retention windows.'}
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="retention-summary-box">
+                      <span className="field-label">Last Cold-Archive Run</span>
+                      <p className="panel-subtitle" style={{ marginTop: 4 }}>
+                        No archive cycle has completed yet. The scheduler runs
+                        automatically every 24 hours, or an Admin can trigger an
+                        immediate archive cycle above.
+                      </p>
+                    </div>
+                  )}
+                </>
+              ) : null}
+            </div>
+          </section>
+
           {/* SECTION 2: Policy-as-Code Deterministic Guardrails */}
           <section
             className="panel"
@@ -1842,6 +2485,304 @@ export function GovernanceSecurityView({
                 >
                   {savingSecurity ? <span className="spinner" /> : <AlertTriangle size={14} />}
                   Confirm &amp; Save Downgrade
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Issue Desktop Worker Token Modal (with One-Time Plaintext Disclosure) */}
+      {showIssueTokenModal && (
+        <div
+          id="issue-worker-token-modal"
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Issue Desktop Worker Token"
+          onClick={handleCloseIssueTokenModal}
+        >
+          <div
+            className="modal-dialog"
+            style={{ maxWidth: 540 }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="modal-header">
+              <div>
+                <span className="stage-eyebrow">
+                  Echoform Workforce · Scoped Desktop Worker Auth
+                </span>
+                <h2 className="panel-title" style={{ marginTop: 2 }}>
+                  {issuedPlaintextDisclosure
+                    ? 'Desktop Worker Token Issued'
+                    : 'Issue Desktop Worker Token'}
+                </h2>
+                <p className="panel-subtitle">
+                  {issuedPlaintextDisclosure
+                    ? 'Store this secret securely in your Desktop/VDI worker environment now.'
+                    : 'Generates an efw_… bearer token stored as a SHA-256 hash only.'}
+                </p>
+              </div>
+              <button
+                type="button"
+                className="btn btn-sm btn-ghost"
+                aria-label="Close issue worker token modal"
+                disabled={issuingToken}
+                onClick={handleCloseIssueTokenModal}
+              >
+                <X size={16} />
+              </button>
+            </div>
+
+            <div className="modal-body">
+              {issuedPlaintextDisclosure ? (
+                <>
+                  <div className="ent-banner is-amber" role="status">
+                    <div className="ent-banner-copy">
+                      <AlertTriangle
+                        size={16}
+                        style={{ marginTop: 2, flexShrink: 0 }}
+                      />
+                      <div>
+                        <div className="ent-banner-title">
+                          Shown once — copy this token now
+                        </div>
+                        <p className="ent-banner-desc">
+                          Echoform stores only the SHA-256 digest. Once you
+                          close this dialog, the plaintext secret cannot be
+                          retrieved again. Export it as{' '}
+                          <code>ECHOFORM_WORKER_TOKEN</code> on your worker
+                          host.
+                        </p>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="field">
+                    <span className="field-label">
+                      Plaintext Worker Token ({issuedPlaintextDisclosure.token.name})
+                    </span>
+                    <div className="ent-mono-strip worker-token-plaintext-box">
+                      <code
+                        id="issued-worker-token-plaintext"
+                        className="worker-token-plaintext"
+                      >
+                        {issuedPlaintextDisclosure.plaintextToken}
+                      </code>
+                      <button
+                        id="btn-copy-worker-token"
+                        type="button"
+                        className="btn btn-sm btn-primary"
+                        onClick={() =>
+                          void handleCopyPlaintextToken(
+                            issuedPlaintextDisclosure.plaintextToken
+                          )
+                        }
+                      >
+                        {copiedPlaintextToken ? (
+                          <>
+                            <Check size={13} />
+                            Copied
+                          </>
+                        ) : (
+                          <>
+                            <Copy size={13} />
+                            Copy Token
+                          </>
+                        )}
+                      </button>
+                    </div>
+                  </div>
+
+                  <div
+                    className="mono"
+                    style={{
+                      fontSize: '0.72rem',
+                      color: 'var(--ink-secondary)',
+                      display: 'flex',
+                      gap: 12,
+                      flexWrap: 'wrap',
+                    }}
+                  >
+                    <span>
+                      Scope:{' '}
+                      {issuedPlaintextDisclosure.token.workerIdPrefix
+                        ? `${issuedPlaintextDisclosure.token.workerIdPrefix}*`
+                        : 'Any worker ID'}
+                    </span>
+                    <span>·</span>
+                    <span>
+                      Expires:{' '}
+                      {issuedPlaintextDisclosure.token.expiresAt
+                        ? new Date(
+                            issuedPlaintextDisclosure.token.expiresAt
+                          ).toLocaleDateString()
+                        : 'Never'}
+                    </span>
+                  </div>
+
+                  <div className="identity-editor-actions" style={{ marginTop: 4 }}>
+                    <button
+                      id="btn-dismiss-issued-worker-token"
+                      type="button"
+                      className="btn btn-primary"
+                      onClick={handleCloseIssueTokenModal}
+                    >
+                      I&apos;ve Saved This Token
+                    </button>
+                  </div>
+                </>
+              ) : (
+                <>
+                  <label className="field">
+                    <span className="field-label">Token Name *</span>
+                    <input
+                      id="worker-token-name-input"
+                      type="text"
+                      className="input"
+                      placeholder="e.g., Treasury VDI Pool East-01"
+                      value={tokenNameDraft}
+                      disabled={issuingToken}
+                      onChange={(e) => setTokenNameDraft(e.target.value)}
+                    />
+                  </label>
+
+                  <label className="field">
+                    <span className="field-label">
+                      Allowed Worker ID Prefix (optional)
+                    </span>
+                    <input
+                      id="worker-token-prefix-input"
+                      type="text"
+                      className="input mono"
+                      placeholder="e.g., win-vdi-treasury-"
+                      value={tokenWorkerPrefixDraft}
+                      disabled={issuingToken}
+                      onChange={(e) => setTokenWorkerPrefixDraft(e.target.value)}
+                    />
+                  </label>
+
+                  <label className="field">
+                    <span className="field-label">
+                      Expires In Days (optional, blank = never)
+                    </span>
+                    <input
+                      id="worker-token-expiry-input"
+                      type="number"
+                      min={1}
+                      max={3650}
+                      className="input mono"
+                      placeholder="90"
+                      value={tokenExpiryDaysDraft}
+                      disabled={issuingToken}
+                      onChange={(e) => setTokenExpiryDaysDraft(e.target.value)}
+                    />
+                  </label>
+
+                  <div className="identity-editor-actions" style={{ marginTop: 4 }}>
+                    <button
+                      type="button"
+                      className="btn btn-ghost"
+                      disabled={issuingToken}
+                      onClick={handleCloseIssueTokenModal}
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      id="btn-submit-issue-worker-token"
+                      type="button"
+                      className="btn btn-primary"
+                      disabled={issuingToken || !tokenNameDraft.trim()}
+                      onClick={() => void handleIssueWorkerToken()}
+                    >
+                      {issuingToken ? (
+                        <>
+                          <span className="spinner" />
+                          Issuing…
+                        </>
+                      ) : (
+                        <>
+                          <KeyRound size={14} />
+                          Generate Worker Token
+                        </>
+                      )}
+                    </button>
+                  </div>
+                </>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Confirm Revoke Desktop Worker Token Modal */}
+      {tokenPendingRevoke && (
+        <div
+          id="revoke-worker-token-modal"
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Confirm Revoke Worker Token"
+          onClick={() => {
+            if (!revokingTokenId) setTokenPendingRevoke(null);
+          }}
+        >
+          <div
+            className="modal-dialog"
+            style={{ maxWidth: 460 }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="modal-header">
+              <div>
+                <span
+                  className="stage-eyebrow"
+                  style={{ color: 'var(--accent-signal)' }}
+                >
+                  Credential Revocation
+                </span>
+                <h2 className="panel-title" style={{ marginTop: 2 }}>
+                  Revoke Desktop Worker Token?
+                </h2>
+              </div>
+              <button
+                type="button"
+                className="btn btn-sm btn-ghost"
+                aria-label="Cancel token revocation"
+                disabled={Boolean(revokingTokenId)}
+                onClick={() => setTokenPendingRevoke(null)}
+              >
+                <X size={16} />
+              </button>
+            </div>
+            <div className="modal-body">
+              <p className="panel-subtitle">
+                Revoking <strong>{tokenPendingRevoke.name}</strong> (
+                <code>{tokenPendingRevoke.tokenPrefix}…</code>) immediately
+                blocks any Desktop Worker authenticating with this token from
+                claiming or reporting jobs.
+              </p>
+              <div className="identity-editor-actions" style={{ marginTop: 8 }}>
+                <button
+                  type="button"
+                  className="btn btn-ghost"
+                  disabled={Boolean(revokingTokenId)}
+                  onClick={() => setTokenPendingRevoke(null)}
+                >
+                  Cancel
+                </button>
+                <button
+                  id="btn-confirm-revoke-worker-token"
+                  type="button"
+                  className="btn btn-signal"
+                  disabled={Boolean(revokingTokenId)}
+                  onClick={() => void handleConfirmRevokeWorkerToken()}
+                >
+                  {revokingTokenId ? (
+                    <span className="spinner" />
+                  ) : (
+                    <Trash2 size={14} />
+                  )}
+                  Confirm Revoke
                 </button>
               </div>
             </div>

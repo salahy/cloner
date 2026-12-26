@@ -7,18 +7,21 @@ import type { Server } from 'node:http';
 import { DatabaseSync } from 'node:sqlite';
 import { createApp } from '../app.js';
 import { ClonerDatabase, type InternalSettings } from '../db/database.js';
+import { cleanupOrphanedMediaChunks } from '../routes/sessions.js';
 import {
   evaluateStepCondition,
   startAgentRun,
 } from '../services/agentRunner.js';
 import { synthesizeAgentFromSession } from '../services/agentSynthesizer.js';
 import { callStructuredAI, transcribeAudioWithProvider } from '../services/aiProviders.js';
+import { appendAudit, verifyAuditChain } from '../services/auditService.js';
 import { signWebhookPayload } from '../services/cryptoService.js';
 import {
   buildProductionReadinessReport,
   buildSignedWebhookPayload,
   getSchedulerStatus,
   tickScheduler,
+  verifyRetentionArchiveFile,
   WEBHOOK_REPLAY_TTL_MS,
   WEBHOOK_TIMESTAMP_WINDOW_MS,
 } from '../services/triggerEngine.js';
@@ -28,7 +31,10 @@ import type {
   AgentSpec,
   DesktopWorkerJob,
   LiveSandboxState,
+  MediaAsset,
   RecordingSession,
+  RetentionRunSummary,
+  RetentionStatus,
   WebhookConfigInfo,
 } from '@cloner/shared';
 
@@ -73,7 +79,7 @@ describe('Backend Correctness & Reliability Hardening Suite', () => {
 
     tempUploadsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'echoform-bh-uploads-'));
     tempDbPath = path.join(tempUploadsDir, 'hardening.sqlite');
-    const created = createApp({
+    const created = await createApp({
       dbPath: tempDbPath,
       uploadsDir: tempUploadsDir,
     });
@@ -92,7 +98,7 @@ describe('Backend Correctness & Reliability Hardening Suite', () => {
         server!.close((err) => (err ? reject(err) : resolve()));
       });
     }
-    db?.close();
+    await db?.close();
     if (tempUploadsDir) {
       fs.rmSync(tempUploadsDir, { recursive: true, force: true });
     }
@@ -128,7 +134,7 @@ describe('Backend Correctness & Reliability Hardening Suite', () => {
     const agentId = agentRes.data.id;
 
     // Create two jobs and verify FIFO order + ?runId= filter
-    const j1 = db.createWorkerJob({
+    const j1 = await db.createWorkerJob({
       agentId,
       runId: 'run_fifo_1',
       stepId: 'stp_1',
@@ -137,7 +143,7 @@ describe('Backend Correctness & Reliability Hardening Suite', () => {
       actionScript: '# step 1',
       maxAttempts: 2,
     });
-    const j2 = db.createWorkerJob({
+    const j2 = await db.createWorkerJob({
       agentId,
       runId: 'run_fifo_2',
       stepId: 'stp_2',
@@ -242,19 +248,19 @@ describe('Backend Correctness & Reliability Hardening Suite', () => {
     expect(reclaimDone.status).toBe(409);
 
     // Lease expiration & max_attempts reaper: j2 has maxAttempts=2
-    const j2Claim1 = db.claimWorkerJob(j2.id, 'dead-worker-1', 1_000);
+    const j2Claim1 = await db.claimWorkerJob(j2.id, 'dead-worker-1', 1_000);
     expect(j2Claim1.outcome).toBe('claimed');
     // Reap with future timestamp -> attempt 1/2 re-queues
-    const reap1 = db.reapExpiredWorkerJobs(Date.now() + 5_000);
+    const reap1 = await db.reapExpiredWorkerJobs(Date.now() + 5_000);
     expect(reap1.requeuedIds).toContain(j2.id);
-    expect(db.getWorkerJob(j2.id)?.status).toBe('queued');
+    expect((await db.getWorkerJob(j2.id))?.status).toBe('queued');
 
     // Second attempt expires -> hits maxAttempts=2 -> permanently failed
-    const j2Claim2 = db.claimWorkerJob(j2.id, 'dead-worker-2', 1_000);
+    const j2Claim2 = await db.claimWorkerJob(j2.id, 'dead-worker-2', 1_000);
     expect(j2Claim2.outcome).toBe('claimed');
-    const reap2 = db.reapExpiredWorkerJobs(Date.now() + 10_000);
+    const reap2 = await db.reapExpiredWorkerJobs(Date.now() + 10_000);
     expect(reap2.failedJobs.some((j) => j.id === j2.id)).toBe(true);
-    expect(db.getWorkerJob(j2.id)?.status).toBe('failed');
+    expect((await db.getWorkerJob(j2.id))?.status).toBe('failed');
 
     // Deleting the agent cleans up its orphan worker jobs
     const delRes = await api(`/api/agents/${agentId}`, {
@@ -262,8 +268,8 @@ describe('Backend Correctness & Reliability Hardening Suite', () => {
       headers: ADMIN_A_HEADERS,
     });
     expect(delRes.status).toBe(204);
-    expect(db.getWorkerJob(j1.id)).toBeNull();
-    expect(db.getWorkerJob(j2.id)).toBeNull();
+    expect(await db.getWorkerJob(j1.id)).toBeNull();
+    expect(await db.getWorkerJob(j2.id)).toBeNull();
   });
 
   it('pauses desktop.action runs until worker reports result, labels simulated output, and fails run on worker failure', async () => {
@@ -346,7 +352,7 @@ describe('Backend Correctness & Reliability Hardening Suite', () => {
       }),
     });
 
-    const refreshedRun1 = db.getAgentRun(run1.id)!;
+    const refreshedRun1 = (await db.getAgentRun(run1.id))!;
     expect(refreshedRun1.status).toBe('completed');
     expect(refreshedRun1.steps[0].outputSummary).toContain('[SIMULATED]');
     expect(refreshedRun1.steps[1].status).toBe('completed');
@@ -388,7 +394,7 @@ describe('Backend Correctness & Reliability Hardening Suite', () => {
       }),
     });
 
-    const refreshedRun2 = db.getAgentRun(run2.id)!;
+    const refreshedRun2 = (await db.getAgentRun(run2.id))!;
     expect(refreshedRun2.status).toBe('failed');
     expect(refreshedRun2.steps[0].status).toBe('failed');
     expect(refreshedRun2.summary).toContain('Target window focus lost');
@@ -771,12 +777,12 @@ describe('Backend Correctness & Reliability Hardening Suite', () => {
       ],
       startedAt: new Date(Date.now() - 60_000).toISOString(),
     };
-    db.saveAgentRun(staleRun, {
+    await db.saveAgentRun(staleRun, {
       deadlineAt: new Date(Date.now() - 10_000).toISOString(),
       waitingJobId: null,
     });
-    expect(db.reconcileStaleRuns('Crash recovery')).toBeGreaterThanOrEqual(1);
-    const recovered = db.getAgentRun('run_crashed_orphan')!;
+    expect(await db.reconcileStaleRuns('Crash recovery')).toBeGreaterThanOrEqual(1);
+    const recovered = (await db.getAgentRun('run_crashed_orphan'))!;
     expect(recovered.status).toBe('failed');
     expect(recovered.steps[0].status).toBe('failed');
 
@@ -792,7 +798,7 @@ describe('Backend Correctness & Reliability Hardening Suite', () => {
     ).toBe(true);
 
     // 5. Per-run timeout deadline aborts a slow step cleanly
-    const timeoutAgent = db.updateAgent(agentId, {
+    const timeoutAgent = (await db.updateAgent(agentId, {
       blueprint: [
         {
           id: 'bps_slow_spin',
@@ -806,12 +812,12 @@ describe('Backend Correctness & Reliability Hardening Suite', () => {
           maxRetries: 0,
         },
       ],
-    })!;
+    }))!;
     const timedOutRun = await startAgentRun(
       db,
       timeoutAgent,
       { mode: 'dry_run', inputs: {} },
-      db.getInternalSettings(),
+      await db.getInternalSettings(),
       { id: 'usr_maker_alpha', name: 'Alice Maker', role: 'maker' },
       { timeoutMs: 500 }
     );
@@ -1070,10 +1076,10 @@ describe('Backend Correctness & Reliability Hardening Suite', () => {
     expect(testHook.status).toBe(200);
     expect(testHook.data.run.mode).toBe('dry_run');
     expect(testHook.data.run.initiatedBy).toBe('Admin One');
-    expect(db.getRunRuntimeState(testHook.data.run.id)?.initiatedById).toBe('usr_admin_alpha');
+    expect((await db.getRunRuntimeState(testHook.data.run.id))?.initiatedById).toBe('usr_admin_alpha');
 
     // 6. Scheduler DB-persisted fire deduplication across repeated ticks in the same minute
-    db.updateAgent(agent.id, {
+    await db.updateAgent(agent.id, {
       status: 'active',
       environment: 'production',
       trigger: { type: 'schedule', description: 'Every min', cronExpression: '* * * * *', enabled: true },
@@ -1083,7 +1089,7 @@ describe('Backend Correctness & Reliability Hardening Suite', () => {
     expect(firstTick).toContain(agent.id);
     const secondTickSameMinute = await tickScheduler(db, fixedDate);
     expect(secondTickSameMinute).not.toContain(agent.id);
-    const status = getSchedulerStatus(db);
+    const status = await getSchedulerStatus(db);
     expect(status.scheduledAgents.find((s) => s.agentId === agent.id)?.lastFiredAt).toBeDefined();
   });
 
@@ -1224,23 +1230,25 @@ describe('Backend Correctness & Reliability Hardening Suite', () => {
     expect(autoAgent.blueprint.every((s) => !s.requiresHumanApproval)).toBe(true);
 
     // 4. db.transaction rolls back atomically on throw
-    const sesForTx = db.createSession({ title: 'Tx Atomicity Session', platform: 'desktop' });
-    db.replaceTranscriptSegments(sesForTx.id, [
+    const sesForTx = await db.createSession({ title: 'Tx Atomicity Session', platform: 'desktop' });
+    await db.replaceTranscriptSegments(sesForTx.id, [
       { startMs: 0, endMs: 1000, text: 'Initial committed segment' },
     ]);
-    expect(() => {
-      db.transaction(() => {
-        db.replaceTranscriptSegments(sesForTx.id, [
+    await expect(
+      db.transaction(async () => {
+        await db.replaceTranscriptSegments(sesForTx.id, [
           { startMs: 0, endMs: 1000, text: 'Uncommitted segment' },
         ]);
         throw new Error('simulated mid-tx failure');
-      });
-    }).toThrow('simulated mid-tx failure');
-    expect(db.listTranscriptSegments(sesForTx.id)[0]?.text).toBe('Initial committed segment');
+      })
+    ).rejects.toThrow('simulated mid-tx failure');
+    expect((await db.listTranscriptSegments(sesForTx.id))[0]?.text).toBe(
+      'Initial committed segment'
+    );
 
     // 5. answerQuestion resolves ONLY 1 linked ambiguity, NOT every ambiguity in the same category
-    const ambSession = db.createSession({ title: 'Ambiguity Link Test', platform: 'desktop' });
-    db.saveAnalysis({
+    const ambSession = await db.createSession({ title: 'Ambiguity Link Test', platform: 'desktop' });
+    await db.saveAnalysis({
       ...localAnalysis,
       id: 'ana_amb_test',
       sessionId: ambSession.id,
@@ -1249,7 +1257,7 @@ describe('Backend Correctness & Reliability Hardening Suite', () => {
         { id: 'amb_2', category: 'edge_case', summary: 'Second edge case', severity: 'high', resolved: false },
       ],
     });
-    const qs = db.replaceQuestions(ambSession.id, [
+    const qs = await db.replaceQuestions(ambSession.id, [
       {
         id: 'q_amb_1',
         sessionId: ambSession.id,
@@ -1262,8 +1270,8 @@ describe('Backend Correctness & Reliability Hardening Suite', () => {
         required: true,
       },
     ]);
-    db.answerQuestion(ambSession.id, qs[0].id, 'Retry once.');
-    const afterAnswer = db.getAnalysis(ambSession.id)!;
+    await db.answerQuestion(ambSession.id, qs[0].id, 'Retry once.');
+    const afterAnswer = (await db.getAnalysis(ambSession.id))!;
     expect(afterAnswer.ambiguities.find((a) => a.id === 'amb_1')?.resolved).toBe(true);
     expect(afterAnswer.ambiguities.find((a) => a.id === 'amb_2')?.resolved).toBe(false);
 
@@ -1281,10 +1289,436 @@ describe('Backend Correctness & Reliability Hardening Suite', () => {
     }
 
     // 7. Honest readiness report flags misconfigured AI provider & stale runs/leases
-    db.updateSettings({ activeProvider: 'gemini', privacyMode: 'redacted_cloud' });
-    const degradedReport = buildProductionReadinessReport(db);
+    await db.updateSettings({ activeProvider: 'gemini', privacyMode: 'redacted_cloud' });
+    const degradedReport = await buildProductionReadinessReport(db);
     expect(degradedReport.checks.find((c) => c.id === 'ai_and_email_runtime')?.status).toBe('warn');
     expect(degradedReport.scorePercent).toBeLessThan(80);
-    db.updateSettings({ activeProvider: 'local', privacyMode: 'local_only' });
+    await db.updateSettings({ activeProvider: 'local', privacyMode: 'local_only' });
+  });
+
+  it('supports chunked streaming media uploads (init/put/complete/delete), enforces magic bytes & clean error cleanup, and sweeps orphaned chunks', async () => {
+    const AUDITOR_HEADERS = {
+      'X-Echoform-Actor-Id': 'usr_auditor_chunks',
+      'X-Echoform-Actor-Name': 'Carol Auditor',
+      'X-Echoform-Actor-Role': 'auditor',
+    };
+
+    const sessionRes = await api<RecordingSession>('/api/sessions', {
+      method: 'POST',
+      headers: MAKER_A_HEADERS,
+      body: JSON.stringify({ title: 'Chunked Media Upload Session', platform: 'desktop' }),
+    });
+    expect(sessionRes.status).toBe(201);
+    const sessionId = sessionRes.data.id;
+
+    // 1. Auditor is forbidden from initiating chunked uploads
+    const audInit = await api<{ error: string }>(`/api/sessions/${sessionId}/media/chunks/init`, {
+      method: 'POST',
+      headers: AUDITOR_HEADERS,
+      body: JSON.stringify({ kind: 'screen_video', filename: 'rec.webm', mimeType: 'video/webm' }),
+    });
+    expect(audInit.status).toBe(403);
+
+    // 2. Reject invalid sessionId traversal & unsupported extension at init
+    const badExt = await api<{ error: string }>(`/api/sessions/${sessionId}/media/chunks/init`, {
+      method: 'POST',
+      headers: MAKER_A_HEADERS,
+      body: JSON.stringify({ kind: 'screen_video', filename: 'payload.exe', mimeType: 'application/octet-stream' }),
+    });
+    expect(badExt.status).toBe(400);
+
+    // 3. Valid 3-part WebM streaming upload -> exact byte reassembly + temp dir cleanup
+    const initRes = await api<{ uploadId: string; chunkSizeBytes: number; maxTotalBytes: number }>(
+      `/api/sessions/${sessionId}/media/chunks/init`,
+      {
+        method: 'POST',
+        headers: MAKER_A_HEADERS,
+        body: JSON.stringify({
+          kind: 'screen_video',
+          filename: 'capture_take_1.webm',
+          mimeType: 'video/webm',
+          capturedAtMs: 1_500,
+        }),
+      }
+    );
+    expect(initRes.status).toBe(201);
+    expect(initRes.data.chunkSizeBytes).toBe(5 * 1024 * 1024);
+    expect(initRes.data.maxTotalBytes).toBe(250 * 1024 * 1024);
+    const { uploadId } = initRes.data;
+
+    // Invalid part numbers (0, 101) rejected cleanly
+    const part0 = await fetch(`${baseUrl}/api/sessions/${sessionId}/media/chunks/${uploadId}/0`, {
+      method: 'PUT',
+      headers: { ...MAKER_A_HEADERS, 'Content-Type': 'application/octet-stream' },
+      body: Buffer.from('abc'),
+    });
+    expect(part0.status).toBe(400);
+    const part101 = await fetch(`${baseUrl}/api/sessions/${sessionId}/media/chunks/${uploadId}/101`, {
+      method: 'PUT',
+      headers: { ...MAKER_A_HEADERS, 'Content-Type': 'application/octet-stream' },
+      body: Buffer.from('abc'),
+    });
+    expect(part101.status).toBe(400);
+
+    // Valid EBML/WebM payload split across 3 binary parts
+    const part1Buf = Buffer.concat([Buffer.from([0x1a, 0x45, 0xdf, 0xa3, 0x9f, 0x42, 0x86, 0x81]), Buffer.alloc(1024, 0x11)]);
+    const part2Buf = Buffer.alloc(2048, 0x22);
+    const part3Buf = Buffer.alloc(512, 0x33);
+    const expectedCombined = Buffer.concat([part1Buf, part2Buf, part3Buf]);
+
+    for (const [idx, buf] of [part1Buf, part2Buf, part3Buf].entries()) {
+      const putRes = await fetch(
+        `${baseUrl}/api/sessions/${sessionId}/media/chunks/${uploadId}/${idx + 1}`,
+        {
+          method: 'PUT',
+          headers: { ...MAKER_A_HEADERS, 'Content-Type': 'application/octet-stream' },
+          body: buf,
+        }
+      );
+      expect(putRes.status).toBe(200);
+    }
+
+    const completeRes = await api<{ asset: MediaAsset }>(
+      `/api/sessions/${sessionId}/media/chunks/${uploadId}/complete`,
+      {
+        method: 'POST',
+        headers: MAKER_A_HEADERS,
+        body: JSON.stringify({ totalParts: 3, durationMs: 12_500 }),
+      }
+    );
+    expect(completeRes.status).toBe(201);
+    const { asset } = completeRes.data;
+    expect(asset.mimeType).toBe('video/webm');
+    expect(asset.sizeBytes).toBe(expectedCombined.length);
+    expect(asset.durationMs).toBe(12_500);
+    expect(asset.timestampMs).toBe(1_500);
+
+    // Final file bytes match concatenated parts & staging dir is removed
+    const assembledPath = path.join(tempUploadsDir, asset.filename);
+    expect(fs.readFileSync(assembledPath).equals(expectedCombined)).toBe(true);
+    expect(fs.existsSync(path.join(tempUploadsDir, '.chunks', uploadId))).toBe(false);
+
+    // 4. Disguised PE/MZ payload fails magic-byte check on complete AND cleans up final + temp files
+    const badInit = await api<{ uploadId: string }>(`/api/sessions/${sessionId}/media/chunks/init`, {
+      method: 'POST',
+      headers: MAKER_A_HEADERS,
+      body: JSON.stringify({ kind: 'screen_video', filename: 'evil.webm', mimeType: 'video/webm' }),
+    });
+    expect(badInit.status).toBe(201);
+    const badUploadId = badInit.data.uploadId;
+    const filesBeforeBad = new Set(fs.readdirSync(tempUploadsDir));
+
+    await fetch(`${baseUrl}/api/sessions/${sessionId}/media/chunks/${badUploadId}/1`, {
+      method: 'PUT',
+      headers: { ...MAKER_A_HEADERS, 'Content-Type': 'application/octet-stream' },
+      body: Buffer.from('MZ\x90\x00disguised-executable'),
+    });
+    const badComplete = await api<{ error: string }>(
+      `/api/sessions/${sessionId}/media/chunks/${badUploadId}/complete`,
+      {
+        method: 'POST',
+        headers: MAKER_A_HEADERS,
+        body: JSON.stringify({ totalParts: 1 }),
+      }
+    );
+    expect(badComplete.status).toBe(400);
+    expect(badComplete.data.error).toMatch(/magic-byte|rejected/i);
+    expect(fs.existsSync(path.join(tempUploadsDir, '.chunks', badUploadId))).toBe(false);
+    // Zero orphan final files left in uploadsDir
+    const filesAfterBad = fs.readdirSync(tempUploadsDir).filter((f) => f !== '.chunks');
+    expect(filesAfterBad.filter((f) => !filesBeforeBad.has(f))).toHaveLength(0);
+
+    // 5. Missing part on complete returns 400 and cleans up temp staging dir
+    const missInit = await api<{ uploadId: string }>(`/api/sessions/${sessionId}/media/chunks/init`, {
+      method: 'POST',
+      headers: MAKER_A_HEADERS,
+      body: JSON.stringify({ kind: 'screen_video', filename: 'partial.webm', mimeType: 'video/webm' }),
+    });
+    const missId = missInit.data.uploadId;
+    await fetch(`${baseUrl}/api/sessions/${sessionId}/media/chunks/${missId}/1`, {
+      method: 'PUT',
+      headers: { ...MAKER_A_HEADERS, 'Content-Type': 'application/octet-stream' },
+      body: part1Buf,
+    });
+    const missComplete = await api<{ error: string }>(
+      `/api/sessions/${sessionId}/media/chunks/${missId}/complete`,
+      {
+        method: 'POST',
+        headers: MAKER_A_HEADERS,
+        body: JSON.stringify({ totalParts: 2 }),
+      }
+    );
+    expect(missComplete.status).toBe(400);
+    expect(fs.existsSync(path.join(tempUploadsDir, '.chunks', missId))).toBe(false);
+
+    // 6. DELETE abort removes staging dir and returns 204
+    const abortInit = await api<{ uploadId: string }>(`/api/sessions/${sessionId}/media/chunks/init`, {
+      method: 'POST',
+      headers: MAKER_A_HEADERS,
+      body: JSON.stringify({ kind: 'screen_video', filename: 'aborted.webm', mimeType: 'video/webm' }),
+    });
+    const abortId = abortInit.data.uploadId;
+    expect(fs.existsSync(path.join(tempUploadsDir, '.chunks', abortId))).toBe(true);
+    const delRes = await fetch(`${baseUrl}/api/sessions/${sessionId}/media/chunks/${abortId}`, {
+      method: 'DELETE',
+      headers: MAKER_A_HEADERS,
+    });
+    expect(delRes.status).toBe(204);
+    expect(fs.existsSync(path.join(tempUploadsDir, '.chunks', abortId))).toBe(false);
+
+    // 7. Orphan chunk sweeper removes dirs older than 2 hours while keeping active dirs
+    const staleDir = path.join(tempUploadsDir, '.chunks', 'chk_stale_orphan_01');
+    const freshDir = path.join(tempUploadsDir, '.chunks', 'chk_fresh_active_01');
+    fs.mkdirSync(staleDir, { recursive: true });
+    fs.mkdirSync(freshDir, { recursive: true });
+    fs.writeFileSync(path.join(staleDir, 'part-1'), 'old');
+    fs.writeFileSync(path.join(freshDir, 'part-1'), 'new');
+    const threeHoursAgo = new Date(Date.now() - 3 * 60 * 60 * 1000);
+    fs.utimesSync(path.join(staleDir, 'part-1'), threeHoursAgo, threeHoursAgo);
+    fs.utimesSync(staleDir, threeHoursAgo, threeHoursAgo);
+
+    const swept = cleanupOrphanedMediaChunks(tempUploadsDir);
+    expect(swept).toBeGreaterThanOrEqual(1);
+    expect(fs.existsSync(staleDir)).toBe(false);
+    expect(fs.existsSync(freshDir)).toBe(true);
+    fs.rmSync(freshDir, { recursive: true, force: true });
+  });
+
+  it('archives aged terminal runs/jobs and audit snapshots into HMAC-signed NDJSON, prunes safely without breaking append-only audit triggers, and deduplicates 24h scheduler runs', async () => {
+    const AUDITOR_HEADERS = {
+      'X-Echoform-Actor-Id': 'usr_auditor_ret',
+      'X-Echoform-Actor-Name': 'Carol Auditor',
+      'X-Echoform-Actor-Role': 'auditor',
+    };
+
+    const archiveDir = fs.mkdtempSync(path.join(os.tmpdir(), 'echoform-ret-archives-'));
+    const prevArchiveDir = process.env.ECHOFORM_ARCHIVE_DIR;
+    const prevRunsDays = process.env.ECHOFORM_RETENTION_RUNS_DAYS;
+    const prevJobsDays = process.env.ECHOFORM_RETENTION_JOBS_DAYS;
+    const prevAuditDays = process.env.ECHOFORM_RETENTION_AUDIT_ARCHIVE_DAYS;
+
+    process.env.ECHOFORM_ARCHIVE_DIR = archiveDir;
+    process.env.ECHOFORM_RETENTION_RUNS_DAYS = '90';
+    process.env.ECHOFORM_RETENTION_JOBS_DAYS = '30';
+    process.env.ECHOFORM_RETENTION_AUDIT_ARCHIVE_DAYS = '90';
+
+    try {
+      // RBAC: Maker blocked from status & run; Auditor allowed status, blocked from run
+      expect(
+        (await api('/api/admin/retention/status', { headers: MAKER_A_HEADERS })).status
+      ).toBe(403);
+      expect(
+        (await api('/api/admin/retention/run', { method: 'POST', headers: AUDITOR_HEADERS })).status
+      ).toBe(403);
+      const initialStatus = await api<RetentionStatus>('/api/admin/retention/status', {
+        headers: AUDITOR_HEADERS,
+      });
+      expect(initialStatus.status).toBe(200);
+      expect(initialStatus.data.runsRetentionDays).toBe(90);
+      expect(initialStatus.data.jobsRetentionDays).toBe(30);
+      expect(initialStatus.data.auditArchiveDays).toBe(90);
+      expect(initialStatus.data.archiveDir).toBe(archiveDir);
+
+      // Seed an agent + aged/fresh terminal & active runs/jobs + aged audit entry
+      const agent = (
+        await api<AgentSpec>('/api/agents/create-universal', {
+          method: 'POST',
+          headers: MAKER_A_HEADERS,
+          body: JSON.stringify({ archetype: 'workflow_ops', name: 'Retention Target Agent' }),
+        })
+      ).data;
+
+      const aged120DaysIso = new Date(Date.now() - 120 * 86_400_000).toISOString();
+      const aged45DaysIso = new Date(Date.now() - 45 * 86_400_000).toISOString();
+      const fresh5DaysIso = new Date(Date.now() - 5 * 86_400_000).toISOString();
+
+      await db.saveAgentRun({
+        id: 'run_aged_terminal_1',
+        agentId: agent.id,
+        mode: 'dry_run',
+        status: 'completed',
+        inputs: { ref: 'old' },
+        steps: [],
+        summary: 'Old completed run',
+        startedAt: aged120DaysIso,
+        finishedAt: aged120DaysIso,
+      });
+      await db.saveAgentRun({
+        id: 'run_aged_still_active_1',
+        agentId: agent.id,
+        mode: 'dry_run',
+        status: 'awaiting_approval',
+        inputs: { ref: 'active-old' },
+        steps: [],
+        summary: 'Still awaiting approval',
+        startedAt: aged120DaysIso,
+      });
+      await db.saveAgentRun({
+        id: 'run_fresh_terminal_1',
+        agentId: agent.id,
+        mode: 'dry_run',
+        status: 'completed',
+        inputs: { ref: 'fresh' },
+        steps: [],
+        summary: 'Fresh completed run',
+        startedAt: fresh5DaysIso,
+        finishedAt: fresh5DaysIso,
+      });
+
+      const agedJob = await db.createWorkerJob({
+        agentId: agent.id,
+        runId: 'run_aged_terminal_1',
+        stepId: 'step_1',
+        platform: 'desktop',
+        targetApp: 'OldApp.exe',
+        actionScript: '# old',
+      });
+      await db.claimWorkerJob(agedJob.id, 'w-old');
+      await db.completeWorkerJob(agedJob.id, {
+        status: 'completed',
+        workerId: 'w-old',
+        output: 'done',
+      });
+
+      const agedQueuedJob = await db.createWorkerJob({
+        agentId: agent.id,
+        runId: 'run_aged_still_active_1',
+        stepId: 'step_2',
+        platform: 'desktop',
+        targetApp: 'QueuedApp.exe',
+        actionScript: '# queued',
+      });
+      const freshJob = await db.createWorkerJob({
+        agentId: agent.id,
+        runId: 'run_fresh_terminal_1',
+        stepId: 'step_3',
+        platform: 'desktop',
+        targetApp: 'FreshApp.exe',
+        actionScript: '# fresh',
+      });
+      await db.claimWorkerJob(freshJob.id, 'w-fresh');
+      await db.completeWorkerJob(freshJob.id, {
+        status: 'completed',
+        workerId: 'w-fresh',
+        output: 'ok',
+      });
+
+      // Backdate worker job timestamps directly in SQLite
+      const rawSqlite = new DatabaseSync(tempDbPath);
+      try {
+        rawSqlite
+          .prepare('UPDATE desktop_worker_jobs SET created_at = ?, completed_at = ? WHERE id = ?')
+          .run(aged45DaysIso, aged45DaysIso, agedJob.id);
+        rawSqlite
+          .prepare('UPDATE desktop_worker_jobs SET created_at = ? WHERE id = ?')
+          .run(aged45DaysIso, agedQueuedJob.id);
+      } finally {
+        rawSqlite.close();
+      }
+
+      // Append an aged audit entry (with custom historical timestamp) so chain stays valid
+      const agedAudit = await appendAudit(db, {
+        actorId: 'usr_admin_alpha',
+        actorName: 'Admin One',
+        actorRole: 'admin',
+        appSource: 'admin',
+        action: 'retention.historical_probe',
+        resourceType: 'security',
+        resourceId: 'probe_old',
+        summary: 'Historical audit row eligible for cold-archive snapshot.',
+        outcome: 'success',
+        timestamp: aged120DaysIso,
+      });
+      const auditCountBefore = (await db.listAllAuditLogsAsc()).length;
+
+      // Trigger retention via Admin endpoint
+      const runRes = await api<RetentionRunSummary>('/api/admin/retention/run', {
+        method: 'POST',
+        headers: ADMIN_A_HEADERS,
+      });
+      expect(runRes.status).toBe(200);
+      expect(runRes.data.archivedRuns).toBe(1);
+      expect(runRes.data.prunedRuns).toBe(1);
+      expect(runRes.data.archivedJobs).toBe(1);
+      expect(runRes.data.prunedJobs).toBe(1);
+      expect(runRes.data.archivedAuditRows).toBeGreaterThanOrEqual(1);
+      expect(runRes.data.archivePath).toBeTruthy();
+      expect(fs.existsSync(runRes.data.archivePath!)).toBe(true);
+
+      // Verify HMAC-SHA256 archive integrity and tamper detection
+      const verification = verifyRetentionArchiveFile(runRes.data.archivePath!);
+      expect(verification.valid).toBe(true);
+      expect(verification.recordCount).toBe(
+        runRes.data.archivedRuns + runRes.data.archivedJobs + runRes.data.archivedAuditRows
+      );
+
+      const tamperedPath = path.join(archiveDir, 'tampered.ndjson');
+      const origContent = fs.readFileSync(runRes.data.archivePath!, 'utf8');
+      fs.writeFileSync(tamperedPath, origContent.replace('Old completed run', 'Tampered run'));
+      expect(verifyRetentionArchiveFile(tamperedPath).valid).toBe(false);
+
+      // Verify exact pruning semantics: ONLY aged terminal records pruned; active/fresh untouched
+      expect(await db.getAgentRun('run_aged_terminal_1')).toBeNull();
+      expect(await db.getAgentRun('run_aged_still_active_1')).not.toBeNull();
+      expect(await db.getAgentRun('run_fresh_terminal_1')).not.toBeNull();
+
+      expect(await db.getWorkerJob(agedJob.id)).toBeNull();
+      expect(await db.getWorkerJob(agedQueuedJob.id)).not.toBeNull();
+      expect(await db.getWorkerJob(freshJob.id)).not.toBeNull();
+
+      // Audit logs remain strictly append-only (never deleted!) and chain verifies 100%
+      const allAuditsAfter = await db.listAllAuditLogsAsc();
+      expect(allAuditsAfter.length).toBe(auditCountBefore + 1); // +1 for retention.cycle_completed
+      expect(allAuditsAfter.some((a) => a.id === agedAudit.id)).toBe(true);
+      expect((await verifyAuditChain(db)).valid).toBe(true);
+
+      // Status endpoint reflects lastRun cleanly
+      const afterStatus = await api<RetentionStatus>('/api/admin/retention/status', {
+        headers: AUDITOR_HEADERS,
+      });
+      expect(afterStatus.status).toBe(200);
+      expect(afterStatus.data.lastRun?.archivePath).toBe(runRes.data.archivePath);
+
+      // Second immediate run does NOT re-archive already-snapshotted audit rows
+      const secondRun = await api<RetentionRunSummary>('/api/admin/retention/run', {
+        method: 'POST',
+        headers: ADMIN_A_HEADERS,
+      });
+      expect(secondRun.status).toBe(200);
+      expect(secondRun.data.archivedRuns).toBe(0);
+      expect(secondRun.data.archivedJobs).toBe(0);
+      expect(secondRun.data.archivedAuditRows).toBe(0);
+      expect(secondRun.data.archivePath).toBeNull();
+
+      // 24h scheduler deduplication via scheduler_fires
+      const countRetentionAudits = async () =>
+        (await db.listAllAuditLogsAsc()).filter((a) => a.action === 'retention.cycle_completed')
+          .length;
+      const retentionAuditsPreTick = await countRetentionAudits();
+      const futureDay = new Date(Date.now() + 48 * 60 * 60 * 1000);
+      await tickScheduler(db, futureDay);
+      const countAfterFirstTick = await countRetentionAudits();
+      await tickScheduler(db, new Date(futureDay.getTime() + 60_000));
+      const countAfterSecondTickSameDay = await countRetentionAudits();
+      expect(countAfterFirstTick).toBe(retentionAuditsPreTick + 1);
+      expect(countAfterSecondTickSameDay).toBe(countAfterFirstTick);
+
+      // Readiness report surfaces worker_api_tokens, data_retention_archive, database_ha, and distributed_redis_store
+      const readiness = await buildProductionReadinessReport(db);
+      expect(readiness.checks.some((c) => c.id === 'worker_api_tokens')).toBe(true);
+      expect(readiness.checks.some((c) => c.id === 'database_ha')).toBe(true);
+      expect(readiness.checks.find((c) => c.id === 'data_retention_archive')?.status).toBe('pass');
+      expect(readiness.checks.find((c) => c.id === 'distributed_redis_store')?.status).toBe('pass');
+    } finally {
+      if (prevArchiveDir === undefined) delete process.env.ECHOFORM_ARCHIVE_DIR;
+      else process.env.ECHOFORM_ARCHIVE_DIR = prevArchiveDir;
+      if (prevRunsDays === undefined) delete process.env.ECHOFORM_RETENTION_RUNS_DAYS;
+      else process.env.ECHOFORM_RETENTION_RUNS_DAYS = prevRunsDays;
+      if (prevJobsDays === undefined) delete process.env.ECHOFORM_RETENTION_JOBS_DAYS;
+      else process.env.ECHOFORM_RETENTION_JOBS_DAYS = prevJobsDays;
+      if (prevAuditDays === undefined) delete process.env.ECHOFORM_RETENTION_AUDIT_ARCHIVE_DAYS;
+      else process.env.ECHOFORM_RETENTION_AUDIT_ARCHIVE_DAYS = prevAuditDays;
+      fs.rmSync(archiveDir, { recursive: true, force: true });
+    }
   });
 });
